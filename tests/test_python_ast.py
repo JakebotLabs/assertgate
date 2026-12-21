@@ -57,11 +57,31 @@ def test_allow_markers_reasoned_vs_unreasoned() -> None:
 
 def test_destructive_unshimmed_var_shim_unrelated_tmp_and_help() -> None:
     bad = "from subprocess import run as sp_run\ndef test_unit(tmp_path):\n    (tmp_path / 'cfg').write_text('x')\n    sp_run(['systemctl', 'stop', 'x'])\n"
+    var_cmd = "import subprocess\ndef test_v():\n    cmd = ['systemctl', 'stop', 'x']\n    subprocess.run(cmd)\n"
+    pathless = "import subprocess\ndef test_p(tmp_path):\n    s = tmp_path / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    subprocess.run(['systemctl', 'status'])\n"
+    helper = "import subprocess\ndef test_fmt():\n    subprocess.list2cmdline(['systemctl', 'stop'])\n"
     safe = "import subprocess\ndef test_help():\n    subprocess.run(['systemctl', '--help'])\n"
-    shimmed = "import subprocess\ndef test_shim(tmp_path):\n    s = tmp_path / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    subprocess.run(['systemctl', 'status'])\n"
-    assert _rules(scan_python_theater("tests/test_ops.py", bad)) == {RuleId.DESTRUCTIVE_UNSHIMMED}
-    assert scan_python_theater("tests/test_ops.py", safe) == []
-    assert scan_python_theater("tests/test_ops.py", shimmed) == []
+    shimmed = "import subprocess, os\ndef test_shim(tmp_path, monkeypatch):\n    s = tmp_path / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    monkeypatch.setenv('PATH', f\"{tmp_path}:{os.environ['PATH']}\")\n    subprocess.run(['systemctl', 'status'])\n"
+    direct = "import subprocess\ndef test_d(tmp_path):\n    s = tmp_path / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    subprocess.run([str(s), 'status'])\n"
+    env_ok = "import subprocess, os\ndef test_e(tmp_path):\n    (tmp_path / 'systemctl').write_text('#!/bin/sh\\n')\n    env = os.environ.copy()\n    env['PATH'] = f\"{tmp_path}:{env['PATH']}\"\n    subprocess.run(['systemctl', 'status'], env=env)\n"
+    noncopy_env = "import subprocess, os\ndef test_nc(tmp_path, monkeypatch):\n    (tmp_path / 'systemctl').write_text('#!/bin/sh\\n')\n    monkeypatch.setenv('PATH', str(tmp_path))\n    subprocess.run(['systemctl', 'status'], env={'FOO': os.environ['BAR']})\n"
+    for src in (bad, var_cmd, pathless, noncopy_env):
+        assert _rules(scan_python_theater("tests/test_ops.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}
+    for src in (helper, safe, shimmed, direct, env_ok):
+        assert scan_python_theater("tests/test_ops.py", src) == []
+
+def test_destructive_edge_cases() -> None:
+    wrong_dir = "import subprocess\ndef test_w(tmp_path):\n    (tmp_path / 'bin' / 'systemctl').write_text('#!/bin/sh\\n')\n    subprocess.run(['systemctl', 'status'], env={'PATH': str(tmp_path)})\n"
+    patch_in = "import subprocess, os\nfrom unittest.mock import patch\ndef test_pi(tmp_path):\n    (tmp_path / 'systemctl').write_text('#!/bin/sh\\n')\n    with patch.dict(os.environ, {'PATH': str(tmp_path)}):\n        subprocess.run(['systemctl', 'status'])\n"
+    patch_out = "import subprocess, os\nfrom unittest.mock import patch\ndef test_po(tmp_path):\n    (tmp_path / 'systemctl').write_text('#!/bin/sh\\n')\n    with patch.dict(os.environ, {'PATH': str(tmp_path)}):\n        pass\n    subprocess.run(['systemctl', 'status'])\n"
+    if_cmd = "import subprocess\ndef test_i(c):\n    cmd = ['systemctl', 'stop'] if c else ['echo', 'ok']\n    subprocess.run(cmd)\n"
+    if_stmt = "import subprocess\ndef test_is(c):\n    if c:\n        cmd = ['systemctl', 'stop']\n    else:\n        cmd = ['echo', 'ok']\n    subprocess.run(cmd)\n"
+    if_path = "import subprocess\ndef test_ip(tmp_path, monkeypatch, c):\n    (tmp_path / 'systemctl').write_text('#!/bin/sh\\n')\n    if c:\n        monkeypatch.setenv('PATH', str(tmp_path))\n    subprocess.run(['systemctl', 'status'])\n"
+    mod_cmd = "import subprocess\nCMD = ['systemctl', 'stop']\ndef test_m():\n    subprocess.run(CMD)\n"
+    after = "import subprocess\ndef test_a(tmp_path, monkeypatch):\n    subprocess.run(['systemctl', 'status'])\n    (tmp_path / 'systemctl').write_text('#!/bin/sh\\n')\n    monkeypatch.setenv('PATH', str(tmp_path))\n"
+    for src in (wrong_dir, patch_out, if_cmd, if_stmt, if_path, mod_cmd, after):
+        assert _rules(scan_python_theater("tests/test_ops.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}
+    assert scan_python_theater("tests/test_ops.py", patch_in) == []
 
 def test_syntax_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"):
