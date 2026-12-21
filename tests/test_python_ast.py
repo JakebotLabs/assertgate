@@ -152,6 +152,30 @@ def test_destructive_checks_invoked_executable_only() -> None:  # theater: allow
     for src in bad_cases:
         assert _rules(scan_python_theater("tests/test_argv.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}
 
+def test_destructive_respects_local_and_param_shadowing() -> None:  # theater: allow - AST scanner test passes source strings, never runs subprocess
+    clean_cases = [
+        "import subprocess\ndef test_p(subprocess):\n    subprocess.run(['systemctl', 'stop'])\n",
+        "import os\ndef test_po(os):\n    os.system('reboot')\n",
+        "from subprocess import run as sp_run\ndef test_pa(sp_run):\n    sp_run(['systemctl', 'stop'])\n",
+        "import subprocess\ndef test_local():\n    class FakeSubprocess:\n        def run(self, cmd): return 0\n    subprocess = FakeSubprocess()\n    subprocess.run(['systemctl', 'stop'])\n",
+        "import subprocess\ndef test_cls():\n    class subprocess:\n        @staticmethod\n        def run(cmd): return 0\n    subprocess.run(['systemctl', 'stop'])\n",
+        "def test_a():\n    import subprocess as sp\n    sp.run(['echo', 'ok'])\ndef test_b():\n    class F:\n        def run(self, cmd): return 0\n    sp = F()\n    sp.run(['systemctl', 'stop'])\n",
+        "import subprocess\ndef test_imp():\n    from fake_mod import subprocess\n    subprocess.run(['systemctl', 'stop'])\n",
+        "from .subprocess import run\ndef test_rel():\n    run(['systemctl', 'stop'])\n",
+        "import subprocess\ndef test_with(fake):\n    with fake() as subprocess:\n        subprocess.run(['systemctl', 'stop'])\n",
+        "import subprocess\ndef test_for(fakes):\n    for subprocess in fakes:\n        subprocess.run(['systemctl', 'stop'])\n",
+    ]
+    bad_cases = [
+        "import subprocess\ndef test_real():\n    subprocess.run(['systemctl', 'stop'])\ndef test_other():\n    import fake_mod as subprocess\n    subprocess.run(['echo', 'ok'])\n",
+        "import subprocess\ndef test_reimport(subprocess):\n    import subprocess\n    subprocess.run(['systemctl', 'stop'])\n",
+        "def test_alias():\n    import subprocess as sp\n    sp.run(['systemctl', 'stop'])\n",
+        "import subprocess\ndef test_try_except():\n    try:\n        import subprocess as sp\n    except ImportError:\n        sp = object()\n    sp.run(['systemctl', 'stop'])\n",
+    ]
+    for src in clean_cases:
+        assert scan_python_theater("tests/test_shadow.py", src) == []
+    for src in bad_cases:
+        assert _rules(scan_python_theater("tests/test_shadow.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}
+
 def test_syntax_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"):
         scan_python_theater("tests/broken.py", "def broken(:\n")
