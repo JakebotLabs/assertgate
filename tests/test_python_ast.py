@@ -481,6 +481,35 @@ def test_env_alias_identity_tracking() -> None:  # theater: allow - AST scanner 
     for src in clean_cases:
         assert scan_python_theater("tests/test_alias.py", src) == [], src
 
+def test_conditional_command_fstring_and_string_helpers() -> None:  # theater: allow - AST scanner test passes source strings, never runs subprocess
+    bad_cases = [
+        "import subprocess\ndef test_a(dry_run):\n    binary = 'echo' if dry_run else 'systemctl'\n    subprocess.run([f'{binary}', 'status'])\n",
+        "import subprocess\ndef test_b(dry_run):\n    binary = 'systemctl' if not dry_run else 'echo'\n    subprocess.run([f'{binary}', 'status'])\n",
+        "import subprocess\ndef test_c(dry_run):\n    binary = 'echo' if dry_run else 'systemctl'\n    subprocess.run(f'{binary} status', shell=True)\n",
+        "import subprocess\ndef test_d(dry_run):\n    subprocess.run([f\"{'echo' if dry_run else 'systemctl'}\", 'status'])\n",
+        "import subprocess\ndef test_e(dry_run):\n    if dry_run:\n        binary = 'echo'\n    else:\n        binary = 'systemctl'\n    subprocess.run([f'{binary}', 'status'])\n",
+        "import subprocess\ndef test_f(use_abs, dry_run):\n    prefix = '/usr/bin/' if use_abs else ''\n    binary = 'echo' if dry_run else 'systemctl'\n    subprocess.run([f'{prefix}{binary}', 'status'])\n",
+        "import subprocess\ndef test_g(dry_run):\n    binary = 'echo' if dry_run else 'systemctl'\n    cmd = f\"{f'{binary}'} status\"\n    subprocess.run(cmd, shell=True)\n",
+        "import shlex, subprocess\ndef test_h(dry_run):\n    binary = 'echo' if dry_run else 'systemctl'\n    subprocess.run(shlex.split(f'{binary} status'))\n",
+        "import subprocess\ndef test_i(dry_run):\n    cmd = 'echo ok' if dry_run else 'systemctl status'\n    subprocess.run(cmd.split())\n",
+        "import os, subprocess\ndef test_j(dry_run):\n    binary = 'echo' if dry_run else 'systemctl'\n    subprocess.run([os.path.join('/usr/bin', binary), 'status'])\n",
+        "import os, subprocess\ndef test_k(rel, dry_run):\n    prefix = '' if rel else '/usr/bin'\n    binary = 'echo' if dry_run else 'systemctl'\n    subprocess.run([os.path.join(prefix, binary), 'status'])\n",
+        "import subprocess\ndef test_l(direct, dry_run):\n    wrapper = '' if direct else 'env FOO=1 '\n    binary = 'echo' if dry_run else 'systemctl'\n    subprocess.run(f'{wrapper}{binary} status', shell=True)\n",
+        "import subprocess\ndef test_m(dry_run):\n    binary = 'echo' if dry_run else 'systemctl'\n    subprocess.run(f'{binary} status'.split())\n",
+    ]
+    clean_cases = [
+        "import subprocess\ndef test_ok1(dry_run):\n    binary = 'echo' if dry_run else 'printf'\n    subprocess.run([f'{binary}', 'systemctl'])\n",
+        "import subprocess\ndef test_ok2(dry_run):\n    binary = 'echo' if dry_run else 'systemctl'\n    subprocess.run([f'{binary}', '--help'])\n",
+        "import subprocess\ndef test_ok3(tmp_path, monkeypatch, dry_run):\n    s = tmp_path / 'systemctl'; s.write_text('#!/bin/sh\\n'); s.chmod(0o755)\n    monkeypatch.setenv('PATH', str(tmp_path))\n    binary = 'echo' if dry_run else 'systemctl'\n    subprocess.run([f'{binary}', 'status'])\n",
+        "import subprocess\ndef test_ok4(dry_run):\n    cmd = 'echo ok' if dry_run else 'printf systemctl'\n    subprocess.run(cmd.split())\n",
+        "import os, subprocess\ndef test_ok5(dry_run):\n    binary = 'echo' if dry_run else 'printf'\n    subprocess.run([os.path.join('/usr/bin', binary), 'systemctl'])\n",
+        "import subprocess\ndef test_ok6():\n    subprocess.run([f''], shell=True)\n",
+    ]
+    for src in bad_cases:
+        assert _rules(scan_python_theater("tests/test_fstr.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}, src
+    for src in clean_cases:
+        assert scan_python_theater("tests/test_fstr.py", src) == [], src
+
 def test_syntax_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"):
         scan_python_theater("tests/broken.py", "def broken(:\n")

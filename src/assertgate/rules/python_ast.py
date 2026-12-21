@@ -627,6 +627,18 @@ def _seq_product(items: list[list[list[str]]]) -> list[list[str]]:
         acc = nxt[:_MAX_CMDS]
     return acc
 
+def _join_cmd_parts(parts: list[list[list[str]]], sep: str = "") -> list[list[str]]:
+    if not parts: return [[""]]
+    acc: list[str] = []
+    for opts in parts:
+        vals = list(dict.fromkeys(c[0] if c else "" for c in opts)) or [""]
+        if not acc:
+            acc = vals[:_MAX_CMDS]
+            continue
+        nxt = dict.fromkeys(f"{prev}{sep}{v}" if (prev or not sep) else v for prev in acc for v in vals)
+        acc = list(nxt)[:_MAX_CMDS]
+    return [[s] for s in acc] or [[""]]
+
 def _resolve_cmds(node: ast.AST, env: _Env, seen: frozenset[int] = frozenset()) -> list[list[str]]:
     if isinstance(node, ast.Constant) and isinstance(node.value, str): return [[node.value]]
     if isinstance(node, ast.Name):
@@ -648,15 +660,18 @@ def _resolve_cmds(node: ast.AST, env: _Env, seen: frozenset[int] = frozenset()) 
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div): return _resolve_cmds(node.right, env, seen)
     if isinstance(node, ast.JoinedStr):
         parts = [_resolve_cmds(v.value if isinstance(v, ast.FormattedValue) else v, env, seen) for v in node.values]
-        return [["".join(p[0][0] for p in parts if p and p[0])]] if parts else [[""]]
-    if isinstance(node, ast.Call) and (ch := _chain(node.func)) in _STR_CALLS:
-        if ch in {"shlex.split", "split"}:
-            src = _resolve_cmds(node.args[0], env, seen) if node.args else ([_resolve_cmds(node.func.value, env, seen)[0]] if isinstance(node.func, ast.Attribute) else [])
-            return [_split_single_arg(c[0]) for c in src if c] or [[""]]
-        if ch in {"list", "tuple"} and node.args: return _resolve_cmds(node.args[0], env, seen)
-        if ch == "os.path.join" and node.args:
-            return [["/".join(c[0] for arg in node.args for c in _resolve_cmds(arg, env, seen)[:1] if c)]]
-        if node.args: return _resolve_cmds(node.args[0], env, seen)
+        return _join_cmd_parts(parts)
+    if isinstance(node, ast.Call):
+        ch = _chain(node.func)
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "split" and not node.args and ch != "shlex.split":
+            return [_split_single_arg(c[0]) for c in _resolve_cmds(node.func.value, env, seen) if c] or [[""]]
+        if ch in _STR_CALLS:
+            if ch in {"shlex.split", "split"}:
+                return [_split_single_arg(c[0]) for c in _resolve_cmds(node.args[0], env, seen) if c] or [[""]] if node.args else [[""]]
+            if ch in {"list", "tuple"} and node.args: return _resolve_cmds(node.args[0], env, seen)
+            if ch == "os.path.join" and node.args:
+                return _join_cmd_parts([_resolve_cmds(arg, env, seen) for arg in node.args], "/")
+            if node.args: return _resolve_cmds(node.args[0], env, seen)
     return [[""]]
 
 def _destructive_hit(argv: list[str], is_shell: bool, depth: int = 0) -> str | None:
