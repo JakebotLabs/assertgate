@@ -319,6 +319,35 @@ def test_destructive_control_flow_intersection() -> None:  # theater: allow - AS
     for src in clean_cases:
         assert scan_python_theater("tests/test_cf.py", src) == []
 
+def test_helper_early_return_control_flow() -> None:  # theater: allow - AST scanner test passes source strings, never runs subprocess
+    shim = "s = d / 'systemctl'; s.write_text('#!/bin/sh\\n'); s.chmod(0o755); monkeypatch.setenv('PATH', str(d))"
+    bad_cases = [
+        f"import subprocess\ndef test_l(tmp_path, monkeypatch, ready):\n    def wire(d):\n        if not ready:\n            return\n        {shim}\n    wire(tmp_path)\n    subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\ndef _wire(d, monkeypatch, ready):\n    if not ready:\n        return\n    {shim}\ndef test_m(tmp_path, monkeypatch, ready):\n    _wire(tmp_path, monkeypatch, ready)\n    subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\ndef _wire(d, monkeypatch, ready):\n    if ready:\n        {shim}\n        return\n    subprocess.run(['systemctl', 'stop'])\ndef test_after_if(tmp_path, monkeypatch, ready):\n    _wire(tmp_path, monkeypatch, ready)\n",
+        f"import subprocess\ndef _wire(d, monkeypatch, ready):\n    try:\n        if not ready:\n            return\n        {shim}\n    finally:\n        pass\ndef test_try_fin(tmp_path, monkeypatch, ready):\n    _wire(tmp_path, monkeypatch, ready)\n    subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\ndef _wire(d, monkeypatch):\n    try:\n        {shim}\n        return\n    finally:\n        s.chmod(0o644)\ndef test_fin_revoke(tmp_path, monkeypatch):\n    _wire(tmp_path, monkeypatch)\n    subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\ndef _wire(d, monkeypatch, bad):\n    {shim}\n    if bad:\n        s.chmod(0o644)\n        return\ndef test_ret_revoke(tmp_path, monkeypatch, bad):\n    _wire(tmp_path, monkeypatch, bad)\n    subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\ndef _wire(d, monkeypatch, xs):\n    for x in xs:\n        if x:\n            return\n    {shim}\ndef test_loop_ret(tmp_path, monkeypatch, xs):\n    _wire(tmp_path, monkeypatch, xs)\n    subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\nimport os\nfrom unittest.mock import patch\ndef _wire(d):\n    s = d / 'systemctl'; s.write_text('#!/bin/sh\\n'); s.chmod(0o755)\n    with patch.dict(os.environ, {{'PATH': str(d)}}):\n        return\ndef test_with_ret(tmp_path):\n    _wire(tmp_path)\n    subprocess.run(['systemctl', 'stop'])\n",
+        "import subprocess\ndef _wire(d, monkeypatch):\n    return subprocess.run(['systemctl', 'stop'])\ndef test_ret_expr(tmp_path, monkeypatch):\n    _wire(tmp_path, monkeypatch)\n",
+        f"import subprocess\ndef _wire(d, monkeypatch):\n    return\n    {shim}\ndef test_dead(tmp_path, monkeypatch):\n    _wire(tmp_path, monkeypatch)\n    subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\ndef _inner(d, monkeypatch, ready):\n    if not ready:\n        return\n    {shim}\ndef _outer(d, monkeypatch, ready):\n    _inner(d, monkeypatch, ready)\ndef test_nested(tmp_path, monkeypatch, ready):\n    _outer(tmp_path, monkeypatch, ready)\n    subprocess.run(['systemctl', 'stop'])\n",
+        f"from contextlib import contextmanager\nimport subprocess\n@contextmanager\ndef rev(d):\n    yield\n    (d / 'systemctl').chmod(0o644)\ndef _wire(d, monkeypatch):\n    {shim}\n    with rev(d):\n        return\ndef test_cm_rev(tmp_path, monkeypatch):\n    _wire(tmp_path, monkeypatch)\n    subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\ndef _wire(d, monkeypatch):\n    try:\n        {shim}\n        raise RuntimeError()\n    finally:\n        return\ndef test_fin_ret(tmp_path, monkeypatch):\n    _wire(tmp_path, monkeypatch)\n    subprocess.run(['systemctl', 'stop'])\n",
+    ]
+    clean_cases = [
+        f"import subprocess\ndef _wire(d, monkeypatch, done):\n    {shim}\n    if done:\n        return\n    assert 1 + 1 == 2\ndef test_post_shim_ret(tmp_path, monkeypatch, done):\n    _wire(tmp_path, monkeypatch, done)\n    subprocess.run(['systemctl', 'status'])\n",
+        f"import subprocess\ndef _wire(d, monkeypatch):\n    try:\n        return\n    finally:\n        {shim}\ndef test_fin_shim(tmp_path, monkeypatch):\n    _wire(tmp_path, monkeypatch)\n    subprocess.run(['systemctl', 'status'])\n",
+        f"import subprocess\ndef _wire(d, monkeypatch, ok):\n    if not ok:\n        raise RuntimeError('nope')\n    {shim}\ndef test_raise_guard(tmp_path, monkeypatch, ok):\n    _wire(tmp_path, monkeypatch, ok)\n    subprocess.run(['systemctl', 'status'])\n",
+        f"import subprocess\ndef test_dead_after_ret():\n    return\n    subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\ndef _wire(d, monkeypatch):\n    {shim}\n    if False:\n        return\ndef test_both_shimmed(tmp_path, monkeypatch):\n    _wire(tmp_path, monkeypatch)\n    subprocess.run(['systemctl', 'status'])\n",
+    ]
+    for src in bad_cases:
+        assert _rules(scan_python_theater("tests/test_ret.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}
+    for src in clean_cases:
+        assert scan_python_theater("tests/test_ret.py", src) == []
+
 def test_syntax_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"):
         scan_python_theater("tests/broken.py", "def broken(:\n")

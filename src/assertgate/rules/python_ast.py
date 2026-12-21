@@ -39,6 +39,7 @@ _MAX_CMDS = 32
 _Bind = tuple[ast.AST, dict[str, list["_Bind"]]]
 _Env = dict[str, list[_Bind]]
 _Scope = dict[str, str]
+_Fx = tuple[list[_Bind], dict[str, list[_Bind]], dict[str, set[tuple[str, ...]]], set[tuple[str, ...]], dict[tuple[str, ...], tuple[str, ...]]]
 class _ClsRef(NamedTuple): node: ast.ClassDef; def_env: _Env; is_mod: bool; methods: dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, str]]; bases: tuple["_ClsRef", ...]; def_scope: _Scope
 class _InstRef(NamedTuple): cls: _ClsRef
 class _FnRef(NamedTuple): node: ast.FunctionDef | ast.AsyncFunctionDef; def_env: _Env; is_mod: bool; kind: str = "fn"; owner_cls: _ClsRef | None = None; def_cls: _ClsRef | None = None; recv: _ClsRef | _InstRef | None = None; skip_self: bool = False; def_scope: _Scope | None = None
@@ -572,6 +573,7 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
     call_stack: set[int] = set()
     fn_scope, fn_helpers = dict(mod_scope), dict(mod_helpers)
     cur_thk: _ThunkEnv = {}
+    cur_ret: list[_Fx] = []
     cur_ctx: _Ctx = (owner_cls, owner_cls, None)
     for nm in _param_names(fn.args): fn_scope.pop(nm, None); fn_helpers.pop(nm, None)
     if owner_cls is not None and (all_pos := [*fn.args.posonlyargs, *fn.args.args]) and (mode := _method_mode(fn)) != "static":
@@ -599,10 +601,10 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
             elif dv is not None: _b(p.arg, dv, def_env, def_sc, def_hlp, [], rctx)
 
     def call_helper(ref: _FnRef, call: ast.Call, env: _Env, scope: _Scope, helpers: _Helpers, atk: dict[int, list[_Thunk]] | None = None, ktk: dict[str, list[_Thunk]] | None = None, phase: str = "full", thk_snap: _ThunkEnv | None = None, ctx_snap: _Ctx | None = None) -> Finding | None:
-        nonlocal cur_thk, cur_ctx
+        nonlocal cur_thk, cur_ret, cur_ctx
         hnode, def_env, is_mod = ref.node, ref.def_env, ref.is_mod
         if id(hnode) in call_stack: return None
-        snap, snap_sc, snap_hlp, o_thk, o_ctx = dict(env), dict(scope), dict(helpers), cur_thk, cur_ctx
+        snap, snap_sc, snap_hlp, o_thk, o_ret, o_ctx = dict(env), dict(scope), dict(helpers), cur_thk, cur_ret, cur_ctx
         use_ctx, use_thk = ctx_snap or cur_ctx, thk_snap if thk_snap is not None else cur_thk
         def_sc = ref.def_scope if (is_mod and ref.def_scope is not None) else (mod_scope if is_mod else scope)
         def_hlp, rctx = (mod_helpers if is_mod else helpers), (ref.owner_cls, ref.def_cls, ref.recv)
@@ -612,9 +614,16 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
         if shift and ref.recv is not None: c_env.pop(all_pos[0].arg, None); c_hlp[all_pos[0].arg] = ref.recv
         _run_args(call, hnode, c_env, c_sc, c_hlp, c_thk, snap, snap_sc, snap_hlp, use_ctx, def_env, def_sc, def_hlp, rctx, atk or {}, ktk or {}, shift)
         stmts = hnode.body if phase == "full" else _split_cm_body(hnode.body)[0 if phase == "enter" else 1]
-        call_stack.add(id(hnode)); cur_thk, cur_ctx = c_thk, rctx
-        try: return walk_stmts(stmts, c_env, c_sc, c_hlp)
-        finally: call_stack.discard(id(hnode)); cur_thk, cur_ctx = o_thk, o_ctx
+        ret_exits: list[_Fx] = []
+        call_stack.add(id(hnode)); cur_thk, cur_ret, cur_ctx = c_thk, ret_exits, rctx
+        try:
+            bad, falls = walk_stmts(stmts, c_env, c_sc, c_hlp)
+            if bad: return bad
+            if ret_exits:
+                _restore_fx(_fx_reduce([*ret_exits, _snap_fx()] if falls else ret_exits))
+            return None
+        finally:
+            call_stack.discard(id(hnode)); cur_thk, cur_ret, cur_ctx = o_thk, o_ret, o_ctx
 
     def run_thunks(thunks: list[_Thunk], want: str, phase: str | None = None) -> Finding | None:
         for t in thunks:
@@ -652,15 +661,15 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
             symlinks[lparts] = tparts
             exec_paths.discard(lparts)
 
-    def _snap_fx() -> tuple[list[_Bind], dict[str, list[_Bind]], dict[str, set[tuple[str, ...]]], set[tuple[str, ...]], dict[tuple[str, ...], tuple[str, ...]]]:
+    def _snap_fx() -> _Fx:
         return list(global_paths), {k: list(v) for k, v in env_paths.items()}, {k: set(v) for k, v in shim_paths.items()}, set(exec_paths), dict(symlinks)
 
-    def _restore_fx(st: tuple[list[_Bind], dict[str, list[_Bind]], dict[str, set[tuple[str, ...]]], set[tuple[str, ...]], dict[tuple[str, ...], tuple[str, ...]]]) -> None:
+    def _restore_fx(st: _Fx) -> None:
         nonlocal global_paths, env_paths, shim_paths, exec_paths, symlinks
         global_paths, env_paths = list(st[0]), {k: list(v) for k, v in st[1].items()}
         shim_paths, exec_paths, symlinks = {k: set(v) for k, v in st[2].items()}, set(st[3]), dict(st[4])
 
-    def _fx_join(a: tuple[list[_Bind], dict[str, list[_Bind]], dict[str, set[tuple[str, ...]]], set[tuple[str, ...]], dict[tuple[str, ...], tuple[str, ...]]], b: tuple[list[_Bind], dict[str, list[_Bind]], dict[str, set[tuple[str, ...]]], set[tuple[str, ...]], dict[tuple[str, ...], tuple[str, ...]]]) -> tuple[list[_Bind], dict[str, list[_Bind]], dict[str, set[tuple[str, ...]]], set[tuple[str, ...]], dict[tuple[str, ...], tuple[str, ...]]]:
+    def _fx_join(a: _Fx, b: _Fx) -> _Fx:
         return (
             [x for x in a[0] if x in b[0]],
             {k: [x for x in a[1][k] if x in b[1][k]] for k in set(a[1]) & set(b[1])},
@@ -669,7 +678,13 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
             {k: v for k, v in a[4].items() if b[4].get(k) == v},
         )
 
-    def _intersect_fx(a: tuple[list[_Bind], dict[str, list[_Bind]], dict[str, set[tuple[str, ...]]], set[tuple[str, ...]], dict[tuple[str, ...], tuple[str, ...]]], b: tuple[list[_Bind], dict[str, list[_Bind]], dict[str, set[tuple[str, ...]]], set[tuple[str, ...]], dict[tuple[str, ...], tuple[str, ...]]]) -> None:
+    def _fx_reduce(items: list[_Fx]) -> _Fx:
+        res = items[0]
+        for st in items[1:]:
+            res = _fx_join(res, st)
+        return res
+
+    def _intersect_fx(a: _Fx, b: _Fx) -> None:
         _restore_fx(_fx_join(a, b))
 
     def _merge_env(dst: _Env, *sources: _Env) -> None:
@@ -817,10 +832,18 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
     def _merge_thk(ta: _ThunkEnv, tb: _ThunkEnv) -> _ThunkEnv:
         return {k: v for k, v in ta.items() if tb.get(k) == v}
 
-    def walk_stmts(stmts: list[ast.stmt], env: _Env, scope: _Scope, helpers: _Helpers) -> Finding | None:
-        nonlocal global_paths, env_paths, shim_paths, exec_paths, symlinks, cur_thk
+    def walk_stmts(stmts: list[ast.stmt], env: _Env, scope: _Scope, helpers: _Helpers) -> tuple[Finding | None, bool]:
+        nonlocal global_paths, env_paths, shim_paths, exec_paths, symlinks, cur_thk, cur_ret
         for s in stmts:
-            if isinstance(s, (ast.Import, ast.ImportFrom)):
+            if isinstance(s, ast.Return):
+                if s.value is not None and (bad := scan_expr(s.value, env, scope, helpers)): return bad, True
+                cur_ret.append(_snap_fx())
+                return None, False
+            elif isinstance(s, ast.Raise):
+                for child in ast.iter_child_nodes(s):
+                    if bad := scan_expr(child, env, scope, helpers): return bad, True
+                return None, False
+            elif isinstance(s, (ast.Import, ast.ImportFrom)):
                 _apply_import(scope, s)
                 for a in s.names:
                     if a.name != "*": nm = a.asname or a.name.split(".", 1)[0]; helpers.pop(nm, None); cur_thk.pop(nm, None)
@@ -830,103 +853,158 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
                 helpers[s.name] = _build_cls(s, dict(env), scope, helpers, False); scope.pop(s.name, None); cur_thk.pop(s.name, None)
             elif isinstance(s, ast.Assign) or (isinstance(s, ast.AnnAssign) and s.value is not None):
                 val_thk: list[_Thunk] = []
-                if bad := scan_expr(s.value, env, scope, helpers, val_thk): return bad  # type: ignore[arg-type]
+                if bad := scan_expr(s.value, env, scope, helpers, val_thk): return bad, True  # type: ignore[arg-type]
                 snap, orig_sc, orig_hlp = dict(env), dict(scope), dict(helpers)
                 for t in (s.targets if isinstance(s, ast.Assign) else (s.target,)):
                     assign_target(t, s.value, env, snap, scope, orig_sc, helpers, orig_hlp)  # type: ignore[arg-type]
                     if isinstance(t, ast.Name) and val_thk: cur_thk[t.id] = list(val_thk)
             elif isinstance(s, ast.AugAssign):
-                if bad := scan_expr(s.value, env, scope, helpers): return bad
+                if bad := scan_expr(s.value, env, scope, helpers): return bad, True
                 _drop(s.target, scope, helpers)
             elif isinstance(s, (ast.With, ast.AsyncWith)):
                 saved, is_async, exit_thk = list(global_paths), isinstance(s, ast.AsyncWith), []
                 want_kind = "acm" if is_async else "cm"
                 for item in s.items:
                     items: list[_Thunk] = []
-                    if bad := scan_expr(item.context_expr, env, scope, helpers, items): return bad
+                    if bad := scan_expr(item.context_expr, env, scope, helpers, items): return bad, True
                     c = item.context_expr
                     if isinstance(c, ast.Call) and (_chain(c.func) or "").endswith("patch.dict") and len(c.args) >= 2 and _is_environ_target(c.args[0]):
                         vals = [(v, dict(env)) for v in _dict_path_vals(c.args[1])] + [(k.value, dict(env)) for k in c.keywords if k.arg == "PATH"]
                         if vals: global_paths = vals
                         elif any(k.arg == "clear" and isinstance(k.value, ast.Constant) and k.value.value for k in c.keywords): global_paths = []
-                    if bad := run_thunks(items, want_kind, "enter"): return bad
+                    if bad := run_thunks(items, want_kind, "enter"): return bad, True
                     exit_thk.extend(t for t in items if t.kind == want_kind)
                     if isinstance(h := _resolve_hlp(c, helpers, cur_ctx), _InstRef) and (m := _bind_method(h, "__aenter__" if is_async else "__enter__")):
-                        if m.kind == ("coro" if is_async else "fn") and (bad := call_helper(m, ast.Call(c, [], []), env, scope, helpers)): return bad
+                        if m.kind == ("coro" if is_async else "fn") and (bad := call_helper(m, ast.Call(c, [], []), env, scope, helpers)): return bad, True
                     if item.optional_vars is not None: _drop(item.optional_vars, scope, helpers)
-                bad = walk_stmts(s.body, env, scope, helpers)
-                global_paths = saved
-                if bad or (bad := run_thunks(list(reversed(exit_thk)), want_kind, "exit")): return bad
+                o_ret = cur_ret; body_ret: list[_Fx] = []; cur_ret = body_ret
+                bad, b_falls = walk_stmts(s.body, env, scope, helpers)
+                cur_ret = o_ret
+                if bad: return bad, True
+                body_fx, rev_exit = _snap_fx(), list(reversed(exit_thk))
+                if body_ret:
+                    _restore_fx((saved, *_fx_reduce(body_ret)[1:]))
+                    if bad := run_thunks(rev_exit, want_kind, "exit"): return bad, True
+                    cur_ret.append(_snap_fx())
+                _restore_fx((saved, *body_fx[1:]))
+                if not b_falls: return None, False
+                if bad := run_thunks(rev_exit, want_kind, "exit"): return bad, True
             elif isinstance(s, ast.If):
-                if bad := scan_expr(s.test, env, scope, helpers): return bad
-                env_a, env_b, sc_a, sc_b, sc_saved = dict(env), dict(env), dict(scope), dict(scope), dict(scope)
-                h_a, h_b, h_saved, t_saved, fx_saved = dict(helpers), dict(helpers), dict(helpers), dict(cur_thk), _snap_fx()
+                if bad := scan_expr(s.test, env, scope, helpers): return bad, True
+                env_a, env_b, sc_a, sc_b = dict(env), dict(env), dict(scope), dict(scope)
+                h_a, h_b, t_saved, fx_saved = dict(helpers), dict(helpers), dict(cur_thk), _snap_fx()
                 cur_thk = dict(t_saved)
-                if bad := walk_stmts(s.body, env_a, sc_a, h_a): return bad
+                bad, falls_a = walk_stmts(s.body, env_a, sc_a, h_a)
+                if bad: return bad, True
                 t_a, fx_a = dict(cur_thk), _snap_fx()
                 cur_thk = dict(t_saved); _restore_fx(fx_saved)
-                if bad := walk_stmts(s.orelse, env_b, sc_b, h_b): return bad
+                bad, falls_b = walk_stmts(s.orelse, env_b, sc_b, h_b)
+                if bad: return bad, True
                 t_b, fx_b = dict(cur_thk), _snap_fx()
-                _restore_fx(_fx_join(fx_a, fx_b if s.orelse else fx_saved))
-                merged_sc = _merge_scopes(sc_a, sc_b) if s.orelse else _merge_scopes(sc_saved, sc_a)
-                scope.clear(); scope.update(merged_sc)
-                merged_h = {k: v for k, v in h_a.items() if h_b.get(k) == v} if s.orelse else {k: v for k, v in h_saved.items() if h_a.get(k) == v}
-                helpers.clear(); helpers.update(merged_h)
-                cur_thk = _merge_thk(t_a, t_b) if s.orelse else _merge_thk(t_saved, t_a)
-                env.clear(); _merge_env(env, env_a, env_b)
+                if falls_a and falls_b:
+                    _restore_fx(_fx_join(fx_a, fx_b))
+                    scope.clear(); scope.update(_merge_scopes(sc_a, sc_b))
+                    helpers.clear(); helpers.update({k: v for k, v in h_a.items() if h_b.get(k) == v})
+                    cur_thk = _merge_thk(t_a, t_b)
+                    env.clear(); _merge_env(env, env_a, env_b)
+                elif falls_a:
+                    _restore_fx(fx_a); scope.clear(); scope.update(sc_a); helpers.clear(); helpers.update(h_a); cur_thk = t_a
+                    env.clear(); env.update(env_a)
+                elif falls_b:
+                    _restore_fx(fx_b); scope.clear(); scope.update(sc_b); helpers.clear(); helpers.update(h_b); cur_thk = t_b
+                    env.clear(); env.update(env_b)
+                else:
+                    return None, False
             elif isinstance(s, (ast.For, ast.AsyncFor, ast.While)):
-                if bad := scan_expr(s.test if isinstance(s, ast.While) else s.iter, env, scope, helpers): return bad
+                if bad := scan_expr(s.test if isinstance(s, ast.While) else s.iter, env, scope, helpers): return bad, True
                 pre_env, pre_sc, pre_h, pre_t, pre_fx = dict(env), dict(scope), dict(helpers), dict(cur_thk), _snap_fx()
                 b_env, b_sc, b_h = dict(pre_env), dict(pre_sc), dict(pre_h)
                 cur_thk = dict(pre_t)
                 if not isinstance(s, ast.While): _drop(s.target, b_sc, b_h)
-                if bad := walk_stmts(s.body, b_env, b_sc, b_h): return bad
-                merged_sc, merged_h = _merge_scopes(pre_sc, b_sc), {k: v for k, v in pre_h.items() if b_h.get(k) == v}
-                merged_t, merged_fx = _merge_thk(pre_t, cur_thk), _fx_join(pre_fx, _snap_fx())
-                _merge_env(env, b_env)
+                bad, b_falls = walk_stmts(s.body, b_env, b_sc, b_h)
+                if bad: return bad, True
+                if b_falls:
+                    merged_sc, merged_h = _merge_scopes(pre_sc, b_sc), {k: v for k, v in pre_h.items() if b_h.get(k) == v}
+                    merged_t, merged_fx = _merge_thk(pre_t, cur_thk), _fx_join(pre_fx, _snap_fx())
+                    _merge_env(env, b_env)
+                else:
+                    merged_sc, merged_h, merged_t, merged_fx = pre_sc, pre_h, pre_t, pre_fx
                 if s.orelse:
                     o_env, o_sc, o_h = dict(env), dict(merged_sc), dict(merged_h)
                     cur_thk = dict(merged_t); _restore_fx(merged_fx)
-                    if bad := walk_stmts(s.orelse, o_env, o_sc, o_h): return bad
-                    merged_sc, merged_h = _merge_scopes(merged_sc, o_sc), {k: v for k, v in merged_h.items() if o_h.get(k) == v}
-                    merged_t, merged_fx = _merge_thk(merged_t, cur_thk), _fx_join(merged_fx, _snap_fx())
-                    _merge_env(env, o_env)
+                    bad, o_falls = walk_stmts(s.orelse, o_env, o_sc, o_h)
+                    if bad: return bad, True
+                    if o_falls:
+                        merged_sc, merged_h = _merge_scopes(merged_sc, o_sc), {k: v for k, v in merged_h.items() if o_h.get(k) == v}
+                        merged_t, merged_fx = _merge_thk(merged_t, cur_thk), _fx_join(merged_fx, _snap_fx())
+                        _merge_env(env, o_env)
                 scope.clear(); scope.update(merged_sc); helpers.clear(); helpers.update(merged_h)
                 cur_thk = merged_t; _restore_fx(merged_fx)
             elif isinstance(s, (ast.Try, ast.TryStar)):
                 pre_env, pre_sc, pre_h, pre_t, pre_fx = dict(env), dict(scope), dict(helpers), dict(cur_thk), _snap_fx()
+                o_ret = cur_ret; body_ret: list[_Fx] = []; try_ret: list[_Fx] = []
                 b_env, b_sc, b_h = dict(pre_env), dict(pre_sc), dict(pre_h)
-                if bad := walk_stmts(s.body, b_env, b_sc, b_h): return bad
-                body_fx = _snap_fx()
-                n_env, n_sc, n_h = dict(b_env), dict(b_sc), dict(b_h)
-                if s.orelse and (bad := walk_stmts(s.orelse, n_env, n_sc, n_h)): return bad
-                merged_sc, merged_h, merged_t, merged_fx = n_sc, n_h, dict(cur_thk), _snap_fx()
-                env.clear(); _merge_env(env, n_env)
-                h_entry_fx = _fx_join(pre_fx, body_fx)
+                cur_ret = body_ret
+                bad, b_falls = walk_stmts(s.body, b_env, b_sc, b_h)
+                cur_ret = o_ret
+                if bad: return bad, True
+                body_fx = _snap_fx(); try_ret.extend(body_ret)
+                n_falls, n_env, n_sc, n_h, n_t, n_fx = b_falls, dict(b_env), dict(b_sc), dict(b_h), dict(cur_thk), body_fx
+                if b_falls and s.orelse:
+                    ol_ret: list[_Fx] = []; cur_ret = ol_ret
+                    bad, n_falls = walk_stmts(s.orelse, n_env, n_sc, n_h)
+                    cur_ret = o_ret
+                    if bad: return bad, True
+                    n_t, n_fx = dict(cur_thk), _snap_fx(); try_ret.extend(ol_ret)
+                exits: list[tuple[_Env, _Scope, _Helpers, _ThunkEnv, _Fx]] = [(n_env, n_sc, n_h, n_t, n_fx)] if n_falls else []
+                all_envs: list[_Env] = [b_env, n_env]
+                h_entry_fx = _fx_join(pre_fx, _fx_reduce([body_fx, *body_ret]) if b_falls else (_fx_reduce(body_ret) if body_ret else body_fx))
                 for h in s.handlers:
                     h_env, h_sc, h_hlp = dict(pre_env), dict(pre_sc), dict(pre_h)
-                    cur_thk = dict(pre_t); _restore_fx(h_entry_fx)
+                    h_ret: list[_Fx] = []
+                    cur_thk, cur_ret = dict(pre_t), h_ret; _restore_fx(h_entry_fx)
                     if h.name: h_sc.pop(h.name, None); h_hlp.pop(h.name, None); cur_thk.pop(h.name, None)
-                    if bad := walk_stmts(h.body, h_env, h_sc, h_hlp): return bad
-                    merged_sc = _merge_scopes(merged_sc, h_sc)
-                    merged_h = {k: v for k, v in merged_h.items() if h_hlp.get(k) == v}
-                    merged_t = _merge_thk(merged_t, cur_thk)
-                    merged_fx = _fx_join(merged_fx, _snap_fx())
-                    _merge_env(env, h_env)
+                    bad, h_falls = walk_stmts(h.body, h_env, h_sc, h_hlp)
+                    cur_ret = o_ret
+                    if bad: return bad, True
+                    try_ret.extend(h_ret); all_envs.append(h_env)
+                    if h_falls: exits.append((h_env, h_sc, h_hlp, dict(cur_thk), _snap_fx()))
+                env.clear()
+                if exits: _merge_env(env, *(e[0] for e in exits))
+                fin_env = dict(pre_env); _merge_env(fin_env, *all_envs)
+                if exits:
+                    merged_sc, merged_h, merged_t, merged_fx = exits[0][1], exits[0][2], exits[0][3], exits[0][4]
+                    for _, e_sc, e_h, e_t, e_fx in exits[1:]:
+                        merged_sc = _merge_scopes(merged_sc, e_sc)
+                        merged_h = {k: v for k, v in merged_h.items() if e_h.get(k) == v}
+                        merged_t = _merge_thk(merged_t, e_t)
+                        merged_fx = _fx_join(merged_fx, e_fx)
                 if s.finalbody:
-                    cur_thk = dict(pre_t); _restore_fx(h_entry_fx)
-                    if bad := walk_stmts(s.finalbody, dict(env), dict(pre_sc), dict(pre_h)): return bad
-                    cur_thk = dict(merged_t); _restore_fx(merged_fx)
-                    if bad := walk_stmts(s.finalbody, env, merged_sc, merged_h): return bad
-                    merged_t, merged_fx = dict(cur_thk), _snap_fx()
+                    cur_thk, cur_ret = dict(pre_t), o_ret; _restore_fx(h_entry_fx)
+                    bad, _ = walk_stmts(s.finalbody, dict(fin_env), dict(pre_sc), dict(pre_h))
+                    if bad: return bad, True
+                    if try_ret:
+                        cur_thk, cur_ret = dict(pre_t), o_ret; _restore_fx(_fx_reduce(try_ret))
+                        bad, fin_rfalls = walk_stmts(s.finalbody, dict(fin_env), dict(pre_sc), dict(pre_h))
+                        if bad: return bad, True
+                        if fin_rfalls: cur_ret.append(_snap_fx())
+                    if exits:
+                        cur_thk, cur_ret = dict(merged_t), o_ret; _restore_fx(merged_fx)
+                        bad, fin_falls = walk_stmts(s.finalbody, env, merged_sc, merged_h)
+                        if bad: return bad, True
+                        if not fin_falls: return None, False
+                        merged_t, merged_fx = dict(cur_thk), _snap_fx()
+                else:
+                    cur_ret.extend(try_ret)
+                if not exits: return None, False
                 scope.clear(); scope.update(merged_sc); helpers.clear(); helpers.update(merged_h)
                 cur_thk = merged_t; _restore_fx(merged_fx)
             else:
                 for child in ast.iter_child_nodes(s):
-                    if bad := scan_expr(child, env, scope, helpers): return bad
-        return None
+                    if bad := scan_expr(child, env, scope, helpers): return bad, True
+        return None, True
 
-    return walk_stmts(fn.body, dict(mod_env), fn_scope, fn_helpers)
+    return walk_stmts(fn.body, dict(mod_env), fn_scope, fn_helpers)[0]
 
 def _shadow_target(scope: _Scope, target: ast.AST) -> None:
     for nm in _target_names(target): scope.pop(nm, None)
