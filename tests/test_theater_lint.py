@@ -473,6 +473,101 @@ def test_class_c_subprocess_assignment_shadowing(tmp_path: Path, capsys: pytest.
     assert out.out == ""
 
 
+def test_class_c_try_handler_raise_point_shadowing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    sample = tmp_path / "test_try_shadow.py"
+    sample.write_text(
+        "from subprocess import run\n"
+        "def _boom():\n"
+        "    raise RuntimeError('boom')\n"
+        "def test_shadow_before_raise_safe(fake_run):\n"
+        "    try:\n"
+        "        run = fake_run\n"
+        "        _boom()\n"
+        "    except RuntimeError:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_lambda_shadow_before_raise_safe():\n"
+        "    try:\n"
+        "        run = lambda cmd: type('R', (), {'returncode': 0})()\n"
+        "        raise ValueError('x')\n"
+        "    except ValueError:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_shadow_before_raise_finally_safe(fake_run):\n"
+        "    try:\n"
+        "        run = fake_run\n"
+        "        _boom()\n"
+        "    except RuntimeError:\n"
+        "        pass\n"
+        "    finally:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_shadow_before_raise_after_try_safe(fake_run):\n"
+        "    try:\n"
+        "        run = fake_run\n"
+        "        _boom()\n"
+        "    except RuntimeError:\n"
+        "        return\n"
+        "    assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_raise_before_shadow_flags(fake_run):\n"
+        "    try:\n"
+        "        _boom()\n"
+        "        run = fake_run\n"
+        "    except RuntimeError:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_raising_rhs_before_handler_flags():\n"
+        "    try:\n"
+        "        run = _boom()\n"
+        "    except RuntimeError:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_branch_only_shadow_in_try_flags(flag, fake_run):\n"
+        "    try:\n"
+        "        if flag:\n"
+        "            run = fake_run\n"
+        "        _boom()\n"
+        "    except RuntimeError:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_handlers_do_not_leak_shadow_or_import(fake_run):\n"
+        "    try:\n"
+        "        _boom()\n"
+        "    except ValueError as run:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "    except RuntimeError:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_after_handler_param_shadow_clears_or_flags(fake_run):\n"
+        "    try:\n"
+        "        run = fake_run\n"
+        "        _boom()\n"
+        "    except RuntimeError:\n"
+        "        from subprocess import run\n"
+        "        return\n"
+        "    finally:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_unbound_rhs_may_raise_nameerror_flags():\n"
+        "    try:\n"
+        "        run = missing_fake\n"
+        "    except NameError:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n",
+        encoding="utf-8",
+    )
+    rc = _LINT.main([str(sample)])
+    out = capsys.readouterr()
+    assert rc == 1
+    for safe_fn in (
+        "test_shadow_before_raise_safe",
+        "test_lambda_shadow_before_raise_safe",
+        "test_shadow_before_raise_finally_safe",
+        "test_shadow_before_raise_after_try_safe",
+    ):
+        assert safe_fn not in out.out
+    for bad_fn in (
+        "test_raise_before_shadow_flags",
+        "test_raising_rhs_before_handler_flags",
+        "test_branch_only_shadow_in_try_flags",
+        "test_handlers_do_not_leak_shadow_or_import",
+        "test_after_handler_param_shadow_clears_or_flags",
+        "test_unbound_rhs_may_raise_nameerror_flags",
+    ):
+        assert f"class_C_destructive_unshimmed] {bad_fn}" in out.out
+
+
 def test_parse_error_and_missing_path_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     broken = tmp_path / "test_broken.py"
     broken.write_text("def test_bad(:\n    pass\n", encoding="utf-8")
