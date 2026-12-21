@@ -232,6 +232,130 @@ def test_class_c_same_name_helper_param(tmp_path: Path, capsys: pytest.CaptureFi
         assert safe_fn not in out.out
 
 
+def test_class_c_subprocess_import_forms(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    direct = tmp_path / "test_direct_import.py"
+    direct.write_text(
+        "from subprocess import Popen, run, run as exec_cmd\n"
+        "def test_direct_run_unshimmed():\n"
+        "    assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_direct_run_with_unrelated_tmp_path(tmp_path):\n"
+        "    (tmp_path / 'note.txt').write_text('ok')\n"
+        "    assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_direct_run_cwd_tmp_path_is_not_shim(tmp_path):\n"
+        "    assert run(\n"
+        "        ['systemctl', 'restart', 'demo'],\n"
+        "        cwd=tmp_path,\n"
+        "    ).returncode == 0\n"
+        "def test_direct_run_help_cannot_mask_restart(tmp_path):\n"
+        "    (tmp_path / 'note.txt').write_text('ok')\n"
+        "    assert run(['systemctl', '--help']).returncode == 0\n"
+        "    assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_aliased_run_unshimmed():\n"
+        "    assert exec_cmd(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_direct_popen_unshimmed():\n"
+        "    assert Popen(['systemctl', 'restart', 'demo']).wait() == 0\n"
+        "def test_direct_run_shimmed(tmp_path):\n"
+        "    shim = tmp_path / 'systemctl'\n"
+        "    shim.write_text('#!/bin/sh\\nexit 0\\n')\n"
+        "    assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_direct_run_help_only():\n"
+        "    assert run(['systemctl', '--help']).returncode == 0\n"
+        "def test_param_shadows_direct_run(run):\n"
+        "    assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_reimport_shadows_direct_run():\n"
+        "    from custom_runner import run\n"
+        "    assert run(['systemctl', 'restart', 'demo']).returncode == 0\n",
+        encoding="utf-8",
+    )
+    rc = _LINT.main([str(direct)])
+    out = capsys.readouterr()
+    assert rc == 1
+    for bad_fn in (
+        "test_direct_run_unshimmed",
+        "test_direct_run_with_unrelated_tmp_path",
+        "test_direct_run_cwd_tmp_path_is_not_shim",
+        "test_direct_run_help_cannot_mask_restart",
+        "test_aliased_run_unshimmed",
+        "test_direct_popen_unshimmed",
+    ):
+        assert f"class_C_destructive_unshimmed] {bad_fn}" in out.out
+    for safe_fn in (
+        "test_direct_run_shimmed",
+        "test_direct_run_help_only",
+        "test_param_shadows_direct_run",
+        "test_reimport_shadows_direct_run",
+    ):
+        assert safe_fn not in out.out
+
+    aliased = tmp_path / "test_aliased_import.py"
+    aliased.write_text(
+        "import subprocess as sp\n"
+        "def _exec(cmd):\n"
+        "    return sp.run(cmd)\n"
+        "def test_alias_unshimmed():\n"
+        "    assert sp.run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_alias_with_unrelated_tmp_path(tmp_path):\n"
+        "    (tmp_path / 'note.txt').write_text('ok')\n"
+        "    assert sp.check_output(['systemctl', 'restart', 'demo']) == b''\n"
+        "def test_alias_helper_var():\n"
+        "    cmd = ['/usr/bin/systemctl', 'restart', 'demo']\n"
+        "    assert _exec(cmd).returncode == 0\n"
+        "def test_alias_shimmed(tmp_path):\n"
+        "    shim = tmp_path / 'systemctl'\n"
+        "    shim.write_text('#!/bin/sh\\nexit 0\\n')\n"
+        "    assert sp.run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_alias_shadowed_by_other_import():\n"
+        "    import other as sp\n"
+        "    assert sp.run(['systemctl', 'restart', 'demo']).returncode == 0\n",
+        encoding="utf-8",
+    )
+    rc = _LINT.main([str(aliased)])
+    out = capsys.readouterr()
+    assert rc == 1
+    for bad_fn in ("test_alias_unshimmed", "test_alias_with_unrelated_tmp_path", "test_alias_helper_var"):
+        assert f"class_C_destructive_unshimmed] {bad_fn}" in out.out
+    for safe_fn in ("test_alias_shimmed", "test_alias_shadowed_by_other_import"):
+        assert safe_fn not in out.out
+
+    local_and_star = tmp_path / "test_local_and_star.py"
+    local_and_star.write_text(
+        "def test_local_direct_import():\n"
+        "    from subprocess import run\n"
+        "    assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_local_alias_import():\n"
+        "    import subprocess as sp\n"
+        "    assert sp.call(['systemctl', 'restart', 'demo']) == 0\n"
+        "def test_conditional_local_import(flag):\n"
+        "    if flag:\n"
+        "        from subprocess import run\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "    assert True\n"
+        "def test_unrelated_run_without_import():\n"
+        "    def run(cmd):\n"
+        "        return cmd\n"
+        "    assert run(['systemctl', 'restart', 'demo'])[0] == 'systemctl'\n",
+        encoding="utf-8",
+    )
+    rc = _LINT.main([str(local_and_star)])
+    out = capsys.readouterr()
+    assert rc == 1
+    for bad_fn in ("test_local_direct_import", "test_local_alias_import", "test_conditional_local_import"):
+        assert f"class_C_destructive_unshimmed] {bad_fn}" in out.out
+    assert "test_unrelated_run_without_import" not in out.out
+
+    star = tmp_path / "test_star_import.py"
+    star.write_text(
+        "from subprocess import *\n"
+        "def test_star_check_call():\n"
+        "    assert check_call(['systemctl', 'restart', 'demo']) == 0\n",
+        encoding="utf-8",
+    )
+    rc = _LINT.main([str(star)])
+    out = capsys.readouterr()
+    assert rc == 1
+    assert "class_C_destructive_unshimmed] test_star_check_call" in out.out
+
+
 def test_parse_error_and_missing_path_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     broken = tmp_path / "test_broken.py"
     broken.write_text("def test_bad(:\n    pass\n", encoding="utf-8")

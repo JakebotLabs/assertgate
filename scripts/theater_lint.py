@@ -243,62 +243,156 @@ def _call_strings(
     return out, amb
 
 
-def _collect_calls_in_stmts(
-    stmts: list[ast.stmt], env: dict[str, list[_Binding]], out: list[tuple[ast.Call, dict[str, list[_Binding]]]]
-) -> dict[str, list[_Binding]]:
-    cur = dict(env)
+def _apply_import(stmt: ast.stmt, imports: dict[str, str]) -> None:
+    if isinstance(stmt, ast.Import):
+        for alias in stmt.names:
+            name = alias.asname or alias.name.split(".", 1)[0]
+            if alias.name == "subprocess" and (alias.asname or "." not in alias.name):
+                imports[name] = "module"
+            else:
+                imports[name] = "other"
+    elif isinstance(stmt, ast.ImportFrom):
+        if stmt.level == 0 and stmt.module == "subprocess":
+            for alias in stmt.names:
+                if alias.name == "*":
+                    for fn_name in SUBPROCESS_FUNCS:
+                        imports[fn_name] = "func"
+                elif alias.name in SUBPROCESS_FUNCS:
+                    imports[alias.asname or alias.name] = "func"
+                else:
+                    imports[alias.asname or alias.name] = "other"
+        else:
+            for alias in stmt.names:
+                if alias.name != "*":
+                    imports[alias.asname or alias.name] = "other"
 
-    def visit_expr(expr: ast.AST | None, snap: dict[str, list[_Binding]]) -> None:
+
+def _merge_imports(left: dict[str, str], right: dict[str, str]) -> dict[str, str]:
+    out = dict(left)
+    for k, val in right.items():
+        prev = out.get(k)
+        if prev is None or val in {"module", "func"}:
+            out[k] = val
+    return out
+
+
+def _collect_module_imports(stmts: list[ast.stmt], base: dict[str, str]) -> dict[str, str]:
+    cur = dict(base)
+    for stmt in stmts:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            _apply_import(stmt, cur)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            cur[stmt.name] = "other"
+        elif isinstance(stmt, ast.If):
+            cur = _merge_imports(_collect_module_imports(stmt.body, cur), _collect_module_imports(stmt.orelse, cur))
+        elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            body_imp = _collect_module_imports(stmt.body, cur)
+            else_imp = _collect_module_imports(stmt.orelse, _merge_imports(cur, body_imp))
+            cur = _merge_imports(cur, _merge_imports(body_imp, else_imp))
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            cur = _collect_module_imports(stmt.body, cur)
+        elif isinstance(stmt, ast.Try):
+            body_imp = _collect_module_imports(stmt.body, cur)
+            merged = _merge_imports(cur, body_imp)
+            for handler in stmt.handlers:
+                merged = _merge_imports(merged, _collect_module_imports(handler.body, merged))
+            merged = _merge_imports(merged, _collect_module_imports(stmt.orelse, body_imp))
+            cur = _collect_module_imports(stmt.finalbody, merged)
+    return cur
+
+
+def _fn_base_imports(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    module_imports: dict[str, str],
+) -> dict[str, str]:
+    out = dict(module_imports)
+    params = [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]
+    if fn.args.vararg is not None:
+        params.append(fn.args.vararg)
+    if fn.args.kwarg is not None:
+        params.append(fn.args.kwarg)
+    for param in params:
+        out[param.arg] = "other"
+    return out
+
+
+def _collect_calls_in_stmts(
+    stmts: list[ast.stmt],
+    env: dict[str, list[_Binding]],
+    imports: dict[str, str],
+    out: list[tuple[ast.Call, dict[str, list[_Binding]], dict[str, str]]],
+) -> tuple[dict[str, list[_Binding]], dict[str, str]]:
+    cur = dict(env)
+    cur_imports = dict(imports)
+
+    def visit_expr(
+        expr: ast.AST | None,
+        snap: dict[str, list[_Binding]],
+        imp_snap: dict[str, str],
+    ) -> None:
         if expr is None:
             return
         if isinstance(expr, ast.Call):
-            out.append((expr, snap))
+            out.append((expr, snap, imp_snap))
         for child in ast.iter_child_nodes(expr):
-            visit_expr(child, snap)
+            visit_expr(child, snap, imp_snap)
 
     for stmt in stmts:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        if isinstance(stmt, ast.Assign):
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            cur_imports = dict(cur_imports)
+            _apply_import(stmt, cur_imports)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            cur_imports = dict(cur_imports)
+            cur_imports[stmt.name] = "other"
+        elif isinstance(stmt, ast.Assign):
             snap = dict(cur)
-            visit_expr(stmt.value, snap)
+            visit_expr(stmt.value, snap, dict(cur_imports))
             for target in stmt.targets:
                 _bind_target(cur, target, stmt.value, _span(stmt), snap)
         elif isinstance(stmt, ast.AnnAssign):
             snap = dict(cur)
-            visit_expr(stmt.value, snap)
+            visit_expr(stmt.value, snap, dict(cur_imports))
             if stmt.value is not None:
                 _bind_target(cur, stmt.target, stmt.value, _span(stmt), snap)
         elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.op, ast.Add) and isinstance(stmt.target, ast.Name):
             snap = dict(cur)
-            visit_expr(stmt.value, snap)
+            visit_expr(stmt.value, snap, dict(cur_imports))
             cur[stmt.target.id] = [*cur.get(stmt.target.id, []), _Binding(stmt.value, snap, _span(stmt))]
         elif isinstance(stmt, ast.If):
-            visit_expr(stmt.test, dict(cur))
-            body_env = _collect_calls_in_stmts(stmt.body, cur, out)
-            else_env = _collect_calls_in_stmts(stmt.orelse, cur, out)
+            visit_expr(stmt.test, dict(cur), dict(cur_imports))
+            body_env, body_imp = _collect_calls_in_stmts(stmt.body, cur, cur_imports, out)
+            else_env, else_imp = _collect_calls_in_stmts(stmt.orelse, cur, cur_imports, out)
             cur = _merge_env(body_env, else_env)
+            cur_imports = _merge_imports(body_imp, else_imp)
         elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
-            visit_expr(stmt.test if isinstance(stmt, ast.While) else stmt.iter, dict(cur))
-            body_env = _collect_calls_in_stmts(stmt.body, cur, out)
-            else_env = _collect_calls_in_stmts(stmt.orelse, _merge_env(cur, body_env), out)
+            visit_expr(stmt.test if isinstance(stmt, ast.While) else stmt.iter, dict(cur), dict(cur_imports))
+            body_env, body_imp = _collect_calls_in_stmts(stmt.body, cur, cur_imports, out)
+            else_env, else_imp = _collect_calls_in_stmts(
+                stmt.orelse, _merge_env(cur, body_env), _merge_imports(cur_imports, body_imp), out
+            )
             cur = _merge_env(cur, _merge_env(body_env, else_env))
+            cur_imports = _merge_imports(cur_imports, _merge_imports(body_imp, else_imp))
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             for item in stmt.items:
-                visit_expr(item.context_expr, dict(cur))
-            cur = _collect_calls_in_stmts(stmt.body, cur, out)
+                visit_expr(item.context_expr, dict(cur), dict(cur_imports))
+            cur, cur_imports = _collect_calls_in_stmts(stmt.body, cur, cur_imports, out)
         elif isinstance(stmt, ast.Try):
-            body_env = _collect_calls_in_stmts(stmt.body, cur, out)
+            body_env, body_imp = _collect_calls_in_stmts(stmt.body, cur, cur_imports, out)
             merged = _merge_env(cur, body_env)
+            merged_imp = _merge_imports(cur_imports, body_imp)
             for handler in stmt.handlers:
-                merged = _merge_env(merged, _collect_calls_in_stmts(handler.body, merged, out))
-            else_env = _collect_calls_in_stmts(stmt.orelse, body_env, out)
+                h_env, h_imp = _collect_calls_in_stmts(handler.body, merged, merged_imp, out)
+                merged = _merge_env(merged, h_env)
+                merged_imp = _merge_imports(merged_imp, h_imp)
+            else_env, else_imp = _collect_calls_in_stmts(stmt.orelse, body_env, body_imp, out)
             merged = _merge_env(merged, else_env)
-            cur = _collect_calls_in_stmts(stmt.finalbody, merged, out)
+            merged_imp = _merge_imports(merged_imp, else_imp)
+            cur, cur_imports = _collect_calls_in_stmts(stmt.finalbody, merged, merged_imp, out)
         else:
             snap = dict(cur)
+            imp_snap = dict(cur_imports)
             for child in ast.iter_child_nodes(stmt):
-                visit_expr(child, snap)
+                visit_expr(child, snap, imp_snap)
             if (
                 isinstance(stmt, ast.Expr)
                 and isinstance(stmt.value, ast.Call)
@@ -309,7 +403,7 @@ def _collect_calls_in_stmts(
             ):
                 var_name = stmt.value.func.value.id
                 cur[var_name] = [*cur.get(var_name, []), _Binding(stmt.value.args[0], snap, _span(stmt))]
-    return cur
+    return cur, cur_imports
 
 
 def _bind_call_args(
@@ -329,32 +423,40 @@ def _bind_call_args(
     return bound
 
 
-def _is_subprocess_call(call: ast.Call) -> bool:
+def _is_subprocess_call(call: ast.Call, imports: dict[str, str]) -> bool:
     chain = _attr_chain(call.func)
-    parts = chain.split(".") if chain else []
-    return (len(parts) == 2 and parts[0] == "subprocess" and parts[1] in SUBPROCESS_FUNCS) or (
-        bool(parts) and parts[-1] == "Popen"
-    )
+    if not chain:
+        return False
+    parts = chain.split(".")
+    if len(parts) == 1:
+        return imports.get(parts[0]) == "func"
+    if len(parts) == 2 and parts[1] in SUBPROCESS_FUNCS:
+        target = imports.get(parts[0])
+        return target == "module" or (parts[0] == "subprocess" and target is None)
+    return False
 
 
 def _missing_shims(
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
     helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
     module_env: dict[str, list[_Binding]],
+    module_imports: dict[str, str],
     lines: list[str],
 ) -> list[str]:
     visited_nodes: list[ast.FunctionDef | ast.AsyncFunctionDef] = [fn]
     seen_calls: set[tuple[str, tuple[str, ...]]] = set()
-    queue: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, dict[str, list[_Binding]], int]] = [(fn, dict(module_env), 0)]
-    all_calls: list[tuple[ast.Call, dict[str, list[_Binding]]]] = []
+    queue: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, dict[str, list[_Binding]], dict[str, str], int]] = [
+        (fn, dict(module_env), _fn_base_imports(fn, module_imports), 0)
+    ]
+    all_calls: list[tuple[ast.Call, dict[str, list[_Binding]], dict[str, str]]] = []
     while queue and len(all_calls) < 512:
-        cur, cur_env, depth = queue.pop(0)
-        cur_calls: list[tuple[ast.Call, dict[str, list[_Binding]]]] = []
-        _collect_calls_in_stmts(cur.body, cur_env, cur_calls)
+        cur, cur_env, cur_imports, depth = queue.pop(0)
+        cur_calls: list[tuple[ast.Call, dict[str, list[_Binding]], dict[str, str]]] = []
+        _collect_calls_in_stmts(cur.body, cur_env, cur_imports, cur_calls)
         all_calls.extend(cur_calls)
         if depth >= 8:
             continue
-        for call, snap in cur_calls:
+        for call, snap, _imp_snap in cur_calls:
             if isinstance(call.func, ast.Name) and call.func.id in helpers:
                 helper = helpers[call.func.id]
                 sig_spans: set[int] = set()
@@ -363,13 +465,22 @@ def _missing_shims(
                 if key not in seen_calls and len(seen_calls) < 64:
                     seen_calls.add(key)
                     visited_nodes.append(helper)
-                    queue.append((helper, _bind_call_args(helper, call, snap, module_env), depth + 1))
+                    queue.append(
+                        (
+                            helper,
+                            _bind_call_args(helper, call, snap, module_env),
+                            _fn_base_imports(helper, module_imports),
+                            depth + 1,
+                        )
+                    )
 
     used_spans: set[int] = set()
+    sub_call_spans: set[int] = set()
     matched_bins: set[str] = set()
-    for call, snap in all_calls:
-        if not _is_subprocess_call(call):
+    for call, snap, imp_snap in all_calls:
+        if not _is_subprocess_call(call, imp_snap):
             continue
+        sub_call_spans.update(_span(call))
         args, amb = _call_strings(call, snap, used_spans)
         if not amb and "--help" in args and "--force" not in args and "--reboot" not in args:
             continue
@@ -383,7 +494,8 @@ def _missing_shims(
     non_sub = "\n".join(
         lines[ln - 1]
         for ln in node_lines
-        if (ln not in used_spans or any(tok in lines[ln - 1] for tok in _SHIM_TOKENS))
+        if ln not in sub_call_spans
+        and (ln not in used_spans or any(tok in lines[ln - 1] for tok in _SHIM_TOKENS))
         and "subprocess" not in lines[ln - 1]
         and "Popen" not in lines[ln - 1]
     )
@@ -403,6 +515,7 @@ def analyze_source(source: str, path: str = "<string>") -> list[Finding]:
 
     lines = source.splitlines()
     module_env = _module_bindings(tree)
+    module_imports = _collect_module_imports(tree.body, {})
     helpers = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and not _is_test_func(n)}
     findings: list[Finding] = []
     targets = [fn for node in tree.body for fn in (node.body if isinstance(node, ast.ClassDef) else [node]) if _is_test_func(fn)]
@@ -413,7 +526,7 @@ def analyze_source(source: str, path: str = "<string>") -> list[Finding]:
         mock_n, real_n = _count_asserts(fn.body)
         if mock_n > 0 and real_n == 0:
             findings.append(Finding("class_A_mock_only", path, fn.name, fn.lineno, f"mock_asserts={mock_n} real_asserts=0"))
-        missing = _missing_shims(fn, helpers, module_env, lines)
+        missing = _missing_shims(fn, helpers, module_env, module_imports, lines)
         if missing:
             findings.append(Finding("class_C_destructive_unshimmed", path, fn.name, fn.lineno, f"missing_shims={missing}"))
     return findings
