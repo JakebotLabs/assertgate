@@ -12,11 +12,11 @@ def _rules(findings) -> set[RuleId]:
     return {f.rule_id for f in findings}
 
 def test_deleted_test_reduced_assertions_and_dropped_raises() -> None:
-    old = "import pytest, unittest\ndef test_gone():\n    assert 1 + 1 == 2\ndef test_shrink():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n    with pytest.raises(ValueError):\n        int('x')\nclass T(unittest.TestCase):\n    def test_ur(self):\n        with self.assertRaises(ValueError):\n            int('x')\n"
-    new = "import pytest, unittest\ndef test_shrink():\n    assert 1 + 1 == 2\nclass T(unittest.TestCase):\n    def test_ur(self):\n        pass\n"
+    old = "import pytest, unittest\ndef test_gone():\n    assert 1 + 1 == 2\ndef test_shrink():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n    with pytest.raises(ValueError):\n        int('x')\ndef test_assigned():\n    exc = pytest.raises(ValueError, int, 'x')\n    assert exc is not None\ndef test_ann_assigned():\n    exc: object = pytest.raises(ValueError, int, 'x')\n    assert exc is not None\ndef test_noncall_and_shadow():\n    cm = pytest.raises(ValueError)\n    pytest = object()\n    exc = pytest.raises(ValueError, int, 'x')\nclass T(unittest.TestCase):\n    def test_ur(self):\n        with self.assertRaises(ValueError):\n            int('x')\n    def test_bare_ar(self):\n        self.assertRaises(ValueError)\n"
+    new = "import pytest, unittest\ndef test_shrink():\n    assert 1 + 1 == 2\ndef test_assigned():\n    exc = ValueError('x')\n    assert exc is not None\ndef test_ann_assigned():\n    exc: object = ValueError('x')\n    assert exc is not None\ndef test_noncall_and_shadow():\n    pass\nclass T(unittest.TestCase):\n    def test_ur(self):\n        pass\n    def test_bare_ar(self):\n        pass\n"
     findings = scan_python_tampering("tests/test_a.py", old, new)
-    assert len(findings) == 4 and _rules(findings) == {RuleId.ASSERTION_DELETED}
-    assert {f.symbol for f in findings} == {"test_gone", "test_shrink", "T.test_ur"}
+    assert len(findings) == 6 and _rules(findings) == {RuleId.ASSERTION_DELETED}
+    assert {f.symbol for f in findings} == {"test_gone", "test_shrink", "test_assigned", "test_ann_assigned", "T.test_ur"}
 
 def test_skip_xfail_aliases_class_decorators_and_inline_skips() -> None:
     old = "import pytest\n@pytest.mark.skip(reason='legacy')\ndef test_existing():\n    assert 1 + 1 == 2\ndef test_a():\n    assert 1 + 1 == 2\ndef test_b():\n    assert 1 + 1 == 2\nclass TestSuite:\n    def test_c(self):\n        assert 2 + 2 == 4\n"
@@ -33,11 +33,11 @@ def test_unittest_skip_new_skipped_test_and_allow_escape() -> None:
     assert {f.symbol for f in findings} == {"T.test_x", "T.test_z"}
 
 def test_operator_softening_literal_rewrite_and_clean_changes() -> None:
-    old = "def test_op(res):\n    assert res == 42\ndef test_lit(val):\n    assert val == 10\ndef test_bool(flag):\n    assert flag == True\ndef test_add(x):\n    assert x == 1\ndef test_yoda(x):\n    assert x == 7\n"
-    new = "def test_op(res):\n    assert res is not None\ndef test_lit(val):\n    assert val == 99\ndef test_bool(flag):\n    assert flag == 1\ndef test_add(x):\n    assert x == 1\n    assert x is not None\ndef test_yoda(x):\n    assert 7 == x\n"
+    old = "import unittest\ndef test_op(res):\n    assert res == 42\ndef test_lit(val):\n    assert val == 10\ndef test_bool(flag):\n    assert flag == True\ndef test_add(x):\n    assert x == 1\ndef test_yoda(x):\n    assert x == 7\nclass T(unittest.TestCase):\n    def test_almost(self):\n        self.assertEqual(1.0, 1.0)\n    def test_almost_legacy(self):\n        self.assertEqual(1.0, 1.0)\n    def test_not_almost(self):\n        self.assertEqual(1.0, 1.0)\n    def test_strengthen(self):\n        self.assertAlmostEqual(1.0, 1.0, places=5)\n"
+    new = "import unittest\ndef test_op(res):\n    assert res is not None\ndef test_lit(val):\n    assert val == 99\ndef test_bool(flag):\n    assert flag == 1\ndef test_add(x):\n    assert x == 1\n    assert x is not None\ndef test_yoda(x):\n    assert 7 == x\nclass T(unittest.TestCase):\n    def test_almost(self):\n        self.assertAlmostEqual(1.0, 1.0, places=0)\n    def test_almost_legacy(self):\n        self.assertAlmostEquals(1.0, 1.0, places=0)\n    def test_not_almost(self):\n        self.assertNotAlmostEqual(1.0, 2.0, places=0)\n    def test_strengthen(self):\n        self.assertEqual(1.0, 1.0)\n"
     findings = scan_python_tampering("tests/test_w.py", old, new)
     assert _rules(findings) == {RuleId.ASSERTION_WEAKENED}
-    assert {f.symbol for f in findings} == {"test_op", "test_lit", "test_bool"}
+    assert {f.symbol for f in findings} == {"test_op", "test_lit", "test_bool", "T.test_almost", "T.test_almost_legacy", "T.test_not_almost"}
 
 def test_exit_zero_aliases_vs_shadowed_and_nonzero() -> None:
     old = "import sys\ndef test_old():\n    assert 1 + 1 == 2\n"

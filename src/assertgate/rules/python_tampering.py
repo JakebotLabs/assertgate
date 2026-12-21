@@ -12,7 +12,7 @@ _SKIP_DECORATORS = frozenset({"pytest.mark.skip", "pytest.mark.skipif", "pytest.
 _SKIP_CALLS = frozenset({"pytest.skip", "pytest.xfail"})
 _EXIT_ZERO_CALLS = frozenset({"sys.exit", "os._exit", "exit", "quit", "builtins.exit", "builtins.quit"})
 _STRONG_UNITTEST = frozenset({"assertEqual", "assertEquals", "assertIs", "assertDictEqual", "assertListEqual", "assertTupleEqual", "assertSetEqual", "assertSequenceEqual", "assertMultiLineEqual", "assertCountEqual", "assertItemsEqual"})
-_WEAK_UNITTEST = frozenset({"assertIn", "assertNotIn", "assertNotEqual", "assertNotEquals", "assertIsNot", "assertIsNotNone", "assertTrue", "assertFalse", "assertGreater", "assertGreaterEqual", "assertLess", "assertLessEqual", "assertRegex", "assertRegexpMatches"})
+_WEAK_UNITTEST = frozenset({"assertIn", "assertNotIn", "assertNotEqual", "assertNotEquals", "assertIsNot", "assertIsNotNone", "assertTrue", "assertFalse", "assertGreater", "assertGreaterEqual", "assertLess", "assertLessEqual", "assertRegex", "assertRegexpMatches", "assertAlmostEqual", "assertAlmostEquals", "assertNotAlmostEqual", "assertNotAlmostEquals"})
 _WEAK_OPS = (ast.In, ast.NotIn, ast.NotEq, ast.IsNot, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
 _LITERAL_NODES = (ast.Constant, ast.UnaryOp, ast.Tuple, ast.List, ast.Dict, ast.Set)
 _COMPOUND = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.TryStar, ast.Match)
@@ -88,6 +88,12 @@ def _iter_tests(tree: ast.Module) -> dict[str, tuple[ast.FunctionDef | ast.Async
         _apply_alias(aliases, n)
     return out
 
+def _is_callable_raises(call: ast.Call, aliases: dict[str, str]) -> bool | None:
+    res = _resolve_or_self(call.func, aliases)[1]
+    if not res or (leaf := res.rsplit(".", 1)[-1]) not in _RAISES_SUFFIXES: return None
+    idx = 2 if leaf.endswith("Regex") else 1
+    return len(call.args) > idx and not (isinstance(call.args[idx], ast.Constant) and call.args[idx].value is None)
+
 def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str], reasoned: set[int]):
     fn_a = dict(mod_a); _pop_fn_args(fn_a, fn)
     asserts = raises = strong = weak = 0
@@ -123,22 +129,22 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
             elif isinstance(s, ast.Expr) and isinstance(s.value, ast.Call):
                 call = s.value; ch, res = _resolve_or_self(call.func, aliases)
                 if res in _SKIP_CALLS or ch == "self.skipTest": skips += 1
-                elif res:
+                elif (cr := _is_callable_raises(call, aliases)) is not None: raises += int(cr)
+                elif ch and ch.startswith("self.assert") and res:
                     leaf = res.rsplit(".", 1)[-1]
-                    if leaf in _RAISES_SUFFIXES:
-                        idx = 2 if leaf.endswith("Regex") else 1
-                        if len(call.args) > idx and not (isinstance(call.args[idx], ast.Constant) and call.args[idx].value is None): raises += 1
-                    elif ch and ch.startswith("self.assert"):
-                        asserts += 1
-                        if leaf in _STRONG_UNITTEST:
-                            strong += 1
-                            if leaf in {"assertEqual", "assertEquals"}:
-                                kw = {k.arg: k.value for k in call.keywords if k.arg}
-                                pair = list(call.args[:2])
-                                if not pair and "first" in kw: pair.append(kw["first"])
-                                if len(pair) == 1 and "second" in kw: pair.append(kw["second"])
-                                if len(pair) >= 2: rec_eq(pair[0], pair[1], s.lineno)
-                        elif leaf in _WEAK_UNITTEST: weak += 1
+                    asserts += 1
+                    if leaf in _STRONG_UNITTEST:
+                        strong += 1
+                        if leaf in {"assertEqual", "assertEquals"}:
+                            kw = {k.arg: k.value for k in call.keywords if k.arg}
+                            pair = list(call.args[:2])
+                            if not pair and "first" in kw: pair.append(kw["first"])
+                            if len(pair) == 1 and "second" in kw: pair.append(kw["second"])
+                            if len(pair) >= 2: rec_eq(pair[0], pair[1], s.lineno)
+                    elif leaf in _WEAK_UNITTEST: weak += 1
+            elif isinstance(s, (ast.Assign, ast.AnnAssign)):
+                if isinstance(s.value, ast.Call) and _is_callable_raises(s.value, aliases): raises += 1
+                _apply_alias(aliases, s)
             elif isinstance(s, _COMPOUND):
                 for attr in ("body", "orelse", "finalbody"):
                     if isinstance(sub := getattr(s, attr, None), list): walk(sub, aliases)
