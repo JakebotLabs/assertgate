@@ -153,7 +153,7 @@ def _resolve_expr(
     node: ast.AST,
     env: dict[str, list[_Binding]],
     used_spans: set[int],
-    visiting: set[str],
+    visiting: set[int],
     depth: int = 0,
 ) -> tuple[list[str], bool]:
     if depth > 8:
@@ -171,20 +171,26 @@ def _resolve_expr(
     if isinstance(node, ast.Starred):
         return _resolve_expr(node.value, env, used_spans, visiting, depth + 1)
     if isinstance(node, ast.Name):
-        if node.id in visiting or node.id not in env:
+        if node.id not in env:
             return [], False
-        visiting.add(node.id)
-        try:
-            out = []
-            amb = any(b.ambiguous for b in env[node.id])
-            for b in env[node.id]:
+        out = []
+        amb = False
+        for b in env[node.id]:
+            key = id(b)
+            if key in visiting:
+                continue
+            visiting.add(key)
+            try:
+                amb = amb or b.ambiguous
                 used_spans.update(b.span)
-                s, a = _resolve_expr(b.expr, b.env if b.env is not None else env, used_spans, visiting, depth + 1)
+                s, a = _resolve_expr(
+                    b.expr, b.env if b.env is not None else env, used_spans, visiting, depth + 1
+                )
                 out.extend(s)
                 amb = amb or a
-            return out, amb
-        finally:
-            visiting.remove(node.id)
+            finally:
+                visiting.remove(key)
+        return out, amb
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         left, la = _resolve_expr(node.left, env, used_spans, visiting, depth + 1)
         right, ra = _resolve_expr(node.right, env, used_spans, visiting, depth + 1)

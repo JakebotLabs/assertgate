@@ -173,6 +173,65 @@ def test_class_c_variable_held_commands(tmp_path: Path, capsys: pytest.CaptureFi
     assert "test_shimmed_var_cmd" not in out.out
 
 
+def test_class_c_same_name_helper_param(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    sample = tmp_path / "test_same_name.py"
+    sample.write_text(
+        "import subprocess\n"
+        "cmd = ['/usr/bin/systemctl', 'status', 'demo']\n"
+        "def _exec(cmd):\n"
+        "    return subprocess.run(cmd)\n"
+        "def _outer(cmd):\n"
+        "    return _exec(cmd)\n"
+        "def _exec_append(cmd):\n"
+        "    cmd = cmd + ['--no-pager']\n"
+        "    return subprocess.run(cmd)\n"
+        "def test_same_name_direct():\n"
+        "    cmd = ['/usr/bin/systemctl', 'status', 'demo']\n"
+        "    assert _exec(cmd).returncode == 0\n"
+        "def test_same_name_unrelated_tmp_path(tmp_path):\n"
+        "    (tmp_path / 'note.txt').write_text('ok')\n"
+        "    cmd = ['/usr/bin/systemctl', 'status', 'demo']\n"
+        "    assert _exec(cmd).returncode == 0\n"
+        "def test_same_name_multihop():\n"
+        "    cmd = ['/usr/bin/systemctl', 'status', 'demo']\n"
+        "    assert _outer(cmd).returncode == 0\n"
+        "def test_same_name_kwarg():\n"
+        "    cmd = ['/usr/bin/systemctl', 'status', 'demo']\n"
+        "    assert _exec(cmd=cmd).returncode == 0\n"
+        "def test_same_name_helper_reassign():\n"
+        "    cmd = ['/usr/bin/systemctl', 'status', 'demo']\n"
+        "    assert _exec_append(cmd).returncode == 0\n"
+        "def test_same_name_module_global():\n"
+        "    assert _exec(cmd).returncode == 0\n"
+        "def test_same_name_shadow_safe():\n"
+        "    cmd = ['/usr/bin/echo', 'safe']\n"
+        "    assert _exec(cmd).returncode == 0\n"
+        "def test_same_name_help_only():\n"
+        "    cmd = ['/usr/bin/systemctl', '--help']\n"
+        "    assert _exec(cmd).returncode == 0\n"
+        "def test_same_name_shimmed(tmp_path):\n"
+        "    shim = tmp_path / 'systemctl'\n"
+        "    shim.write_text('#!/bin/sh\\nexit 0\\n')\n"
+        "    cmd = ['/usr/bin/systemctl', 'status', 'demo']\n"
+        "    assert _exec(cmd).returncode == 0\n",
+        encoding="utf-8",
+    )
+    rc = _LINT.main([str(sample)])
+    out = capsys.readouterr()
+    assert rc == 1
+    for bad_fn in (
+        "test_same_name_direct",
+        "test_same_name_unrelated_tmp_path",
+        "test_same_name_multihop",
+        "test_same_name_kwarg",
+        "test_same_name_helper_reassign",
+        "test_same_name_module_global",
+    ):
+        assert f"class_C_destructive_unshimmed] {bad_fn}" in out.out
+    for safe_fn in ("test_same_name_shadow_safe", "test_same_name_help_only", "test_same_name_shimmed"):
+        assert safe_fn not in out.out
+
+
 def test_parse_error_and_missing_path_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     broken = tmp_path / "test_broken.py"
     broken.write_text("def test_bad(:\n    pass\n", encoding="utf-8")
