@@ -39,9 +39,13 @@ _MAX_CMDS = 32
 _Bind = tuple[ast.AST, dict[str, list["_Bind"]]]
 _Env = dict[str, list[_Bind]]
 _Scope = dict[str, str]
+_GLOBAL_ENV_ID = 0
+_UNKNOWN_ENV_ID = -1
 _PathProof = tuple[str, tuple[str, ...]]
 _PathProofs = set[_PathProof]
-_Fx = tuple[_PathProofs, dict[str, _PathProofs], dict[str, set[tuple[str, ...]]], set[tuple[str, ...]], dict[tuple[str, ...], tuple[str, ...]]]
+_EnvRefs = dict[str, set[int]]
+_EnvStore = dict[int, _PathProofs]
+_Fx = tuple[_EnvStore, _EnvRefs, dict[str, set[tuple[str, ...]]], set[tuple[str, ...]], dict[tuple[str, ...], tuple[str, ...]]]
 class _ClsRef(NamedTuple): node: ast.ClassDef; def_env: _Env; is_mod: bool; methods: dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, str]]; bases: tuple["_ClsRef", ...]; def_scope: _Scope
 class _InstRef(NamedTuple): cls: _ClsRef
 class _FnRef(NamedTuple): node: ast.FunctionDef | ast.AsyncFunctionDef; def_env: _Env; is_mod: bool; kind: str = "fn"; owner_cls: _ClsRef | None = None; def_cls: _ClsRef | None = None; recv: _ClsRef | _InstRef | None = None; skip_self: bool = False; def_scope: _Scope | None = None
@@ -84,13 +88,16 @@ _SYSTEM_DIRS = frozenset({
 _UNITTEST_ONE_ARG = frozenset({"assertTrue", "assertFalse", "assertIsNone", "assertIsNotNone"})
 _UNITTEST_TWO_ARG = frozenset({
     "assertEqual", "assertEquals", "assertNotEqual", "assertNotEquals",
-    "assertIs", "assertIsNot", "assertGreater", "assertGreaterEqual",
-    "assertLess", "assertLessEqual", "assertIn", "assertNotIn",
-    "assertCountEqual", "assertSequenceEqual", "assertListEqual",
-    "assertTupleEqual", "assertDictEqual", "assertSetEqual",
-    "assertMultiLineEqual", "assertRegex", "assertNotRegex",
-    "assertAlmostEqual", "assertNotAlmostEqual",
+    "assertIs", "assertIsNot", "assertIsInstance", "assertNotIsInstance",
+    "assertGreater", "assertGreaterEqual", "assertLess", "assertLessEqual",
+    "assertIn", "assertNotIn", "assertCountEqual", "assertItemsEqual",
+    "assertSequenceEqual", "assertListEqual", "assertTupleEqual",
+    "assertDictEqual", "assertSetEqual", "assertMultiLineEqual",
+    "assertRegex", "assertNotRegex", "assertRegexpMatches", "assertNotRegexpMatches",
+    "assertAlmostEqual", "assertAlmostEquals", "assertNotAlmostEqual", "assertNotAlmostEquals",
+    "assertDictContainsSubset",
 })
+_UNITTEST_META_KWS = frozenset({"msg", "places", "delta", "seq_type"})
 _OS_FUNCS = frozenset({"system", "chmod", "symlink", "putenv", "unsetenv"})
 _Seg = tuple[str, tuple[str, ...]]
 
@@ -141,14 +148,18 @@ def _is_mock_expr(node: ast.AST) -> bool:
         if node.attr in _MOCK_ATTRS: return True
         return node.attr in {"args", "kwargs"} and _is_mock_expr(node.value)
     if isinstance(node, ast.Subscript): return _is_mock_expr(node.value)
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"len", "bool", "int"} and len(node.args) == 1:
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"len", "bool", "int", "str", "repr", "type"} and len(node.args) == 1:
         return _is_mock_expr(node.args[0])
     return isinstance(node, ast.Compare) and any(_is_mock_expr(x) for x in (node.left, *node.comparators))
 
 def _unittest_assert_operands(leaf: str, call: ast.Call) -> list[ast.AST]:
-    limit = 1 if leaf in _UNITTEST_ONE_ARG else (2 if leaf in _UNITTEST_TWO_ARG else 0)
-    if not limit: return []
-    return [*call.args[:limit], *(k.value for k in call.keywords if k.arg and k.arg not in {"msg", "places", "delta"})]
+    if leaf in _UNITTEST_ONE_ARG:
+        args = call.args[:1]
+    elif leaf in _UNITTEST_TWO_ARG:
+        args = call.args[:2]
+    else:
+        args = call.args
+    return [*args, *(k.value for k in call.keywords if k.arg and k.arg not in _UNITTEST_META_KWS)]
 
 def _is_hollow_assert(test: ast.AST) -> bool:
     if isinstance(test, ast.Constant): return bool(test.value)
@@ -403,15 +414,6 @@ def _dict_path_vals(node: ast.AST) -> list[ast.AST]:
 def _is_environ_target(node: ast.AST) -> bool:
     return _chain(node) == "os.environ" or (isinstance(node, ast.Constant) and node.value == "os.environ")
 
-def _is_environ_copy(node: ast.AST) -> bool:
-    if _is_environ_target(node): return True
-    if isinstance(node, ast.Call):
-        ch = _chain(node.func) or ""
-        return ch == "os.environ.copy" or (ch == "dict" and bool(node.args) and _is_environ_copy(node.args[0]))
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        return _is_environ_copy(node.left) or _is_environ_copy(node.right)
-    return isinstance(node, ast.Dict) and any(k is None and _is_environ_copy(v) for k, v in zip(node.keys, node.values))
-
 def _is_direct_shim(node: ast.AST, paths: set[tuple[str, ...]], env: _Env, seen: frozenset[int] = frozenset()) -> bool:
     if isinstance(node, ast.Name) and node.id in env:
         return any(_is_direct_shim(b[0], paths, b[1], seen | {id(b)}) for b in env[node.id] if id(b) not in seen)
@@ -479,72 +481,90 @@ def _starts_with_pathsep(node: ast.AST, env: _Env, seen: frozenset[int] = frozen
         return all(_starts_with_pathsep(b[0], b[1], seen | {id(b)}) for b in env[node.id] if id(b) not in seen)
     return False
 
-def _path_seg_stream(expr: ast.AST, env: _Env, global_paths: _PathProofs, env_paths: dict[str, _PathProofs], seen: frozenset[int] = frozenset()) -> list[_Seg]:
+def _read_env_refs(oids: set[int], env_store: _EnvStore) -> _PathProofs:
+    if not oids or _UNKNOWN_ENV_ID in oids: return set()
+    sets = [env_store.get(oid, set()) for oid in oids]
+    res = set(sets[0])
+    for st in sets[1:]: res &= st
+    return res
+
+def _path_seg_stream(expr: ast.AST, env: _Env, env_refs: _EnvRefs, env_store: _EnvStore, seen: frozenset[int] = frozenset()) -> list[_Seg]:
     if isinstance(expr, ast.Constant) and isinstance(expr.value, str): return _seg_from_str(expr.value)
     if _chain(expr) == "os.pathsep": return [("empty", ()), ("empty", ())]
     if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Constant) and expr.slice.value == "PATH":
-        if _is_environ_target(expr.value): return [("exp", tuple((k, *p) for k, p in sorted(global_paths)))]
-        if isinstance(expr.value, ast.Name) and expr.value.id in env_paths:
-            return [("exp", tuple((k, *p) for k, p in sorted(env_paths[expr.value.id])))]
+        if _is_environ_target(expr.value): return [("exp", tuple((k, *p) for k, p in sorted(env_store.get(_GLOBAL_ENV_ID, set()))))]
+        if isinstance(expr.value, ast.Name) and expr.value.id in env_refs:
+            return [("exp", tuple((k, *p) for k, p in sorted(_read_env_refs(env_refs[expr.value.id], env_store))))]
         return [("opaque", ())]
     if isinstance(expr, ast.Subscript) and _is_environ_target(expr.value): return [("opaque", ())]
     if isinstance(expr, ast.JoinedStr):
         acc: list[_Seg] = []
         for v in expr.values:
             if isinstance(v, ast.FormattedValue):
-                part: list[_Seg] = [("opaque", ())] if v.format_spec is not None else _path_seg_stream(v.value, env, global_paths, env_paths, seen)
+                part: list[_Seg] = [("opaque", ())] if v.format_spec is not None else _path_seg_stream(v.value, env, env_refs, env_store, seen)
             else:
-                part = _path_seg_stream(v, env, global_paths, env_paths, seen)
+                part = _path_seg_stream(v, env, env_refs, env_store, seen)
             acc = _concat_streams(acc, part)
         return acc
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-        return _concat_streams(_path_seg_stream(expr.left, env, global_paths, env_paths, seen), _path_seg_stream(expr.right, env, global_paths, env_paths, seen))
+        return _concat_streams(_path_seg_stream(expr.left, env, env_refs, env_store, seen), _path_seg_stream(expr.right, env, env_refs, env_store, seen))
     if isinstance(expr, ast.Call):
         ch = _chain(expr.func) or ""
         if ch in {"os.getenv", "os.environ.get"} and expr.args and isinstance(expr.args[0], ast.Constant) and expr.args[0].value == "PATH":
-            return [("exp", tuple((k, *p) for k, p in sorted(global_paths)))]
-        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "get" and isinstance(expr.func.value, ast.Name) and expr.func.value.id in env_paths and expr.args and isinstance(expr.args[0], ast.Constant) and expr.args[0].value == "PATH":
-            return [("exp", tuple((k, *p) for k, p in sorted(env_paths[expr.func.value.id])))]
+            return [("exp", tuple((k, *p) for k, p in sorted(env_store.get(_GLOBAL_ENV_ID, set()))))]
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "get" and isinstance(expr.func.value, ast.Name) and expr.func.value.id in env_refs and expr.args and isinstance(expr.args[0], ast.Constant) and expr.args[0].value == "PATH":
+            return [("exp", tuple((k, *p) for k, p in sorted(_read_env_refs(env_refs[expr.func.value.id], env_store))))]
         if isinstance(expr.func, ast.Attribute) and expr.func.attr == "join" and expr.args and _starts_with_pathsep(expr.func.value, env, seen) and isinstance(expr.args[0], (ast.List, ast.Tuple)):
             acc = []
             for i, elt in enumerate(expr.args[0].elts):
                 if i: acc = _concat_streams(acc, [("empty", ()), ("empty", ())])
-                acc = _concat_streams(acc, _path_seg_stream(elt, env, global_paths, env_paths, seen))
+                acc = _concat_streams(acc, _path_seg_stream(elt, env, env_refs, env_store, seen))
             return acc
         if ch in {"os.path.dirname", "dirname"} and expr.args:
             return [("dir", p[:-1]) if len(p) >= 2 else ("parent", p)] if (p := _path_parts(expr.args[0], env, seen)) is not None else [("opaque", ())]
         if ch in {"str", "os.fspath", "Path", "pathlib.Path"} and expr.args:
-            return _path_seg_stream(expr.args[0], env, global_paths, env_paths, seen)
+            return _path_seg_stream(expr.args[0], env, env_refs, env_store, seen)
     if isinstance(expr, ast.Name) and expr.id in env and len(env[expr.id]) == 1 and id(b := env[expr.id][0]) not in seen:
-        return _path_seg_stream(b[0], b[1], global_paths, env_paths, seen | {id(b)})
+        return _path_seg_stream(b[0], b[1], env_refs, env_store, seen | {id(b)})
     if isinstance(expr, ast.Attribute) and expr.attr == "parent":
         return [("dir", p[:-1]) if len(p) >= 2 else ("parent", p)] if (p := _path_parts(expr.value, env, seen)) is not None else [("opaque", ())]
     if (p := _path_parts(expr, env, seen)) is not None: return [("dir", p)]
     return [("opaque", ())]
 
-def _extract_path_proofs(expr: ast.AST, env: _Env, global_paths: _PathProofs, env_paths: dict[str, _PathProofs], seen: frozenset[int] = frozenset(), tail_proofs: _PathProofs | None = None) -> _PathProofs:
+def _extract_path_proofs(expr: ast.AST, env: _Env, env_refs: _EnvRefs, env_store: _EnvStore, seen: frozenset[int] = frozenset(), tail_proofs: _PathProofs | None = None) -> _PathProofs:
     if isinstance(expr, ast.Name) and expr.id in env:
-        sets = [_extract_path_proofs(b[0], b[1], global_paths, env_paths, seen | {id(b)}, tail_proofs) for b in env[expr.id] if id(b) not in seen]
+        sets = [_extract_path_proofs(b[0], b[1], env_refs, env_store, seen | {id(b)}, tail_proofs) for b in env[expr.id] if id(b) not in seen]
         if not sets: return set()
         res = set(sets[0])
         for st in sets[1:]: res &= st
         return res
-    return _proofs_from_segs(_path_seg_stream(expr, env, global_paths, env_paths, seen), tail_proofs)
+    return _proofs_from_segs(_path_seg_stream(expr, env, env_refs, env_store, seen), tail_proofs)
 
-def _proofs_from_binds(binds: list[_Bind], global_paths: _PathProofs, env_paths: dict[str, _PathProofs]) -> _PathProofs:
+def _proofs_from_binds(binds: list[_Bind], env_refs: _EnvRefs, env_store: _EnvStore) -> _PathProofs:
     if not binds: return set()
-    res = _extract_path_proofs(binds[-1][0], binds[-1][1], global_paths, env_paths)
-    return res
+    return _extract_path_proofs(binds[-1][0], binds[-1][1], env_refs, env_store)
 
-def _env_path_proofs(node: ast.AST, env: _Env, env_paths: dict[str, _PathProofs], global_paths: _PathProofs) -> _PathProofs:
+def _env_path_proofs(node: ast.AST, env: _Env, env_refs: _EnvRefs, env_store: _EnvStore) -> _PathProofs:
+    if _is_environ_target(node): return set(env_store.get(_GLOBAL_ENV_ID, set()))
     if isinstance(node, ast.Name):
-        if node.id in env_paths: return env_paths[node.id]
+        if node.id in env_refs: return _read_env_refs(env_refs[node.id], env_store)
         if node.id in env:
             b, b_env = env[node.id][-1]
-            return _env_path_proofs(b, b_env, env_paths, global_paths)
+            return _env_path_proofs(b, b_env, env_refs, env_store)
         return set()
-    if vals := _dict_path_vals(node): return _proofs_from_binds([(v, env) for v in vals], global_paths, env_paths)
-    return set(global_paths) if _is_environ_copy(node) else set()
+    if vals := _dict_path_vals(node): return _proofs_from_binds([(v, env) for v in vals], env_refs, env_store)
+    if isinstance(node, ast.Call):
+        ch = _chain(node.func) or ""
+        if ch == "os.environ.copy": return set(env_store.get(_GLOBAL_ENV_ID, set()))
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "copy":
+            return _env_path_proofs(node.func.value, env, env_refs, env_store)
+        if ch == "dict" and node.args: return _env_path_proofs(node.args[0], env, env_refs, env_store)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _env_path_proofs(node.left, env, env_refs, env_store) if not _args_may_clobber_path([node.right]) else set()
+    if isinstance(node, ast.Dict):
+        unpacked = [v for k, v in zip(node.keys, node.values) if k is None]
+        return _env_path_proofs(unpacked[-1], env, env_refs, env_store) if unpacked else set()
+    return set()
 
 def _eval_int_mode(node: ast.AST, env: _Env, scope: _Scope, seen: frozenset[int] = frozenset()) -> int | None:
     if isinstance(node, ast.Constant) and type(node.value) is int: return node.value
@@ -702,8 +722,9 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
     shim_paths: dict[str, set[tuple[str, ...]]] = {}
     exec_paths: set[tuple[str, ...]] = set()
     symlinks: dict[tuple[str, ...], tuple[str, ...]] = {}
-    env_paths: dict[str, _PathProofs] = {}
-    global_paths: _PathProofs = set()
+    env_store: _EnvStore = {_GLOBAL_ENV_ID: set()}
+    env_refs: _EnvRefs = {}
+    next_env_id = 1
     call_stack: set[int] = set()
     fn_scope, fn_helpers = dict(mod_scope), dict(mod_helpers)
     cur_thk: _ThunkEnv = {}
@@ -714,50 +735,83 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
         recv: _ClsRef | _InstRef = owner_cls if mode == "class" else _InstRef(owner_cls)
         fn_helpers[all_pos[0].arg] = recv; cur_ctx = (owner_cls, owner_cls, recv)
 
-    def _drop(target: ast.AST, scope: _Scope, helpers: _Helpers) -> None:
-        for nm in _target_names(target): scope.pop(nm, None); helpers.pop(nm, None); cur_thk.pop(nm, None)
+    def _alloc_env(proofs: _PathProofs) -> int:
+        nonlocal next_env_id
+        oid = next_env_id; next_env_id += 1
+        env_store[oid] = set(proofs)
+        return oid
 
-    def _run_args(call: ast.Call, hnode: ast.FunctionDef | ast.AsyncFunctionDef, c_env: _Env, c_sc: _Scope, c_hlp: _Helpers, c_thk: _ThunkEnv, snap: _Env, snap_sc: _Scope, snap_hlp: _Helpers, use_ctx: _Ctx, def_env: _Env, def_sc: _Scope, def_hlp: _Helpers, rctx: _Ctx, atk_: dict[int, list[_Thunk]], ktk_: dict[str, list[_Thunk]], shift: int) -> None:
+    def _target_env_ids(node: ast.AST, refs: _EnvRefs | None = None) -> set[int]:
+        cur = env_refs if refs is None else refs
+        if _is_environ_target(node): return {_GLOBAL_ENV_ID}
+        if isinstance(node, ast.Name) and node.id in cur: return set(cur[node.id])
+        return set()
+
+    def _mutate_env_ids(oids: set[int], proofs: _PathProofs) -> None:
+        targets = [oid for oid in oids if oid != _UNKNOWN_ENV_ID]
+        if not targets: return
+        if len(oids) == 1: env_store[targets[0]] = set(proofs)
+        else:
+            for oid in targets: env_store[oid] = env_store.get(oid, set()) & proofs
+
+    def _resolve_env_refs(node: ast.AST, snap: _Env, snap_refs: _EnvRefs, alloc: bool = True) -> set[int] | None:
+        if _is_environ_target(node): return {_GLOBAL_ENV_ID}
+        if isinstance(node, ast.Name): return set(snap_refs[node.id]) if node.id in snap_refs else None
+        if isinstance(node, ast.IfExp):
+            left = _resolve_env_refs(node.body, snap, snap_refs, alloc)
+            right = _resolve_env_refs(node.orelse, snap, snap_refs, alloc)
+            if left is None and right is None: return None
+            return (left if left is not None else {_UNKNOWN_ENV_ID}) | (right if right is not None else {_UNKNOWN_ENV_ID})
+        if alloc and (isinstance(node, ast.Dict) or (isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr)) or (isinstance(node, ast.Call) and ((_chain(node.func) or "") in {"os.environ.copy", "dict"} or (isinstance(node.func, ast.Attribute) and node.func.attr == "copy")))):
+            return {_alloc_env(_env_path_proofs(node, snap, snap_refs, env_store))}
+        return None
+
+    def _drop(target: ast.AST, scope: _Scope, helpers: _Helpers) -> None:
+        for nm in _target_names(target): scope.pop(nm, None); helpers.pop(nm, None); cur_thk.pop(nm, None); env_refs.pop(nm, None)
+
+    def _run_args(call: ast.Call, hnode: ast.FunctionDef | ast.AsyncFunctionDef, c_env: _Env, c_sc: _Scope, c_hlp: _Helpers, c_thk: _ThunkEnv, snap: _Env, snap_sc: _Scope, snap_hlp: _Helpers, snap_refs: _EnvRefs, use_ctx: _Ctx, def_env: _Env, def_sc: _Scope, def_hlp: _Helpers, rctx: _Ctx, atk_: dict[int, list[_Thunk]], ktk_: dict[str, list[_Thunk]], shift: int) -> None:
         all_pos = [*hnode.args.posonlyargs, *hnode.args.args]; off = len(all_pos) - len(hnode.args.defaults)
-        def _b(name: str, expr: ast.AST, a_env: _Env, a_sc: _Scope, a_hlp: _Helpers, a_thk: list[_Thunk], a_ctx: _Ctx) -> None:
+        def _b(name: str, expr: ast.AST, a_env: _Env, a_sc: _Scope, a_hlp: _Helpers, a_refs: _EnvRefs, a_thk: list[_Thunk], a_ctx: _Ctx) -> None:
             c_env[name] = [(expr, a_env)]
             if (sym := _resolve_sym(_chain(expr) or "", a_sc)) is not None: c_sc[name] = sym
             elif (href := _resolve_hlp(expr, a_hlp, a_ctx)) is not None: c_hlp[name] = href
+            if (oids := _resolve_env_refs(expr, a_env, a_refs, alloc=False)) is not None: env_refs[name] = oids
             if a_thk: c_thk[name] = list(a_thk)
         for k, p in enumerate(all_pos[shift:]):
             i, kw = k + shift, next((x.value for x in call.keywords if x.arg == p.arg), None)
-            if k < len(call.args) and not isinstance(call.args[k], ast.Starred): _b(p.arg, call.args[k], snap, snap_sc, snap_hlp, atk_.get(k, []), use_ctx)
-            elif kw is not None: _b(p.arg, kw, snap, snap_sc, snap_hlp, ktk_.get(p.arg, []), use_ctx)
-            elif i >= off: _b(p.arg, hnode.args.defaults[i - off], def_env, def_sc, def_hlp, [], rctx)
+            if k < len(call.args) and not isinstance(call.args[k], ast.Starred): _b(p.arg, call.args[k], snap, snap_sc, snap_hlp, snap_refs, atk_.get(k, []), use_ctx)
+            elif kw is not None: _b(p.arg, kw, snap, snap_sc, snap_hlp, snap_refs, ktk_.get(p.arg, []), use_ctx)
+            elif i >= off: _b(p.arg, hnode.args.defaults[i - off], def_env, def_sc, def_hlp, {}, [], rctx)
         for p, dv in zip(hnode.args.kwonlyargs, hnode.args.kw_defaults):
             kw = next((x.value for x in call.keywords if x.arg == p.arg), None)
-            if kw is not None: _b(p.arg, kw, snap, snap_sc, snap_hlp, ktk_.get(p.arg, []), use_ctx)
-            elif dv is not None: _b(p.arg, dv, def_env, def_sc, def_hlp, [], rctx)
+            if kw is not None: _b(p.arg, kw, snap, snap_sc, snap_hlp, snap_refs, ktk_.get(p.arg, []), use_ctx)
+            elif dv is not None: _b(p.arg, dv, def_env, def_sc, def_hlp, {}, [], rctx)
 
     def call_helper(ref: _FnRef, call: ast.Call, env: _Env, scope: _Scope, helpers: _Helpers, atk: dict[int, list[_Thunk]] | None = None, ktk: dict[str, list[_Thunk]] | None = None, phase: str = "full", thk_snap: _ThunkEnv | None = None, ctx_snap: _Ctx | None = None) -> Finding | None:
-        nonlocal cur_thk, cur_ret, cur_ctx
+        nonlocal env_refs, cur_thk, cur_ret, cur_ctx
         hnode, def_env, is_mod = ref.node, ref.def_env, ref.is_mod
         if id(hnode) in call_stack: return None
-        snap, snap_sc, snap_hlp, o_thk, o_ret, o_ctx = dict(env), dict(scope), dict(helpers), cur_thk, cur_ret, cur_ctx
+        snap, snap_sc, snap_hlp, o_refs, o_thk, o_ret, o_ctx = dict(env), dict(scope), dict(helpers), env_refs, cur_thk, cur_ret, cur_ctx
         use_ctx, use_thk = ctx_snap or cur_ctx, thk_snap if thk_snap is not None else cur_thk
         def_sc = ref.def_scope if (is_mod and ref.def_scope is not None) else (mod_scope if is_mod else scope)
         def_hlp, rctx = (mod_helpers if is_mod else helpers), (ref.owner_cls, ref.def_cls, ref.recv)
         c_env, c_sc, c_hlp, c_thk = (dict(def_env), dict(mod_scope), dict(mod_helpers), {}) if is_mod else (dict(env), dict(scope), dict(helpers), dict(use_thk))
-        for nm in _param_names(hnode.args): c_sc.pop(nm, None); c_hlp.pop(nm, None); c_thk.pop(nm, None)
+        c_refs: _EnvRefs = {} if is_mod else {k: set(v) for k, v in o_refs.items()}
+        for nm in _param_names(hnode.args): c_sc.pop(nm, None); c_hlp.pop(nm, None); c_thk.pop(nm, None); c_refs.pop(nm, None)
         all_pos = [*hnode.args.posonlyargs, *hnode.args.args]; shift = 1 if (ref.skip_self and all_pos) else 0
         if shift and ref.recv is not None: c_env.pop(all_pos[0].arg, None); c_hlp[all_pos[0].arg] = ref.recv
-        _run_args(call, hnode, c_env, c_sc, c_hlp, c_thk, snap, snap_sc, snap_hlp, use_ctx, def_env, def_sc, def_hlp, rctx, atk or {}, ktk or {}, shift)
         stmts = hnode.body if phase == "full" else _split_cm_body(hnode.body)[0 if phase == "enter" else 1]
         ret_exits: list[_Fx] = []
-        call_stack.add(id(hnode)); cur_thk, cur_ret, cur_ctx = c_thk, ret_exits, rctx
+        call_stack.add(id(hnode)); env_refs, cur_thk, cur_ret, cur_ctx = c_refs, c_thk, ret_exits, rctx
         try:
+            _run_args(call, hnode, c_env, c_sc, c_hlp, c_thk, snap, snap_sc, snap_hlp, o_refs, use_ctx, def_env, def_sc, def_hlp, rctx, atk or {}, ktk or {}, shift)
             bad, falls = walk_stmts(stmts, c_env, c_sc, c_hlp)
             if bad: return bad
             if ret_exits:
                 _restore_fx(_fx_reduce([*ret_exits, _snap_fx()] if falls else ret_exits))
             return None
         finally:
-            call_stack.discard(id(hnode)); cur_thk, cur_ret, cur_ctx = o_thk, o_ret, o_ctx
+            call_stack.discard(id(hnode)); env_refs, cur_thk, cur_ret, cur_ctx = o_refs, o_thk, o_ret, o_ctx
 
     def run_thunks(thunks: list[_Thunk], want: str, phase: str | None = None) -> Finding | None:
         for t in thunks:
@@ -796,17 +850,26 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
             exec_paths.discard(lparts)
 
     def _snap_fx() -> _Fx:
-        return set(global_paths), {k: set(v) for k, v in env_paths.items()}, {k: set(v) for k, v in shim_paths.items()}, set(exec_paths), dict(symlinks)
+        return {k: set(v) for k, v in env_store.items()}, {k: set(v) for k, v in env_refs.items()}, {k: set(v) for k, v in shim_paths.items()}, set(exec_paths), dict(symlinks)
 
     def _restore_fx(st: _Fx) -> None:
-        nonlocal global_paths, env_paths, shim_paths, exec_paths, symlinks
-        global_paths, env_paths = set(st[0]), {k: set(v) for k, v in st[1].items()}
+        nonlocal env_store, env_refs, shim_paths, exec_paths, symlinks
+        env_store, env_refs = {k: set(v) for k, v in st[0].items()}, {k: set(v) for k, v in st[1].items()}
         shim_paths, exec_paths, symlinks = {k: set(v) for k, v in st[2].items()}, set(st[3]), dict(st[4])
 
     def _fx_join(a: _Fx, b: _Fx) -> _Fx:
+        store_a, refs_a, store_b, refs_b = a[0], a[1], b[0], b[1]
+        joined_store = {
+            oid: (store_a[oid] & store_b[oid]) if (oid in store_a and oid in store_b) else set(store_a[oid] if oid in store_a else store_b[oid])
+            for oid in set(store_a) | set(store_b)
+        }
+        joined_refs = {
+            k: (refs_a[k] | refs_b[k]) if (k in refs_a and k in refs_b) else ((refs_a.get(k) or refs_b.get(k) or set()) | {_UNKNOWN_ENV_ID})
+            for k in set(refs_a) | set(refs_b)
+        }
         return (
-            a[0] & b[0],
-            {k: a[1][k] & b[1][k] for k in set(a[1]) & set(b[1])},
+            joined_store,
+            joined_refs,
             {k: a[2][k] & b[2][k] for k in set(a[2]) & set(b[2])},
             a[3] & b[3],
             {k: v for k, v in a[4].items() if b[4].get(k) == v},
@@ -830,7 +893,7 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
                     dst[k] = [*va, *(b for b in vb if id(b) not in seen)]
 
     def scan_expr(node: ast.AST, env: _Env, scope: _Scope, helpers: _Helpers, out: list[_Thunk] | None = None) -> Finding | None:
-        nonlocal global_paths, cur_thk
+        nonlocal cur_thk
         if isinstance(node, ast.Lambda): return None
         if isinstance(node, ast.Name):
             if out is not None: out.extend(cur_thk.get(node.id, ()))
@@ -852,8 +915,10 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
         if isinstance(node, ast.NamedExpr):
             items = []
             if bad := scan_expr(node.value, env, scope, helpers, items): return bad
-            orig_sc, orig_hlp = dict(scope), dict(helpers)
+            orig_sc, orig_hlp, snap_refs = dict(scope), dict(helpers), {k: set(v) for k, v in env_refs.items()}
+            rhs_refs = _resolve_env_refs(node.value, env, snap_refs)
             _drop(node.target, scope, helpers)
+            if isinstance(node.target, ast.Name) and rhs_refs is not None: env_refs[node.target.id] = set(rhs_refs)
             _bind_scope(scope, node.target, node.value, orig_sc)
             _bind_helper(helpers, node.target, node.value, orig_hlp, scope, cur_ctx)
             if isinstance(node.target, ast.Name) and items: cur_thk[node.target.id] = list(items)
@@ -898,46 +963,37 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
                 name, val, prep = _arg_or_kw(node, 0, "name"), _arg_or_kw(node, 1, "value"), _arg_or_kw(node, 2, "prepend")
                 if isinstance(name, ast.Constant) and name.value == "PATH" and val is not None:
                     has_prep = prep is not None and not (isinstance(prep, ast.Constant) and not prep.value)
+                    cur_g = env_store.get(_GLOBAL_ENV_ID, set())
                     if has_prep and _starts_with_pathsep(prep, env):  # type: ignore[arg-type]
-                        global_paths = _extract_path_proofs(val, env, global_paths, env_paths, tail_proofs=global_paths)
+                        env_store[_GLOBAL_ENV_ID] = _extract_path_proofs(val, env, env_refs, env_store, tail_proofs=cur_g)
                     elif has_prep and isinstance(prep, ast.Constant):
-                        global_paths = set()
+                        env_store[_GLOBAL_ENV_ID] = set()
                     else:
-                        global_paths = _extract_path_proofs(val, env, global_paths, env_paths)
+                        env_store[_GLOBAL_ENV_ID] = _extract_path_proofs(val, env, env_refs, env_store)
             elif ch.endswith("monkeypatch.delenv"):
                 name = _arg_or_kw(node, 0, "name")
-                if isinstance(name, ast.Constant) and name.value == "PATH": global_paths = set()
+                if isinstance(name, ast.Constant) and name.value == "PATH": env_store[_GLOBAL_ENV_ID] = set()
             elif ch.endswith("monkeypatch.undo"):
-                global_paths = set()
+                env_store[_GLOBAL_ENV_ID] = set()
             elif ch.endswith("monkeypatch.setitem") or ch.endswith("monkeypatch.delitem"):
                 dic, name = _arg_or_kw(node, 0, "dic"), _arg_or_kw(node, 1, "name")
                 if dic is not None and isinstance(name, ast.Constant) and name.value == "PATH":
-                    if ch.endswith("delitem"):
-                        if _is_environ_target(dic): global_paths = set()
-                        elif isinstance(dic, ast.Name): env_paths[dic.id] = set()
+                    oids = _target_env_ids(dic)
+                    if ch.endswith("delitem"): _mutate_env_ids(oids, set())
                     elif (val := _arg_or_kw(node, 2, "value")) is not None:
-                        proofs = _extract_path_proofs(val, env, global_paths, env_paths)
-                        if _is_environ_target(dic): global_paths = proofs
-                        elif isinstance(dic, ast.Name): env_paths[dic.id] = proofs
+                        _mutate_env_ids(oids, _extract_path_proofs(val, env, env_refs, env_store))
             elif sym == "fn:os.unsetenv" and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == "PATH":
-                global_paths = set()
+                env_store[_GLOBAL_ENV_ID] = set()
             elif sym == "fn:os.putenv" and len(node.args) >= 2 and isinstance(node.args[0], ast.Constant) and node.args[0].value == "PATH":
-                global_paths = _extract_path_proofs(node.args[1], env, global_paths, env_paths)
+                env_store[_GLOBAL_ENV_ID] = _extract_path_proofs(node.args[1], env, env_refs, env_store)
             elif isinstance(node.func, ast.Attribute) and node.func.attr in {"pop", "clear", "popitem"}:
-                is_global = _chain(node.func.value) == "os.environ"
-                tgt_id = node.func.value.id if isinstance(node.func.value, ast.Name) and node.func.value.id in env_paths else None
-                if (is_global or tgt_id) and (node.func.attr != "pop" or (node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == "PATH")):
-                    if is_global: global_paths = set()
-                    elif tgt_id: env_paths[tgt_id] = set()
+                if (oids := _target_env_ids(node.func.value)) and (node.func.attr != "pop" or (node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == "PATH")):
+                    _mutate_env_ids(oids, set())
             elif isinstance(node.func, ast.Attribute) and node.func.attr == "update":
+                oids = _target_env_ids(node.func.value)
                 vals = [(v, dict(env)) for a in node.args for v in _dict_path_vals(a)] + [(k.value, dict(env)) for k in node.keywords if k.arg == "PATH"]
-                if vals:
-                    proofs = _proofs_from_binds(vals, global_paths, env_paths)
-                    if _chain(node.func.value) == "os.environ": global_paths = proofs
-                    elif isinstance(node.func.value, ast.Name): env_paths[node.func.value.id] = proofs
-                elif _args_may_clobber_path(node.args):
-                    if _chain(node.func.value) == "os.environ": global_paths = set()
-                    elif isinstance(node.func.value, ast.Name): env_paths[node.func.value.id] = set()
+                if vals: _mutate_env_ids(oids, _proofs_from_binds(vals, env_refs, env_store))
+                elif _args_may_clobber_path(node.args) or any(k.arg is None for k in node.keywords): _mutate_env_ids(oids, set())
             elif sym and (sym.startswith("fn:subprocess.") or sym == "fn:os.system"):
                 cmd = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "args"), None)
                 if cmd is not None:
@@ -952,7 +1008,7 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
                         exec_dirs = {p[:-1] for p in exec_hits if len(p) >= 2}
                         env_kw = next((k.value for k in node.keywords if k.arg == "env"), None)
                         use_env = env_kw is not None and not (isinstance(env_kw, ast.Constant) and env_kw.value is None)
-                        pproofs = _env_path_proofs(env_kw, env, env_paths, global_paths) if use_env else global_paths  # type: ignore[arg-type]
+                        pproofs = _env_path_proofs(env_kw, env, env_refs, env_store) if use_env else env_store.get(_GLOBAL_ENV_ID, set())  # type: ignore[arg-type]
                         if not any((kind == "dir" and p in exec_dirs) or (kind == "parent" and p in exec_hits) for kind, p in pproofs):
                             return Finding(RuleId.DESTRUCTIVE_UNSHIMMED, Severity.ERROR, path, node.lineno, f"unshimmed destructive command '{hit}'", qname)
             elif sym == "fn:asyncio.run": return run_thunks(atk.get(0, ktk.get("main", [])), "coro")
@@ -977,20 +1033,21 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
             if bad := scan_expr(child, env, scope, helpers): return bad
         return None
 
-    def assign_target(target: ast.AST, value: ast.AST, env: _Env, snap: _Env, scope: _Scope, orig_sc: _Scope, helpers: _Helpers, orig_hlp: _Helpers) -> None:
-        nonlocal global_paths
-        if isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant) and target.slice.value == "PATH":
-            proofs = _extract_path_proofs(value, snap, global_paths, env_paths)
-            if _chain(target.value) == "os.environ": global_paths = proofs
-            elif isinstance(target.value, ast.Name): env_paths[target.value.id] = proofs
-            return
+    def _assign_env_refs(target: ast.AST, value: ast.AST, snap: _Env, snap_refs: _EnvRefs, rhs_refs: set[int] | None) -> None:
         if isinstance(target, ast.Name):
-            if vals := _dict_path_vals(value): env_paths[target.id] = _proofs_from_binds([(v, snap) for v in vals], global_paths, env_paths)
-            elif _is_environ_copy(value): env_paths[target.id] = set(global_paths)
-            elif isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr == "copy" and isinstance(value.func.value, ast.Name) and value.func.value.id in env_paths:
-                env_paths[target.id] = set(env_paths[value.func.value.id])
-            else: env_paths.pop(target.id, None)
+            if rhs_refs is not None: env_refs[target.id] = set(rhs_refs)
+            else: env_refs.pop(target.id, None)
+        elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts) and not any(isinstance(e, ast.Starred) for e in (*target.elts, *value.elts)):
+            for t, v in zip(target.elts, value.elts): _assign_env_refs(t, v, snap, snap_refs, _resolve_env_refs(v, snap, snap_refs))
+        else:
+            for nm in _target_names(target): env_refs.pop(nm, None)
+
+    def assign_target(target: ast.AST, value: ast.AST, env: _Env, snap: _Env, scope: _Scope, orig_sc: _Scope, helpers: _Helpers, orig_hlp: _Helpers, snap_refs: _EnvRefs, rhs_refs: set[int] | None) -> None:
+        if isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant) and target.slice.value == "PATH":
+            _mutate_env_ids(_target_env_ids(target.value, snap_refs), _extract_path_proofs(value, snap, snap_refs, env_store))
+            return
         _drop(target, scope, helpers)
+        _assign_env_refs(target, value, snap, snap_refs, rhs_refs)
         _bind_scope(scope, target, value, orig_sc)
         _bind_helper(helpers, target, value, orig_hlp, scope, cur_ctx)
         _bind(env, target, value, snap)
@@ -998,8 +1055,13 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
     def _merge_thk(ta: _ThunkEnv, tb: _ThunkEnv) -> _ThunkEnv:
         return {k: v for k, v in ta.items() if tb.get(k) == v}
 
+    def _restore_saved_oids(st: _Fx, saved_oids: dict[int, _PathProofs]) -> _Fx:
+        new_store = {k: set(v) for k, v in st[0].items()}
+        for oid, proofs in saved_oids.items(): new_store[oid] = set(proofs)
+        return (new_store, {k: set(v) for k, v in st[1].items()}, {k: set(v) for k, v in st[2].items()}, set(st[3]), dict(st[4]))
+
     def walk_stmts(stmts: list[ast.stmt], env: _Env, scope: _Scope, helpers: _Helpers) -> tuple[Finding | None, bool]:
-        nonlocal global_paths, env_paths, shim_paths, exec_paths, symlinks, cur_thk, cur_ret
+        nonlocal env_store, env_refs, shim_paths, exec_paths, symlinks, cur_thk, cur_ret
         for s in stmts:
             if isinstance(s, ast.Return):
                 if s.value is not None and (bad := scan_expr(s.value, env, scope, helpers)): return bad, True
@@ -1012,52 +1074,53 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
             elif isinstance(s, (ast.Import, ast.ImportFrom)):
                 _apply_import(scope, s)
                 for a in s.names:
-                    if a.name != "*": nm = a.asname or a.name.split(".", 1)[0]; helpers.pop(nm, None); cur_thk.pop(nm, None)
+                    if a.name != "*": nm = a.asname or a.name.split(".", 1)[0]; helpers.pop(nm, None); cur_thk.pop(nm, None); env_refs.pop(nm, None)
             elif isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                helpers[s.name] = _FnRef(s, dict(env), False, _fn_kind(s, scope), def_scope=dict(scope)); scope.pop(s.name, None); cur_thk.pop(s.name, None)
+                helpers[s.name] = _FnRef(s, dict(env), False, _fn_kind(s, scope), def_scope=dict(scope)); scope.pop(s.name, None); cur_thk.pop(s.name, None); env_refs.pop(s.name, None)
             elif isinstance(s, ast.ClassDef):
-                helpers[s.name] = _build_cls(s, dict(env), scope, helpers, False); scope.pop(s.name, None); cur_thk.pop(s.name, None)
+                helpers[s.name] = _build_cls(s, dict(env), scope, helpers, False); scope.pop(s.name, None); cur_thk.pop(s.name, None); env_refs.pop(s.name, None)
             elif isinstance(s, ast.Assign) or (isinstance(s, ast.AnnAssign) and s.value is not None):
                 val_thk: list[_Thunk] = []
                 if bad := scan_expr(s.value, env, scope, helpers, val_thk): return bad, True  # type: ignore[arg-type]
-                snap, orig_sc, orig_hlp = dict(env), dict(scope), dict(helpers)
+                snap, orig_sc, orig_hlp, snap_refs = dict(env), dict(scope), dict(helpers), {k: set(v) for k, v in env_refs.items()}
+                rhs_refs = _resolve_env_refs(s.value, snap, snap_refs)  # type: ignore[arg-type]
                 for t in (s.targets if isinstance(s, ast.Assign) else (s.target,)):
-                    assign_target(t, s.value, env, snap, scope, orig_sc, helpers, orig_hlp)  # type: ignore[arg-type]
+                    assign_target(t, s.value, env, snap, scope, orig_sc, helpers, orig_hlp, snap_refs, rhs_refs)  # type: ignore[arg-type]
                     if isinstance(t, ast.Name) and val_thk: cur_thk[t.id] = list(val_thk)
             elif isinstance(s, ast.AugAssign):
                 if bad := scan_expr(s.value, env, scope, helpers): return bad, True
                 if isinstance(s.target, ast.Subscript) and isinstance(s.target.slice, ast.Constant) and s.target.slice.value == "PATH":
                     if not (isinstance(s.op, ast.Add) and _starts_with_pathsep(s.value, env)):
-                        if _chain(s.target.value) == "os.environ": global_paths = set()
-                        elif isinstance(s.target.value, ast.Name): env_paths[s.target.value.id] = set()
-                elif isinstance(s.op, ast.BitOr) and (_chain(s.target) == "os.environ" or (isinstance(s.target, ast.Name) and s.target.id in env_paths)):
-                    is_g = _chain(s.target) == "os.environ"
+                        _mutate_env_ids(_target_env_ids(s.target.value), set())
+                elif isinstance(s.op, ast.BitOr) and (oids := _target_env_ids(s.target)):
                     if vals := _dict_path_vals(s.value):
-                        proofs = _proofs_from_binds([(v, dict(env)) for v in vals], global_paths, env_paths)
-                        if is_g: global_paths = proofs
-                        else: env_paths[s.target.id] = proofs  # type: ignore[attr-defined]
+                        _mutate_env_ids(oids, _proofs_from_binds([(v, dict(env)) for v in vals], env_refs, env_store))
                     elif _args_may_clobber_path([s.value]):
-                        if is_g: global_paths = set()
-                        else: env_paths[s.target.id] = set()  # type: ignore[attr-defined]
+                        _mutate_env_ids(oids, set())
+                    for nm in _target_names(s.target): scope.pop(nm, None); helpers.pop(nm, None); cur_thk.pop(nm, None)
+                    continue
                 _drop(s.target, scope, helpers)
             elif isinstance(s, ast.Delete):
                 for t in s.targets:
                     if isinstance(t, ast.Subscript) and isinstance(t.slice, ast.Constant) and t.slice.value == "PATH":
-                        if _chain(t.value) == "os.environ": global_paths = set()
-                        elif isinstance(t.value, ast.Name): env_paths[t.value.id] = set()
-                    elif _chain(t) == "os.environ": global_paths = set()
-                    elif isinstance(t, ast.Name): env_paths.pop(t.id, None); _drop(t, scope, helpers)
+                        _mutate_env_ids(_target_env_ids(t.value), set())
+                    elif _chain(t) == "os.environ": env_store[_GLOBAL_ENV_ID] = set()
+                    elif isinstance(t, ast.Name): env_refs.pop(t.id, None); _drop(t, scope, helpers)
             elif isinstance(s, (ast.With, ast.AsyncWith)):
-                saved, is_async, exit_thk = set(global_paths), isinstance(s, ast.AsyncWith), []
+                saved_oids = {_GLOBAL_ENV_ID: set(env_store.get(_GLOBAL_ENV_ID, set()))}
+                is_async, exit_thk = isinstance(s, ast.AsyncWith), []
                 want_kind = "acm" if is_async else "cm"
                 for item in s.items:
                     items: list[_Thunk] = []
                     if bad := scan_expr(item.context_expr, env, scope, helpers, items): return bad, True
                     c = item.context_expr
-                    if isinstance(c, ast.Call) and (_chain(c.func) or "").endswith("patch.dict") and len(c.args) >= 2 and _is_environ_target(c.args[0]):
+                    if isinstance(c, ast.Call) and (_chain(c.func) or "").endswith("patch.dict") and len(c.args) >= 2 and (oids := _target_env_ids(c.args[0])):
+                        if len(oids) == 1:
+                            for oid in oids:
+                                if oid != _UNKNOWN_ENV_ID and oid not in saved_oids: saved_oids[oid] = set(env_store.get(oid, set()))
                         vals = [(v, dict(env)) for v in _dict_path_vals(c.args[1])] + [(k.value, dict(env)) for k in c.keywords if k.arg == "PATH"]
-                        if vals: global_paths = _proofs_from_binds(vals, global_paths, env_paths)
-                        elif any(k.arg == "clear" and isinstance(k.value, ast.Constant) and k.value.value for k in c.keywords): global_paths = set()
+                        if vals: _mutate_env_ids(oids, _proofs_from_binds(vals, env_refs, env_store))
+                        elif any(k.arg == "clear" and isinstance(k.value, ast.Constant) and k.value.value for k in c.keywords): _mutate_env_ids(oids, set())
                     if bad := run_thunks(items, want_kind, "enter"): return bad, True
                     exit_thk.extend(t for t in items if t.kind == want_kind)
                     if isinstance(h := _resolve_hlp(c, helpers, cur_ctx), _InstRef) and (m := _bind_method(h, "__aenter__" if is_async else "__enter__")):
@@ -1069,10 +1132,10 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
                 if bad: return bad, True
                 body_fx, rev_exit = _snap_fx(), list(reversed(exit_thk))
                 if body_ret:
-                    _restore_fx((saved, *_fx_reduce(body_ret)[1:]))
+                    _restore_fx(_restore_saved_oids(_fx_reduce(body_ret), saved_oids))
                     if bad := run_thunks(rev_exit, want_kind, "exit"): return bad, True
                     cur_ret.append(_snap_fx())
-                _restore_fx((saved, *body_fx[1:]))
+                _restore_fx(_restore_saved_oids(body_fx, saved_oids))
                 if not b_falls: return None, False
                 if bad := run_thunks(rev_exit, want_kind, "exit"): return bad, True
             elif isinstance(s, ast.If):
@@ -1149,7 +1212,7 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
                     h_env, h_sc, h_hlp = dict(pre_env), dict(pre_sc), dict(pre_h)
                     h_ret: list[_Fx] = []
                     cur_thk, cur_ret = dict(pre_t), h_ret; _restore_fx(h_entry_fx)
-                    if h.name: h_sc.pop(h.name, None); h_hlp.pop(h.name, None); cur_thk.pop(h.name, None)
+                    if h.name: h_sc.pop(h.name, None); h_hlp.pop(h.name, None); cur_thk.pop(h.name, None); env_refs.pop(h.name, None)
                     bad, h_falls = walk_stmts(h.body, h_env, h_sc, h_hlp)
                     cur_ret = o_ret
                     if bad: return bad, True

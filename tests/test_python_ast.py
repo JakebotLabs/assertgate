@@ -426,10 +426,18 @@ def test_unittest_mock_only_assertions() -> None:
         "import unittest\nclass T(unittest.TestCase):\n    def test_n(self, mock):\n        self.assertIsNone(mock.call_args)\n",
         "import unittest\nclass T(unittest.TestCase):\n    def test_gt(self, mock):\n        self.assertGreater(mock.call_count, 0)\n",
         "import unittest\nclass T(unittest.TestCase):\n    def test_len(self, mock):\n        self.assertEqual(len(mock.call_args_list), 1)\n",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_inst(self, mock):\n        self.assertIsInstance(mock.call_count, int)\n",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_not_inst(self, mock):\n        self.assertNotIsInstance(mock.call_args, dict)\n",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_custom(self, mock):\n        self.assertCustom(mock.call_count, 'ok')\n",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_kw(self, mock):\n        self.assertTrue(expr=mock.called)\n",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_regex_str(self, mock):\n        self.assertRegex(str(mock.call_args), 'x')\n",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_is_type(self, mock):\n        self.assertIs(type(mock.call_count), int)\n",
     ]
     clean_cases = [
         "import unittest\nclass T(unittest.TestCase):\n    def test_mix(self, mock):\n        self.assertTrue(mock.called)\n        self.assertEqual(2 + 2, 4)\n",
         "import unittest\nclass T(unittest.TestCase):\n    def test_msg(self, mock):\n        self.assertEqual(2 + 2, 4, msg=mock.call_count)\n",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_inst_msg(self, mock, res):\n        self.assertIsInstance(res, int, msg=mock.call_count)\n",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_inst_pos_msg(self, mock, res):\n        self.assertIsInstance(res, int, mock.call_count)\n",
         "import unittest\nclass T(unittest.TestCase):\n    def test_rv(self, mock):\n        self.assertEqual(mock.return_value, 4)\n",
         "import unittest\nclass T(unittest.TestCase):\n    def test_both(self, mock, res):\n        self.assertTrue(res.ok and mock.called)\n",
     ]
@@ -437,6 +445,41 @@ def test_unittest_mock_only_assertions() -> None:
         assert _rules(scan_python_theater("tests/test_ut.py", src)) == {RuleId.MOCK_ONLY_THEATER}, src
     for src in clean_cases:
         assert scan_python_theater("tests/test_ut.py", src) == [], src
+
+def test_env_alias_identity_tracking() -> None:  # theater: allow - AST scanner test passes source strings, never runs subprocess
+    setup = "import os, subprocess\nfrom unittest.mock import patch\ndef test_x(tmp_path, monkeypatch, c):\n    s = tmp_path / 'systemctl'; s.write_text('#!/bin/sh\\n'); s.chmod(0o755)\n"
+    bad_cases = [
+        f"{setup}    env = os.environ.copy(); env['PATH'] = str(tmp_path)\n    alias = env\n    alias['PATH'] = '/usr/bin'\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    a = env; b = a\n    b.pop('PATH')\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    alias = env\n    del alias['PATH']\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    alias = env\n    alias.update({{'PATH': '/usr/bin'}})\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    alias = env\n    alias |= {{'PATH': '/usr/bin'}}\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    alias = env\n    monkeypatch.delitem(alias, 'PATH')\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    alias = env\n    alias.clear()\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    a = b = env\n    b['PATH'] = '/usr/bin'\n    subprocess.run(['systemctl', 'status'], env=a)\n",
+        f"{setup}    a = b = {{'PATH': str(tmp_path)}}\n    b['PATH'] = '/usr/bin'\n    subprocess.run(['systemctl', 'status'], env=a)\n",
+        f"{setup}    monkeypatch.setenv('PATH', str(tmp_path))\n    alias = os.environ\n    alias['PATH'] = '/usr/bin'\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    alias = os.environ\n    monkeypatch.setenv('PATH', str(tmp_path))\n    monkeypatch.delenv('PATH')\n    subprocess.run(['systemctl', 'status'], env=alias)\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    alias = env if c else {{}}\n    alias['PATH'] = '/usr/bin'\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    if c:\n        alias = env\n    else:\n        alias = {{}}\n    alias['PATH'] = '/usr/bin'\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    if c:\n        alias = env\n        alias['PATH'] = '/usr/bin'\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    alias = env\n    alias['PATH'] = '/usr/bin'\n    monkeypatch.setenv('PATH', f\"{{env['PATH']}}:/usr/bin\")\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    def clobber(d):\n        d['PATH'] = '/usr/bin'\n    env = {{'PATH': str(tmp_path)}}\n    clobber(env)\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    alias = env\n    with patch.dict(alias, {{'PATH': '/usr/bin'}}):\n        subprocess.run(['systemctl', 'status'], env=env)\n",
+    ]
+    clean_cases = [
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    copy_env = env.copy()\n    copy_env['PATH'] = '/usr/bin'\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    copy_env = dict(env)\n    copy_env['PATH'] = '/usr/bin'\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    copy_env = {{**env}}\n    copy_env['PATH'] = '/usr/bin'\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    alias = env\n    env = {{'PATH': str(tmp_path)}}\n    alias['PATH'] = '/usr/bin'\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    env |= {{'FOO': '1'}}\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    alias = env\n    alias['PATH'] = '/usr/bin'\n    alias['PATH'] = str(tmp_path)\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    env = os.environ.copy(); env['PATH'] = str(tmp_path)\n    alias = env\n    with patch.dict(alias, {{'PATH': '/usr/bin'}}):\n        pass\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+    ]
+    for src in bad_cases:
+        assert _rules(scan_python_theater("tests/test_alias.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}, src
+    for src in clean_cases:
+        assert scan_python_theater("tests/test_alias.py", src) == [], src
 
 def test_syntax_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"):
