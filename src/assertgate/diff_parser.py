@@ -72,8 +72,10 @@ def parse_unified_diff(text: str) -> list[DiffFile]:
             continue
         elif line.startswith("new file mode "):
             cur.status = "added"
+            cur.old_path = None
         elif line.startswith("deleted file mode "):
             cur.status = "deleted"
+            cur.new_path = None
         elif line.startswith(("rename from ", "copy from ")):
             cur.status = "renamed" if line.startswith("rename") else "copied"
             cur.old_path = _unquote(line.split("from ", 1)[1].strip())
@@ -82,6 +84,12 @@ def parse_unified_diff(text: str) -> list[DiffFile]:
             cur.new_path = _unquote(line.split("to ", 1)[1].strip())
         elif _BINARY_RE.match(line) or line == "GIT binary patch":
             cur.is_binary = True
+            if line.startswith("Binary files /dev/null and "):
+                cur.status = "added"
+                cur.old_path = None
+            elif line.endswith(" and /dev/null differ"):
+                cur.status = "deleted"
+                cur.new_path = None
         elif line.startswith("--- "):
             cur.old_path = _strip_prefix(line[4:])
             if cur.old_path is None:

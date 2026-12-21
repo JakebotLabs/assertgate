@@ -55,6 +55,45 @@ def test_added_deleted_renamed_copied_and_binary_files() -> None:
     assert files[2].old_path == "tests/a.py" and files[2].new_path == "tests/b.py"
     assert files[3].old_path == "tests/c.py" and files[3].new_path == "tests/d.py"
     assert files[4].is_binary is True and files[4].hunks == []
+    assert files[4].old_path == "assets/logo.png" and files[4].new_path == "assets/logo.png"
+
+
+def test_added_and_deleted_binary_files_clear_absent_path() -> None:
+    diff = "\n".join([
+        "diff --git a/assets/new.bin b/assets/new.bin",
+        "new file mode 100644",
+        "index 0000000..148d44b",
+        "Binary files /dev/null and b/assets/new.bin differ",
+        "diff --git a/assets/old.bin b/assets/old.bin",
+        "deleted file mode 100644",
+        "index eaf36c1..0000000",
+        "Binary files a/assets/old.bin and /dev/null differ",
+        "diff --git a/assets/patch_new.bin b/assets/patch_new.bin",
+        "new file mode 100644",
+        "index 0000000..148d44b",
+        "GIT binary patch",
+        "literal 0",
+        "HcmV?d00001",
+        "diff --git a/assets/patch_old.bin b/assets/patch_old.bin",
+        "deleted file mode 100644",
+        "index eaf36c1..0000000",
+        "GIT binary patch",
+        "literal 0",
+        "HcmV?d00001",
+        "diff --git a/assets/nomode_new.bin b/assets/nomode_new.bin",
+        "Binary files /dev/null and b/assets/nomode_new.bin differ",
+        "diff --git a/assets/nomode_old.bin b/assets/nomode_old.bin",
+        "Binary files a/assets/nomode_old.bin and /dev/null differ",
+    ])
+    files = parse_unified_diff(diff)
+    assert [(f.status, f.old_path, f.new_path, f.path, f.is_binary) for f in files] == [
+        ("added", None, "assets/new.bin", "assets/new.bin", True),
+        ("deleted", "assets/old.bin", None, "assets/old.bin", True),
+        ("added", None, "assets/patch_new.bin", "assets/patch_new.bin", True),
+        ("deleted", "assets/patch_old.bin", None, "assets/patch_old.bin", True),
+        ("added", None, "assets/nomode_new.bin", "assets/nomode_new.bin", True),
+        ("deleted", "assets/nomode_old.bin", None, "assets/nomode_old.bin", True),
+    ]
 
 
 def test_quoted_spaces_hunk_prefix_dashes_crlf_and_no_newline() -> None:
