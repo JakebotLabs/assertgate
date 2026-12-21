@@ -131,6 +131,7 @@ def test_destructive_checks_invoked_executable_only() -> None:  # theater: allow
         "import subprocess\ndef test_eu():\n    subprocess.run(['env', '-u', 'systemctl', 'echo', 'ok'])\n",
         "import subprocess\ndef test_ex():\n    subprocess.run(['systemctl', 'status'], executable='/bin/echo')\n",
         "import subprocess\ndef test_bh():\n    subprocess.run(['bash', '-c', 'systemctl --help'])\n",
+        "import subprocess\ndef test_su_echo():\n    subprocess.run(['sudo', '--user', 'systemctl', 'echo', 'ok'])\n",
     ]
     bad_cases = [
         "import subprocess\ndef test_b1():\n    subprocess.run(['env', 'FOO=1', 'systemctl', 'stop'])\n",
@@ -140,6 +141,11 @@ def test_destructive_checks_invoked_executable_only() -> None:  # theater: allow
         "import os\ndef test_b5():\n    os.system('FOO=1 reboot')\n",
         "import subprocess\ndef test_b6():\n    subprocess.run(['echo', 'systemctl'], executable='/usr/bin/systemctl')\n",
         "import subprocess\ndef test_b7(c):\n    cmd = ['systemctl', '--help'] if c else ['systemctl', 'stop']\n    subprocess.run(cmd)\n",
+        "import subprocess\ndef test_b8():\n    subprocess.run(['sudo', '--user', 'root', 'systemctl', 'stop'])\n",
+        "import subprocess\ndef test_b9():\n    subprocess.run(['sudo', '--group', 'root', 'systemctl', 'stop'])\n",
+        "import subprocess\ndef test_b10():\n    subprocess.run(['sudo', '-nu', 'root', 'systemctl', 'stop'])\n",
+        "import subprocess\ndef test_b11():\n    subprocess.run(['sudo', '--chroot', '/mnt', 'systemctl', 'stop'])\n",
+        "import subprocess\ndef test_b12():\n    subprocess.run(['sudo', 'FOO=1', 'systemctl', 'stop'])\n",
     ]
     for src in clean_cases:
         assert scan_python_theater("tests/test_argv.py", src) == []

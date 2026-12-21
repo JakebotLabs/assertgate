@@ -21,7 +21,11 @@ _PATH_CALLS = frozenset({"str", "Path", "pathlib.Path", "os.fspath", "os.path.jo
 _STR_CALLS = _PATH_CALLS | {"list", "tuple", "shlex.split", "split"}
 _WRAPPER_SKIP_VAL = {
     "env": frozenset({"-u", "-C", "-S", "--unset", "--chdir", "--split-string"}),
-    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U"}),
+    "sudo": frozenset({
+        "-u", "-g", "-C", "-D", "-h", "-p", "-R", "-r", "-t", "-T", "-U",
+        "--user", "--group", "--close-from", "--chdir", "--host", "--prompt",
+        "--chroot", "--role", "--type", "--command-timeout", "--other-user",
+    }),
 }
 _SHELL_BINS = frozenset({"sh", "bash", "dash", "zsh"})
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -356,12 +360,20 @@ def _destructive_hit(argv: list[str], is_shell: bool, depth: int = 0) -> str | N
     base = argv[i].rsplit("/", 1)[-1]
     if base in _WRAPPER_SKIP_VAL:
         skip_val, j = _WRAPPER_SKIP_VAL[base], i + 1
+        short_val = {o[1] for o in skip_val if len(o) == 2 and o[0] == "-"}
         while j < len(argv):
             tok = argv[j]
             if tok == "--": j += 1; break
             if tok in skip_val: j += 2; continue
-            if tok.startswith("-"): j += 1; continue
-            if base == "env" and _ENV_ASSIGN_RE.match(tok): j += 1; continue
+            if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+                consumed = False
+                for idx, ch in enumerate(tok[1:], 1):
+                    if ch in short_val:
+                        consumed = idx == len(tok) - 1
+                        break
+                j += 2 if consumed else 1
+                continue
+            if tok.startswith("-") or _ENV_ASSIGN_RE.match(tok): j += 1; continue
             break
         return _destructive_hit(argv[j:], False, depth + 1)
     if base == "command":
