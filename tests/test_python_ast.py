@@ -82,9 +82,9 @@ def test_destructive_unshimmed_var_shim_unrelated_tmp_and_help() -> None:
     pathless = "import subprocess\ndef test_p(tmp_path):\n    s = tmp_path / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    subprocess.run(['systemctl', 'status'])\n"
     helper = "import subprocess\ndef test_fmt():\n    subprocess.list2cmdline(['systemctl', 'stop'])\n"
     safe = "import subprocess\ndef test_help():\n    subprocess.run(['systemctl', '--help'])\n"
-    shimmed = "import subprocess, os\ndef test_shim(tmp_path, monkeypatch):\n    s = tmp_path / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    monkeypatch.setenv('PATH', f\"{tmp_path}:{os.environ['PATH']}\")\n    subprocess.run(['systemctl', 'status'])\n"
+    shimmed = "import subprocess, os\ndef test_shim(tmp_path, monkeypatch):\n    s = tmp_path / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    s.chmod(0o755)\n    monkeypatch.setenv('PATH', f\"{tmp_path}:{os.environ['PATH']}\")\n    subprocess.run(['systemctl', 'status'])\n"
     direct = "import subprocess\ndef test_d(tmp_path):\n    s = tmp_path / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    subprocess.run([str(s), 'status'])\n"
-    env_ok = "import subprocess, os\ndef test_e(tmp_path):\n    (tmp_path / 'systemctl').write_text('#!/bin/sh\\n')\n    env = os.environ.copy()\n    env['PATH'] = f\"{tmp_path}:{env['PATH']}\"\n    subprocess.run(['systemctl', 'status'], env=env)\n"
+    env_ok = "import subprocess, os\ndef test_e(tmp_path):\n    s = tmp_path / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    os.chmod(s, 0o755)\n    env = os.environ.copy()\n    env['PATH'] = f\"{tmp_path}:{env['PATH']}\"\n    subprocess.run(['systemctl', 'status'], env=env)\n"
     noncopy_env = "import subprocess, os\ndef test_nc(tmp_path, monkeypatch):\n    (tmp_path / 'systemctl').write_text('#!/bin/sh\\n')\n    monkeypatch.setenv('PATH', str(tmp_path))\n    subprocess.run(['systemctl', 'status'], env={'FOO': os.environ['BAR']})\n"
     for src in (bad, var_cmd, pathless, noncopy_env):
         assert _rules(scan_python_theater("tests/test_ops.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}
@@ -93,7 +93,7 @@ def test_destructive_unshimmed_var_shim_unrelated_tmp_and_help() -> None:
 
 def test_destructive_edge_cases() -> None:
     wrong_dir = "import subprocess\ndef test_w(tmp_path):\n    (tmp_path / 'bin' / 'systemctl').write_text('#!/bin/sh\\n')\n    subprocess.run(['systemctl', 'status'], env={'PATH': str(tmp_path)})\n"
-    patch_in = "import subprocess, os\nfrom unittest.mock import patch\ndef test_pi(tmp_path):\n    (tmp_path / 'systemctl').write_text('#!/bin/sh\\n')\n    with patch.dict(os.environ, {'PATH': str(tmp_path)}):\n        subprocess.run(['systemctl', 'status'])\n"
+    patch_in = "import subprocess, os\nfrom unittest.mock import patch\ndef test_pi(tmp_path):\n    s = tmp_path / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    s.chmod(0o755)\n    with patch.dict(os.environ, {'PATH': str(tmp_path)}):\n        subprocess.run(['systemctl', 'status'])\n"
     patch_out = "import subprocess, os\nfrom unittest.mock import patch\ndef test_po(tmp_path):\n    (tmp_path / 'systemctl').write_text('#!/bin/sh\\n')\n    with patch.dict(os.environ, {'PATH': str(tmp_path)}):\n        pass\n    subprocess.run(['systemctl', 'status'])\n"
     if_cmd = "import subprocess\ndef test_i(c):\n    cmd = ['systemctl', 'stop'] if c else ['echo', 'ok']\n    subprocess.run(cmd)\n"
     if_stmt = "import subprocess\ndef test_is(c):\n    if c:\n        cmd = ['systemctl', 'stop']\n    else:\n        cmd = ['echo', 'ok']\n    subprocess.run(cmd)\n"
@@ -103,6 +103,48 @@ def test_destructive_edge_cases() -> None:
     for src in (wrong_dir, patch_out, if_cmd, if_stmt, if_path, mod_cmd, after):
         assert _rules(scan_python_theater("tests/test_ops.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}
     assert scan_python_theater("tests/test_ops.py", patch_in) == []
+
+def test_path_shim_must_be_executable() -> None:
+    write_only = "import subprocess, os\ndef test_wo(tmp_path, monkeypatch):\n    s = tmp_path / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    monkeypatch.setenv('PATH', f\"{tmp_path}:{os.environ['PATH']}\")\n    subprocess.run(['systemctl', 'status'])\n"
+    bytes_only = "import subprocess\ndef test_bo(tmp_path, monkeypatch):\n    (tmp_path / 'systemctl').write_bytes(b'#!/bin/sh\\n')\n    monkeypatch.setenv('PATH', str(tmp_path))\n    subprocess.run(['systemctl', 'status'])\n"
+    chmod_600 = "import subprocess\ndef test_c6(tmp_path, monkeypatch):\n    s = tmp_path / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    s.chmod(0o600)\n    monkeypatch.setenv('PATH', str(tmp_path))\n    subprocess.run(['systemctl', 'status'])\n"
+    chmod_055 = "import subprocess\ndef test_c5(tmp_path, monkeypatch):\n    s = tmp_path / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    s.chmod(0o055)\n    monkeypatch.setenv('PATH', str(tmp_path))\n    subprocess.run(['systemctl', 'status'])\n"
+    revoked = "import subprocess\ndef test_rv(tmp_path, monkeypatch):\n    s = tmp_path / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    s.chmod(0o755)\n    s.chmod(0o644)\n    monkeypatch.setenv('PATH', str(tmp_path))\n    subprocess.run(['systemctl', 'status'])\n"
+    sym_nonexec = "import subprocess\ndef test_sn(tmp_path, monkeypatch):\n    t = tmp_path / 'target'\n    t.write_text('#!/bin/sh\\n')\n    (tmp_path / 'systemctl').symlink_to(t)\n    monkeypatch.setenv('PATH', str(tmp_path))\n    subprocess.run(['systemctl', 'status'])\n"
+    sym_unknown = "import subprocess\ndef test_su(tmp_path, monkeypatch, target):\n    (tmp_path / 'systemctl').symlink_to(target)\n    monkeypatch.setenv('PATH', str(tmp_path))\n    subprocess.run(['systemctl', 'status'])\n"
+    cond_chmod = "import subprocess\ndef test_cc(tmp_path, monkeypatch, c):\n    s = tmp_path / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    if c:\n        s.chmod(0o755)\n    monkeypatch.setenv('PATH', str(tmp_path))\n    subprocess.run(['systemctl', 'status'])\n"
+    stat_or_ok = "import subprocess, stat\ndef test_so(tmp_path, monkeypatch):\n    s = tmp_path / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    s.chmod(s.stat().st_mode | stat.S_IXUSR)\n    monkeypatch.setenv('PATH', str(tmp_path))\n    subprocess.run(['systemctl', 'status'])\n"
+    sym_exec_ok = "import subprocess\ndef test_se(tmp_path, monkeypatch):\n    t = tmp_path / 'fake.sh'\n    t.write_text('#!/bin/sh\\n')\n    t.chmod(0o755)\n    (tmp_path / 'systemctl').symlink_to(t)\n    monkeypatch.setenv('PATH', str(tmp_path))\n    subprocess.run(['systemctl', 'status'])\n"
+    for src in (write_only, bytes_only, chmod_600, chmod_055, revoked, sym_nonexec, sym_unknown, cond_chmod):
+        assert _rules(scan_python_theater("tests/test_exec.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}
+    for src in (stat_or_ok, sym_exec_ok):
+        assert scan_python_theater("tests/test_exec.py", src) == []
+
+def test_destructive_checks_invoked_executable_only() -> None:  # theater: allow - AST scanner test passes source strings, never runs subprocess
+    clean_cases = [
+        "import subprocess\ndef test_e():\n    subprocess.run(['echo', 'systemctl'], check=True)\n",
+        "import subprocess\ndef test_g():\n    subprocess.run(['git', 'commit', '-m', 'fix systemctl'])\n",
+        "import subprocess\ndef test_s():\n    subprocess.run('echo systemctl', shell=True)\n",
+        "import subprocess\ndef test_q():\n    subprocess.run(\"echo 'a; systemctl stop'\", shell=True)\n",
+        "import subprocess\ndef test_u(runner):\n    subprocess.run([runner, 'systemctl'])\n",
+        "import subprocess\ndef test_bc():\n    subprocess.run(['bash', '-c', 'echo systemctl'])\n",
+        "import subprocess\ndef test_eu():\n    subprocess.run(['env', '-u', 'systemctl', 'echo', 'ok'])\n",
+        "import subprocess\ndef test_ex():\n    subprocess.run(['systemctl', 'status'], executable='/bin/echo')\n",
+        "import subprocess\ndef test_bh():\n    subprocess.run(['bash', '-c', 'systemctl --help'])\n",
+    ]
+    bad_cases = [
+        "import subprocess\ndef test_b1():\n    subprocess.run(['env', 'FOO=1', 'systemctl', 'stop'])\n",
+        "import subprocess\ndef test_b2():\n    subprocess.run(['sudo', '-u', 'root', 'systemctl', 'stop'])\n",
+        "import subprocess\ndef test_b3():\n    subprocess.run(['bash', '-c', 'systemctl stop'])\n",
+        "import subprocess\ndef test_b4():\n    subprocess.run('echo ok; systemctl stop', shell=True)\n",
+        "import os\ndef test_b5():\n    os.system('FOO=1 reboot')\n",
+        "import subprocess\ndef test_b6():\n    subprocess.run(['echo', 'systemctl'], executable='/usr/bin/systemctl')\n",
+        "import subprocess\ndef test_b7(c):\n    cmd = ['systemctl', '--help'] if c else ['systemctl', 'stop']\n    subprocess.run(cmd)\n",
+    ]
+    for src in clean_cases:
+        assert scan_python_theater("tests/test_argv.py", src) == []
+    for src in bad_cases:
+        assert _rules(scan_python_theater("tests/test_argv.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}
 
 def test_syntax_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"):

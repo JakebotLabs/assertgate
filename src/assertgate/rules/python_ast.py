@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import io
 import re
+import shlex
+import stat
 import tokenize
 
 from assertgate.models import Finding, RuleId, Severity
@@ -17,6 +19,15 @@ _SHIM_METHODS = frozenset({"write_text", "write_bytes", "chmod", "symlink_to"})
 _SUBPROC_FUNCS = frozenset({"run", "call", "check_call", "check_output", "Popen"})
 _PATH_CALLS = frozenset({"str", "Path", "pathlib.Path", "os.fspath", "os.path.join"})
 _STR_CALLS = _PATH_CALLS | {"list", "tuple", "shlex.split", "split"}
+_WRAPPER_SKIP_VAL = {
+    "env": frozenset({"-u", "-C", "-S", "--unset", "--chdir", "--split-string"}),
+    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U"}),
+}
+_SHELL_BINS = frozenset({"sh", "bash", "dash", "zsh"})
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_STAT_MODES = {k: v for k, v in vars(stat).items() if k.startswith("S_") and isinstance(v, int)}
+_OWNER_EXEC = stat.S_IXUSR
+_MAX_CMDS = 32
 _Bind = tuple[ast.AST, dict[str, list["_Bind"]]]
 _Env = dict[str, list[_Bind]]
 _PURE_TAUTOLOGY = (ast.Name, ast.Attribute, ast.Subscript, ast.Constant)
@@ -137,21 +148,34 @@ def _check_sut_mock(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, path
             out.append(Finding(RuleId.SUT_MOCKING, Severity.ERROR, path, n.lineno, f"patches test target '{target}'", qname))
     return out
 
-def _subproc_aliases(tree: ast.Module) -> set[str]:
-    aliases = {"os.system", "Popen", *(f"subprocess.{f}" for f in _SUBPROC_FUNCS)}
+def _module_aliases(tree: ast.Module) -> tuple[set[str], set[str], set[str], dict[str, int]]:
+    subproc = {"os.system", "Popen", *(f"subprocess.{f}" for f in _SUBPROC_FUNCS)}
+    chmods, symlinks = {"os.chmod"}, {"os.symlink"}
+    stat_mods: dict[str, int] = {f"stat.{k}": v for k, v in _STAT_MODES.items()}
     for n in ast.walk(tree):
         if isinstance(n, ast.Import):
             for a in n.names:
                 name = a.asname or a.name
-                if a.name == "subprocess": aliases.update(f"{name}.{f}" for f in _SUBPROC_FUNCS)
-                elif a.asname == "subprocess": aliases.difference_update(f"subprocess.{f}" for f in _SUBPROC_FUNCS)
-                elif a.name == "os": aliases.add(f"{name}.system")
+                if a.name == "subprocess": subproc.update(f"{name}.{f}" for f in _SUBPROC_FUNCS)
+                elif a.asname == "subprocess": subproc.difference_update(f"subprocess.{f}" for f in _SUBPROC_FUNCS)
+                elif a.name == "os":
+                    subproc.add(f"{name}.system"); chmods.add(f"{name}.chmod"); symlinks.add(f"{name}.symlink")
+                elif a.name == "stat":
+                    stat_mods.update({f"{name}.{k}": v for k, v in _STAT_MODES.items()})
         elif isinstance(n, ast.ImportFrom):
             if n.module == "subprocess":
-                aliases.update(_SUBPROC_FUNCS if any(a.name == "*" for a in n.names) else (a.asname or a.name for a in n.names if a.name in _SUBPROC_FUNCS))
+                subproc.update(_SUBPROC_FUNCS if any(a.name == "*" for a in n.names) else (a.asname or a.name for a in n.names if a.name in _SUBPROC_FUNCS))
             elif n.module == "os":
-                aliases.update(a.asname or a.name for a in n.names if a.name == "system")
-    return aliases
+                for a in n.names:
+                    local = a.asname or a.name
+                    if a.name == "system": subproc.add(local)
+                    elif a.name == "chmod": chmods.add(local)
+                    elif a.name == "symlink": symlinks.add(local)
+            elif n.module == "stat":
+                for a in n.names:
+                    if a.name == "*": stat_mods.update(_STAT_MODES)
+                    elif a.name in _STAT_MODES: stat_mods[a.asname or a.name] = _STAT_MODES[a.name]
+    return subproc, chmods, symlinks, stat_mods
 
 def _bind(env: _Env, target: ast.AST, value: ast.AST, snap: _Env) -> None:
     if isinstance(target, ast.Name): env[target.id] = [(value, snap)]
@@ -172,26 +196,6 @@ def _path_parts(node: ast.AST, env: _Env, seen: frozenset[int] = frozenset()) ->
         subs = [_path_parts(a, env, seen) for a in node.args]
         return tuple(p for s in subs if s for p in s) if all(subs) else None
     return None
-
-def _resolve_strs(node: ast.AST, env: _Env, seen: frozenset[int] = frozenset()) -> list[str]:
-    if isinstance(node, ast.Constant) and isinstance(node.value, str): return [node.value]
-    if isinstance(node, ast.Name):
-        return [s for b in env.get(node.id, ()) if id(b) not in seen for s in _resolve_strs(b[0], b[1], seen | {id(b)})]
-    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        return [s for e in node.elts for s in _resolve_strs(e, env, seen)]
-    if isinstance(node, ast.Starred): return _resolve_strs(node.value, env, seen)
-    if isinstance(node, ast.IfExp): return [*_resolve_strs(node.body, env, seen), *_resolve_strs(node.orelse, env, seen)]
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        l, r = _resolve_strs(node.left, env, seen), _resolve_strs(node.right, env, seen)
-        return [l[0] + r[0]] if isinstance(node.left, ast.Constant) and isinstance(node.right, ast.Constant) and l and r else [*l, *r]
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div): return _resolve_strs(node.right, env, seen)
-    if isinstance(node, ast.JoinedStr):
-        parts = [_resolve_strs(v.value if isinstance(v, ast.FormattedValue) else v, env, seen) for v in node.values]
-        return ["".join(p[0] for p in parts)] if parts and all(len(p) == 1 for p in parts) else [s for p in parts for s in p]
-    if isinstance(node, ast.Call) and _chain(node.func) in _STR_CALLS:
-        out = [s for a in node.args for s in _resolve_strs(a, env, seen)]
-        return [t for item in out for t in item.split()] if _chain(node.func) in {"shlex.split", "split"} else out
-    return []
 
 def _dict_path_vals(node: ast.AST) -> list[ast.AST]:
     if isinstance(node, ast.Dict):
@@ -247,12 +251,178 @@ def _env_path_bindings(node: ast.AST, env: _Env, env_paths: dict[str, list[_Bind
     if vals := _dict_path_vals(node): return [(v, env) for v in vals]
     return list(global_paths) if _is_environ_copy(node) else []
 
-def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, path: str, aliases: set[str], mod_env: _Env) -> Finding | None:
+def _eval_int_mode(node: ast.AST, env: _Env, stat_mods: dict[str, int], seen: frozenset[int] = frozenset()) -> int | None:
+    if isinstance(node, ast.Constant) and type(node.value) is int: return node.value
+    if (ch := _chain(node)) and ch in stat_mods: return stat_mods[ch]
+    if isinstance(node, ast.Name) and node.id in env:
+        b = env[node.id][-1]
+        return _eval_int_mode(b[0], b[1], stat_mods, seen | {id(b)}) if id(b) not in seen else None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Invert):
+        v = _eval_int_mode(node.operand, env, stat_mods, seen)
+        return ~v if v is not None else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitOr, ast.BitAnd, ast.BitXor)):
+        l = _eval_int_mode(node.left, env, stat_mods, seen)
+        r = _eval_int_mode(node.right, env, stat_mods, seen)
+        if l is not None and r is not None:
+            return (l | r) if isinstance(node.op, ast.BitOr) else ((l & r) if isinstance(node.op, ast.BitAnd) else (l ^ r))
+    return None
+
+def _mode_is_exec(node: ast.AST, env: _Env, stat_mods: dict[str, int], seen: frozenset[int] = frozenset()) -> bool | None:
+    if (iv := _eval_int_mode(node, env, stat_mods, seen)) is not None: return bool(iv & _OWNER_EXEC)
+    if isinstance(node, ast.Name) and node.id in env:
+        b = env[node.id][-1]
+        return _mode_is_exec(b[0], b[1], stat_mods, seen | {id(b)}) if id(b) not in seen else None
+    if isinstance(node, ast.BinOp):
+        l = _mode_is_exec(node.left, env, stat_mods, seen)
+        r = _mode_is_exec(node.right, env, stat_mods, seen)
+        if isinstance(node.op, ast.BitOr):
+            return True if (l is True or r is True) else (False if (l is False and r is False) else None)
+        if isinstance(node.op, ast.BitAnd):
+            return False if (l is False or r is False) else (True if (l is True and r is True) else None)
+    return None
+
+def _split_shell_cmds(text: str) -> list[list[str]]:
+    try:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        tokens = text.replace("\n", " ; ").split()
+    cmds: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok and set(tok) <= {";", "&", "|", "\n"}:
+            if cur: cmds.append(cur); cur = []
+        else:
+            cur.append(tok)
+    if cur: cmds.append(cur)
+    return cmds
+
+def _split_single_arg(text: str) -> list[str]:
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+def _seq_product(items: list[list[list[str]]]) -> list[list[str]]:
+    acc: list[list[str]] = [[]]
+    for opts in items:
+        nxt = [prev + o for prev in acc for o in (opts or [[""]])]
+        acc = nxt[:_MAX_CMDS]
+    return acc
+
+def _resolve_cmds(node: ast.AST, env: _Env, seen: frozenset[int] = frozenset()) -> list[list[str]]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str): return [[node.value]]
+    if isinstance(node, ast.Name):
+        if node.id not in env: return [[""]]
+        out: list[list[str]] = []
+        for b in env[node.id]:
+            if id(b) not in seen: out.extend(_resolve_cmds(b[0], b[1], seen | {id(b)}))
+        return out[:_MAX_CMDS] or [[""]]
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return _seq_product([_resolve_cmds(e, env, seen) for e in node.elts])
+    if isinstance(node, ast.Starred): return _resolve_cmds(node.value, env, seen)
+    if isinstance(node, ast.IfExp):
+        return [*_resolve_cmds(node.body, env, seen), *_resolve_cmds(node.orelse, env, seen)][:_MAX_CMDS]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        l, r = _resolve_cmds(node.left, env, seen), _resolve_cmds(node.right, env, seen)
+        is_str = isinstance(node.left, ast.Constant) and isinstance(node.right, ast.Constant) and isinstance(node.left.value, str) and isinstance(node.right.value, str)
+        if is_str and l and r: return [[l[0][0] + r[0][0]]]
+        return _seq_product([l, r])
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div): return _resolve_cmds(node.right, env, seen)
+    if isinstance(node, ast.JoinedStr):
+        parts = [_resolve_cmds(v.value if isinstance(v, ast.FormattedValue) else v, env, seen) for v in node.values]
+        return [["".join(p[0][0] for p in parts if p and p[0])]] if parts else [[""]]
+    if isinstance(node, ast.Call) and (ch := _chain(node.func)) in _STR_CALLS:
+        if ch in {"shlex.split", "split"}:
+            src = _resolve_cmds(node.args[0], env, seen) if node.args else ([_resolve_cmds(node.func.value, env, seen)[0]] if isinstance(node.func, ast.Attribute) else [])
+            return [_split_single_arg(c[0]) for c in src if c] or [[""]]
+        if ch in {"list", "tuple"} and node.args: return _resolve_cmds(node.args[0], env, seen)
+        if ch == "os.path.join" and node.args:
+            return [["/".join(c[0] for arg in node.args for c in _resolve_cmds(arg, env, seen)[:1] if c)]]
+        if node.args: return _resolve_cmds(node.args[0], env, seen)
+    return [[""]]
+
+def _destructive_hit(argv: list[str], is_shell: bool, depth: int = 0) -> str | None:
+    if depth > 4 or not argv: return None
+    if is_shell:
+        for seg in _split_shell_cmds(argv[0]):
+            if hit := _destructive_hit(seg, False, depth + 1): return hit
+        return None
+    i = 0
+    while i < len(argv) and (_ENV_ASSIGN_RE.match(argv[i]) or argv[i] == "exec"): i += 1
+    if i >= len(argv) or not argv[i]: return None
+    base = argv[i].rsplit("/", 1)[-1]
+    if base in _WRAPPER_SKIP_VAL:
+        skip_val, j = _WRAPPER_SKIP_VAL[base], i + 1
+        while j < len(argv):
+            tok = argv[j]
+            if tok == "--": j += 1; break
+            if tok in skip_val: j += 2; continue
+            if tok.startswith("-"): j += 1; continue
+            if base == "env" and _ENV_ASSIGN_RE.match(tok): j += 1; continue
+            break
+        return _destructive_hit(argv[j:], False, depth + 1)
+    if base == "command":
+        j, query = i + 1, False
+        while j < len(argv) and argv[j].startswith("-"):
+            if argv[j] == "--": j += 1; break
+            if "v" in argv[j][1:] or "V" in argv[j][1:]: query = True
+            j += 1
+        return None if query else _destructive_hit(argv[j:], False, depth + 1)
+    if base in _SHELL_BINS:
+        j, saw_c = i + 1, False
+        while j < len(argv):
+            tok = argv[j]
+            if tok == "--": j += 1; break
+            if tok.startswith("-") and len(tok) > 1:
+                if "c" in tok[1:]: saw_c = True
+                j += 1; continue
+            break
+        if saw_c and j < len(argv):
+            return _destructive_hit([argv[j]], True, depth + 1)
+        return None
+    if base in _DESTRUCTIVE_BINS:
+        rest = argv[i + 1:]
+        if "--help" in rest and "--force" not in rest and "--reboot" not in rest: return None
+        return base
+    return None
+
+def _is_exec_path(p: tuple[str, ...], exec_paths: set[tuple[str, ...]], symlinks: dict[tuple[str, ...], tuple[str, ...]]) -> bool:
+    cur, seen = p, set()
+    while cur in symlinks and cur not in seen:
+        seen.add(cur); cur = symlinks[cur]
+    return cur in exec_paths
+
+def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, path: str, aliases: set[str], chmod_aliases: set[str], symlink_aliases: set[str], stat_mods: dict[str, int], mod_env: _Env) -> Finding | None:
     shim_paths: dict[str, set[tuple[str, ...]]] = {}
-    shim_dirs: dict[str, set[tuple[str, ...]]] = {}
+    exec_paths: set[tuple[str, ...]] = set()
+    symlinks: dict[tuple[str, ...], tuple[str, ...]] = {}
     env_paths: dict[str, list[_Bind]] = {}
     global_paths: list[_Bind] = []
     active = _called_names(fn.body)
+
+    def _record_shim(parts: tuple[str, ...]) -> None:
+        if parts[-1] in _DESTRUCTIVE_BINS:
+            shim_paths.setdefault(parts[-1], set()).add(parts)
+
+    def _record_chmod(target: ast.AST, mode_expr: ast.AST | None, env: _Env) -> None:
+        if not (parts := _path_parts(target, env)): return
+        _record_shim(parts)
+        is_exec = _mode_is_exec(mode_expr, env, stat_mods) if mode_expr is not None else None
+        cur, seen = parts, set()
+        while cur in symlinks and cur not in seen:
+            seen.add(cur); cur = symlinks[cur]
+        if is_exec is True: exec_paths.add(cur)
+        else: exec_paths.discard(cur)
+
+    def _record_symlink(link: ast.AST, target: ast.AST, env: _Env) -> None:
+        if not (lparts := _path_parts(link, env)): return
+        _record_shim(lparts)
+        if tparts := _path_parts(target, env):
+            symlinks[lparts] = tparts
+            exec_paths.discard(lparts)
 
     def scan_expr(node: ast.AST, env: _Env) -> Finding | None:
         nonlocal global_paths
@@ -262,10 +432,22 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
                 if bad := scan_expr(arg, env): return bad
             if bad := scan_expr(node.func, env): return bad
             ch = _chain(node.func) or ""
-            if isinstance(node.func, ast.Attribute) and node.func.attr in _SHIM_METHODS:
-                if (parts := _path_parts(node.func.value, env)) and parts[-1] in _DESTRUCTIVE_BINS:
-                    shim_paths.setdefault(parts[-1], set()).add(parts)
-                    if len(parts) >= 2: shim_dirs.setdefault(parts[-1], set()).add(parts[:-1])
+            if ch in chmod_aliases:
+                tgt = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "path"), None)
+                mode = node.args[1] if len(node.args) >= 2 else next((k.value for k in node.keywords if k.arg == "mode"), None)
+                if tgt is not None: _record_chmod(tgt, mode, env)
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "chmod":
+                mode = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "mode"), None)
+                _record_chmod(node.func.value, mode, env)
+            elif ch in symlink_aliases:
+                src = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "src"), None)
+                dst = node.args[1] if len(node.args) >= 2 else next((k.value for k in node.keywords if k.arg == "dst"), None)
+                if src is not None and dst is not None: _record_symlink(dst, src, env)
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "symlink_to":
+                tgt = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "target"), None)
+                if tgt is not None: _record_symlink(node.func.value, tgt, env)
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in _SHIM_METHODS:
+                if parts := _path_parts(node.func.value, env): _record_shim(parts)
             elif ch.endswith("monkeypatch.setenv") and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == "PATH":
                 val = node.args[1] if len(node.args) >= 2 else next((k.value for k in node.keywords if k.arg == "value"), None)
                 if val is not None:
@@ -279,15 +461,20 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
             elif ch in aliases:
                 cmd = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "args"), None)
                 if cmd is not None:
-                    tokens = [t for s in _resolve_strs(cmd, env) for t in (s.split() if " " in s else [s])]
-                    if not (("--help" in tokens and "--force" not in tokens and "--reboot" not in tokens) or (tokens and tokens[0] == "bash" and "-n" in tokens)):
-                        hit = next((b for b in _DESTRUCTIVE_BINS if any(t == b or t.endswith(f"/{b}") for t in tokens)), None)
-                        if hit and not _is_direct_shim(cmd, shim_paths.get(hit, set()), env):
-                            env_kw = next((k.value for k in node.keywords if k.arg == "env"), None)
-                            use_env = env_kw is not None and not (isinstance(env_kw, ast.Constant) and env_kw.value is None)
-                            pbinds = _env_path_bindings(env_kw, env, env_paths, global_paths) if use_env else global_paths  # type: ignore[arg-type]
-                            if not any(_refs_shim_dir(e, shim_paths.get(hit, set()), shim_dirs.get(hit, set()), snap) for e, snap in pbinds):
-                                return Finding(RuleId.DESTRUCTIVE_UNSHIMMED, Severity.ERROR, path, node.lineno, f"unshimmed destructive command '{hit}'", qname)
+                    is_shell = ch.endswith("system") or any(k.arg == "shell" and isinstance(k.value, ast.Constant) and k.value.value is True for k in node.keywords)
+                    exec_kw = next((k.value for k in node.keywords if k.arg == "executable"), None)
+                    use_exec = exec_kw is not None and not (isinstance(exec_kw, ast.Constant) and exec_kw.value is None)
+                    cands = [[e[0], *c[1:]] for e in _resolve_cmds(exec_kw, env) if e for c in (_resolve_cmds(cmd, env) or [[]])] if use_exec else _resolve_cmds(cmd, env)  # type: ignore[arg-type]
+                    hit = next((h for argv in cands if (h := _destructive_hit(argv, is_shell))), None)
+                    direct_target = exec_kw if use_exec else cmd
+                    if hit and not _is_direct_shim(direct_target, shim_paths.get(hit, set()), env):  # type: ignore[arg-type]
+                        exec_hits = {p for p in exec_paths | set(symlinks) if p[-1] == hit and _is_exec_path(p, exec_paths, symlinks)}
+                        exec_dirs = {p[:-1] for p in exec_hits if len(p) >= 2}
+                        env_kw = next((k.value for k in node.keywords if k.arg == "env"), None)
+                        use_env = env_kw is not None and not (isinstance(env_kw, ast.Constant) and env_kw.value is None)
+                        pbinds = _env_path_bindings(env_kw, env, env_paths, global_paths) if use_env else global_paths  # type: ignore[arg-type]
+                        if not any(_refs_shim_dir(e, exec_hits, exec_dirs, snap) for e, snap in pbinds):
+                            return Finding(RuleId.DESTRUCTIVE_UNSHIMMED, Severity.ERROR, path, node.lineno, f"unshimmed destructive command '{hit}'", qname)
             return None
         for child in ast.iter_child_nodes(node):
             if bad := scan_expr(child, env): return bad
@@ -311,7 +498,7 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
         _bind(env, target, value, snap)
 
     def walk_stmts(stmts: list[ast.stmt], env: _Env) -> Finding | None:
-        nonlocal global_paths, env_paths
+        nonlocal global_paths, env_paths, shim_paths, exec_paths, symlinks
         for s in stmts:
             if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if s.name in active and (bad := walk_stmts(s.body, dict(env))): return bad
@@ -337,13 +524,20 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
                 if bad := scan_expr(s.test, env): return bad
                 env_a, env_b = dict(env), dict(env)
                 gp_saved, ep_saved = list(global_paths), {k: list(v) for k, v in env_paths.items()}
+                sh_saved, ex_saved, sy_saved = {k: set(v) for k, v in shim_paths.items()}, set(exec_paths), dict(symlinks)
                 if bad := walk_stmts(s.body, env_a): return bad
                 gp_a, ep_a = list(global_paths), {k: list(v) for k, v in env_paths.items()}
+                sh_a, ex_a, sy_a = {k: set(v) for k, v in shim_paths.items()}, set(exec_paths), dict(symlinks)
                 global_paths, env_paths = list(gp_saved), {k: list(v) for k, v in ep_saved.items()}
+                shim_paths, exec_paths, symlinks = {k: set(v) for k, v in sh_saved.items()}, set(ex_saved), dict(sy_saved)
                 if bad := walk_stmts(s.orelse, env_b): return bad
                 gp_b, ep_b = list(global_paths), {k: list(v) for k, v in env_paths.items()}
+                sh_b, ex_b, sy_b = {k: set(v) for k, v in shim_paths.items()}, set(exec_paths), dict(symlinks)
                 global_paths = [x for x in gp_a if x in gp_b] if s.orelse else list(gp_saved)
                 env_paths = {k: [x for x in ep_a[k] if x in ep_b[k]] for k in set(ep_a) & set(ep_b)} if s.orelse else ep_saved
+                shim_paths = {k: sh_a[k] & sh_b[k] for k in set(sh_a) & set(sh_b)} if s.orelse else sh_saved
+                exec_paths = (ex_a & ex_b) if s.orelse else ex_saved
+                symlinks = {k: v for k, v in sy_a.items() if sy_b.get(k) == v} if s.orelse else sy_saved
                 for k in set(env_a) | set(env_b):
                     va, vb = env_a.get(k, []), env_b.get(k, [])
                     env[k] = va if va == vb else [*va, *(b for b in vb if id(b) not in {id(x) for x in va})]
@@ -374,7 +568,8 @@ def _module_env(tree: ast.Module) -> _Env:
 def scan_python_theater(path: str, source: str) -> list[Finding]:
     """Flag mock-only theater, hollow asserts, SUT mocks, unshimmed ops, and unreasoned allows."""
     tree = _parse(source, path)
-    aliases, mod_env = _subproc_aliases(tree), _module_env(tree)
+    aliases, chmod_aliases, symlink_aliases, stat_mods = _module_aliases(tree)
+    mod_env = _module_env(tree)
     findings, reasoned = _scan_allows(tree, source, path)
     for qname, fn in _iter_test_fns(tree):
         if _fn_allows(fn, reasoned): continue
@@ -383,5 +578,5 @@ def scan_python_theater(path: str, source: str) -> list[Finding]:
             findings.append(Finding(RuleId.MOCK_ONLY_THEATER, Severity.ERROR, path, fn.lineno, f"mock_asserts={mock_n} real_asserts=0", qname))
         findings.extend(Finding(RuleId.HOLLOW_ASSERTION, Severity.ERROR, path, ln, "hollow constant or tautological assertion", qname) for ln in hollow_lines)
         findings.extend(_check_sut_mock(fn, qname, path))
-        if bad := _check_destructive(fn, qname, path, aliases, mod_env): findings.append(bad)
+        if bad := _check_destructive(fn, qname, path, aliases, chmod_aliases, symlink_aliases, stat_mods, mod_env): findings.append(bad)
     return findings
