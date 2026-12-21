@@ -74,6 +74,31 @@ def test_class_c_unshimmed_helper_and_shimmed_pass(tmp_path: Path, capsys: pytes
     assert "test_help_only" not in out.out
 
 
+def test_with_and_async_with_do_not_crash(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    sample = tmp_path / "test_with.py"
+    sample.write_text(
+        "import contextlib\n"
+        "import pytest\n"
+        "def test_raises_block():\n"
+        "    with pytest.raises(ValueError):\n"
+        "        raise ValueError('boom')\n"
+        "async def test_async_with_block():\n"
+        "    async with contextlib.nullcontext():\n"
+        "        assert 2 + 2 == 4\n"
+        "def test_with_mock_only(m):\n"
+        "    with contextlib.nullcontext():\n"
+        "        m.assert_called_once()\n",
+        encoding="utf-8",
+    )
+    rc = _LINT.main([str(sample)])
+    out = capsys.readouterr()
+    assert rc == 1
+    assert "class_A_mock_only" in out.out
+    assert "test_with_mock_only" in out.out
+    assert "test_raises_block" not in out.out
+    assert "test_async_with_block" not in out.out
+
+
 def test_parse_error_and_missing_path_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     broken = tmp_path / "test_broken.py"
     broken.write_text("def test_bad(:\n    pass\n", encoding="utf-8")

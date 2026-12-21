@@ -60,9 +60,11 @@ def _count_asserts(body: list[ast.stmt]) -> tuple[int, int]:
     def walk(stmts: list[ast.stmt]) -> None:
         nonlocal mock_n, real_n
         for stmt in stmts:
-            if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, ast.While)):
+            if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
                 walk(stmt.body)
                 walk(stmt.orelse)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                walk(stmt.body)
             elif isinstance(stmt, ast.Try):
                 for block in (stmt.body, stmt.orelse, stmt.finalbody, *(h.body for h in stmt.handlers)):
                     walk(block)
