@@ -176,6 +176,20 @@ def test_destructive_respects_local_and_param_shadowing() -> None:  # theater: a
     for src in bad_cases:
         assert _rules(scan_python_theater("tests/test_shadow.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}
 
+def test_nested_helper_side_effects_follow_call_order() -> None:  # theater: allow - AST scanner test passes source strings, never runs subprocess
+    wire = "    def wire_path(d):\n        s = d / 'systemctl'\n        s.write_text('#!/bin/sh\\n')\n        s.chmod(0o755)\n        monkeypatch.setenv('PATH', str(d))\n"
+    after = f"import subprocess\ndef test_late(tmp_path, monkeypatch):\n{wire}    subprocess.run(['systemctl', 'stop'])\n    wire_path(tmp_path)\n"
+    before = f"import subprocess\ndef test_early(tmp_path, monkeypatch):\n{wire}    wire_path(tmp_path)\n    subprocess.run(['systemctl', 'stop'])\n"
+    cond = f"import subprocess\ndef test_cond(tmp_path, monkeypatch, c):\n{wire}    if c:\n        wire_path(tmp_path)\n    subprocess.run(['systemctl', 'stop'])\n"
+    rev_base = "import subprocess\ndef test_rev(tmp_path, monkeypatch):\n    s = tmp_path / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    s.chmod(0o755)\n    monkeypatch.setenv('PATH', str(tmp_path))\n    def revoke():\n        s.chmod(0o644)\n"
+    rev_after = f"{rev_base}    subprocess.run(['systemctl', 'stop'])\n    revoke()\n"
+    rev_before = f"{rev_base}    revoke()\n    subprocess.run(['systemctl', 'stop'])\n"
+    recurse = "import subprocess\ndef test_rec():\n    def f():\n        f()\n    f()\n    subprocess.run(['systemctl', 'stop'])\n"
+    for src in (after, cond, rev_before, recurse):
+        assert _rules(scan_python_theater("tests/test_hlp.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}
+    for src in (before, rev_after):
+        assert scan_python_theater("tests/test_hlp.py", src) == []
+
 def test_syntax_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"):
         scan_python_theater("tests/broken.py", "def broken(:\n")

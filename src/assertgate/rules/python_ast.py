@@ -35,6 +35,7 @@ _MAX_CMDS = 32
 _Bind = tuple[ast.AST, dict[str, list["_Bind"]]]
 _Env = dict[str, list[_Bind]]
 _Scope = dict[str, str]
+_Helpers = dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, _Env]]
 _REAL_PREFIXES = ("mod:subprocess", "fn:subprocess.", "fn:os.system")
 _PURE_TAUTOLOGY = (ast.Name, ast.Attribute, ast.Subscript, ast.Constant)
 _ALLOW_RE = re.compile(r"(?:theater|assertgate):\s*allow\b(.*)$", re.IGNORECASE)
@@ -450,9 +451,32 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
     symlinks: dict[tuple[str, ...], tuple[str, ...]] = {}
     env_paths: dict[str, list[_Bind]] = {}
     global_paths: list[_Bind] = []
-    active = _called_names(fn.body)
+    call_stack: set[int] = set()
     fn_scope = dict(mod_scope)
     for nm in _param_names(fn.args): fn_scope.pop(nm, None)
+
+    def _drop(target: ast.AST, scope: _Scope, helpers: _Helpers) -> None:
+        for nm in _target_names(target):
+            scope.pop(nm, None); helpers.pop(nm, None)
+
+    def call_helper(hnode: ast.FunctionDef | ast.AsyncFunctionDef, def_env: _Env, call: ast.Call, env: _Env, scope: _Scope, helpers: _Helpers) -> Finding | None:
+        if id(hnode) in call_stack: return None
+        c_env, c_sc, c_hlp, snap = dict(env), dict(scope), dict(helpers), dict(env)
+        pos = [*hnode.args.posonlyargs, *hnode.args.args]
+        off = len(pos) - len(hnode.args.defaults)
+        for i, p in enumerate(pos):
+            kw = next((k.value for k in call.keywords if k.arg == p.arg), None)
+            if i < len(call.args) and not isinstance(call.args[i], ast.Starred): c_env[p.arg] = [(call.args[i], snap)]
+            elif kw is not None: c_env[p.arg] = [(kw, snap)]
+            elif i >= off: c_env[p.arg] = [(hnode.args.defaults[i - off], def_env)]
+        for p, dv in zip(hnode.args.kwonlyargs, hnode.args.kw_defaults):
+            kw = next((k.value for k in call.keywords if k.arg == p.arg), None)
+            if kw is not None: c_env[p.arg] = [(kw, snap)]
+            elif dv is not None: c_env[p.arg] = [(dv, def_env)]
+        for nm in _param_names(hnode.args): c_sc.pop(nm, None); c_hlp.pop(nm, None)
+        call_stack.add(id(hnode))
+        try: return walk_stmts(hnode.body, c_env, c_sc, c_hlp)
+        finally: call_stack.discard(id(hnode))
 
     def _record_shim(parts: tuple[str, ...]) -> None:
         if parts[-1] in _DESTRUCTIVE_BINS:
@@ -475,17 +499,17 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
             symlinks[lparts] = tparts
             exec_paths.discard(lparts)
 
-    def scan_expr(node: ast.AST, env: _Env, scope: _Scope) -> Finding | None:
+    def scan_expr(node: ast.AST, env: _Env, scope: _Scope, helpers: _Helpers) -> Finding | None:
         nonlocal global_paths
         if isinstance(node, ast.Lambda): return None
         if isinstance(node, ast.NamedExpr):
-            if bad := scan_expr(node.value, env, scope): return bad
-            scope.pop(node.target.id, None)
+            if bad := scan_expr(node.value, env, scope, helpers): return bad
+            _drop(node.target, scope, helpers)
             return None
         if isinstance(node, ast.Call):
             for arg in (*node.args, *(k.value for k in node.keywords)):
-                if bad := scan_expr(arg, env, scope): return bad
-            if bad := scan_expr(node.func, env, scope): return bad
+                if bad := scan_expr(arg, env, scope, helpers): return bad
+            if bad := scan_expr(node.func, env, scope, helpers): return bad
             ch = _chain(node.func) or ""
             sym = _resolve_sym(ch, scope)
             if sym == "fn:os.chmod":
@@ -531,12 +555,14 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
                         pbinds = _env_path_bindings(env_kw, env, env_paths, global_paths) if use_env else global_paths  # type: ignore[arg-type]
                         if not any(_refs_shim_dir(e, exec_hits, exec_dirs, snap) for e, snap in pbinds):
                             return Finding(RuleId.DESTRUCTIVE_UNSHIMMED, Severity.ERROR, path, node.lineno, f"unshimmed destructive command '{hit}'", qname)
+            elif isinstance(node.func, ast.Name) and node.func.id in helpers:
+                if bad := call_helper(*helpers[node.func.id], node, env, scope, helpers): return bad
             return None
         for child in ast.iter_child_nodes(node):
-            if bad := scan_expr(child, env, scope): return bad
+            if bad := scan_expr(child, env, scope, helpers): return bad
         return None
 
-    def assign_target(target: ast.AST, value: ast.AST, env: _Env, snap: _Env, scope: _Scope) -> None:
+    def assign_target(target: ast.AST, value: ast.AST, env: _Env, snap: _Env, scope: _Scope, helpers: _Helpers) -> None:
         nonlocal global_paths
         if isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant) and target.slice.value == "PATH":
             if _chain(target.value) == "os.environ":
@@ -551,52 +577,52 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
             elif isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr == "copy" and isinstance(value.func.value, ast.Name) and value.func.value.id in env_paths:
                 env_paths[target.id] = list(env_paths[value.func.value.id])
             else: env_paths.pop(target.id, None)
-        _shadow_target(scope, target)
+        _drop(target, scope, helpers)
         _bind(env, target, value, snap)
 
-    def walk_stmts(stmts: list[ast.stmt], env: _Env, scope: _Scope) -> Finding | None:
+    def walk_stmts(stmts: list[ast.stmt], env: _Env, scope: _Scope, helpers: _Helpers) -> Finding | None:
         nonlocal global_paths, env_paths, shim_paths, exec_paths, symlinks
         for s in stmts:
             if isinstance(s, (ast.Import, ast.ImportFrom)):
                 _apply_import(scope, s)
+                for a in s.names:
+                    if a.name != "*": helpers.pop(a.asname or a.name.split(".", 1)[0], None)
             elif isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                scope.pop(s.name, None)
-                sub_scope = dict(scope)
-                for nm in _param_names(s.args): sub_scope.pop(nm, None)
-                if s.name in active and (bad := walk_stmts(s.body, dict(env), sub_scope)): return bad
+                helpers[s.name] = (s, dict(env)); scope.pop(s.name, None)
             elif isinstance(s, ast.ClassDef):
-                scope.pop(s.name, None)
+                scope.pop(s.name, None); helpers.pop(s.name, None)
             elif isinstance(s, ast.Assign) or (isinstance(s, ast.AnnAssign) and s.value is not None):
-                if bad := scan_expr(s.value, env, scope): return bad  # type: ignore[arg-type]
+                if bad := scan_expr(s.value, env, scope, helpers): return bad  # type: ignore[arg-type]
                 snap = dict(env)
-                for t in (s.targets if isinstance(s, ast.Assign) else (s.target,)): assign_target(t, s.value, env, snap, scope)  # type: ignore[arg-type]
+                for t in (s.targets if isinstance(s, ast.Assign) else (s.target,)): assign_target(t, s.value, env, snap, scope, helpers)  # type: ignore[arg-type]
             elif isinstance(s, ast.AugAssign):
-                if bad := scan_expr(s.value, env, scope): return bad
-                _shadow_target(scope, s.target)
+                if bad := scan_expr(s.value, env, scope, helpers): return bad
+                _drop(s.target, scope, helpers)
             elif isinstance(s, (ast.With, ast.AsyncWith)):
                 saved = list(global_paths)
                 for item in s.items:
-                    if bad := scan_expr(item.context_expr, env, scope): return bad
+                    if bad := scan_expr(item.context_expr, env, scope, helpers): return bad
                     c = item.context_expr
                     if isinstance(c, ast.Call) and (_chain(c.func) or "").endswith("patch.dict") and len(c.args) >= 2 and _is_environ_target(c.args[0]):
                         vals = [(v, dict(env)) for v in _dict_path_vals(c.args[1])] + [(k.value, dict(env)) for k in c.keywords if k.arg == "PATH"]
                         if vals: global_paths = vals
                         elif any(k.arg == "clear" and isinstance(k.value, ast.Constant) and k.value.value for k in c.keywords): global_paths = []
-                    if item.optional_vars is not None: _shadow_target(scope, item.optional_vars)
-                bad = walk_stmts(s.body, env, scope)
+                    if item.optional_vars is not None: _drop(item.optional_vars, scope, helpers)
+                bad = walk_stmts(s.body, env, scope, helpers)
                 global_paths = saved
                 if bad: return bad
             elif isinstance(s, ast.If):
-                if bad := scan_expr(s.test, env, scope): return bad
+                if bad := scan_expr(s.test, env, scope, helpers): return bad
                 env_a, env_b, sc_a, sc_b, sc_saved = dict(env), dict(env), dict(scope), dict(scope), dict(scope)
+                h_a, h_b, h_saved = dict(helpers), dict(helpers), dict(helpers)
                 gp_saved, ep_saved = list(global_paths), {k: list(v) for k, v in env_paths.items()}
                 sh_saved, ex_saved, sy_saved = {k: set(v) for k, v in shim_paths.items()}, set(exec_paths), dict(symlinks)
-                if bad := walk_stmts(s.body, env_a, sc_a): return bad
+                if bad := walk_stmts(s.body, env_a, sc_a, h_a): return bad
                 gp_a, ep_a = list(global_paths), {k: list(v) for k, v in env_paths.items()}
                 sh_a, ex_a, sy_a = {k: set(v) for k, v in shim_paths.items()}, set(exec_paths), dict(symlinks)
                 global_paths, env_paths = list(gp_saved), {k: list(v) for k, v in ep_saved.items()}
                 shim_paths, exec_paths, symlinks = {k: set(v) for k, v in sh_saved.items()}, set(ex_saved), dict(sy_saved)
-                if bad := walk_stmts(s.orelse, env_b, sc_b): return bad
+                if bad := walk_stmts(s.orelse, env_b, sc_b, h_b): return bad
                 gp_b, ep_b = list(global_paths), {k: list(v) for k, v in env_paths.items()}
                 sh_b, ex_b, sy_b = {k: set(v) for k, v in shim_paths.items()}, set(exec_paths), dict(symlinks)
                 global_paths = [x for x in gp_a if x in gp_b] if s.orelse else list(gp_saved)
@@ -606,37 +632,41 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
                 symlinks = {k: v for k, v in sy_a.items() if sy_b.get(k) == v} if s.orelse else sy_saved
                 merged_sc = _merge_scopes(sc_a, sc_b) if s.orelse else _merge_scopes(sc_saved, sc_a)
                 scope.clear(); scope.update(merged_sc)
+                merged_h = {k: v for k, v in h_a.items() if h_b.get(k) == v} if s.orelse else h_saved
+                helpers.clear(); helpers.update(merged_h)
                 for k in set(env_a) | set(env_b):
                     va, vb = env_a.get(k, []), env_b.get(k, [])
                     env[k] = va if va == vb else [*va, *(b for b in vb if id(b) not in {id(x) for x in va})]
             elif isinstance(s, (ast.For, ast.AsyncFor)):
-                if bad := scan_expr(s.iter, env, scope): return bad
-                _shadow_target(scope, s.target)
+                if bad := scan_expr(s.iter, env, scope, helpers): return bad
+                _drop(s.target, scope, helpers)
                 for attr in ("body", "orelse"):
-                    if isinstance(sub := getattr(s, attr, None), list) and (bad := walk_stmts(sub, env, scope)): return bad
+                    if isinstance(sub := getattr(s, attr, None), list) and (bad := walk_stmts(sub, env, scope, helpers)): return bad
             elif isinstance(s, (ast.Try, ast.TryStar)):
-                pre_sc = dict(scope)
-                if bad := walk_stmts(s.body, env, scope): return bad
-                merged_sc = dict(scope)
+                pre_sc, pre_h = dict(scope), dict(helpers)
+                if bad := walk_stmts(s.body, env, scope, helpers): return bad
+                merged_sc, merged_h = dict(scope), dict(helpers)
                 for h in s.handlers:
-                    h_sc = dict(pre_sc)
-                    if h.name: h_sc.pop(h.name, None)
-                    if bad := walk_stmts(h.body, env, h_sc): return bad
+                    h_sc, h_hlp = dict(pre_sc), dict(pre_h)
+                    if h.name: h_sc.pop(h.name, None); h_hlp.pop(h.name, None)
+                    if bad := walk_stmts(h.body, env, h_sc, h_hlp): return bad
                     merged_sc = _merge_scopes(merged_sc, h_sc)
-                if s.orelse and (bad := walk_stmts(s.orelse, env, scope)): return bad
+                    merged_h = {k: v for k, v in merged_h.items() if h_hlp.get(k) == v}
+                if s.orelse and (bad := walk_stmts(s.orelse, env, scope, helpers)): return bad
                 merged_sc = _merge_scopes(merged_sc, scope)
-                if s.finalbody and (bad := walk_stmts(s.finalbody, env, merged_sc)): return bad
-                scope.clear(); scope.update(merged_sc)
+                merged_h = {k: v for k, v in merged_h.items() if helpers.get(k) == v}
+                if s.finalbody and (bad := walk_stmts(s.finalbody, env, merged_sc, merged_h)): return bad
+                scope.clear(); scope.update(merged_sc); helpers.clear(); helpers.update(merged_h)
             elif isinstance(s, ast.While):
-                if bad := scan_expr(s.test, env, scope): return bad
+                if bad := scan_expr(s.test, env, scope, helpers): return bad
                 for attr in ("body", "orelse"):
-                    if isinstance(sub := getattr(s, attr, None), list) and (bad := walk_stmts(sub, env, scope)): return bad
+                    if isinstance(sub := getattr(s, attr, None), list) and (bad := walk_stmts(sub, env, scope, helpers)): return bad
             else:
                 for child in ast.iter_child_nodes(s):
-                    if bad := scan_expr(child, env, scope): return bad
+                    if bad := scan_expr(child, env, scope, helpers): return bad
         return None
 
-    return walk_stmts(fn.body, dict(mod_env), fn_scope)
+    return walk_stmts(fn.body, dict(mod_env), fn_scope, {})
 
 def _walk_mod_scope(stmts: list[ast.stmt], scope: _Scope) -> None:
     for s in stmts:
