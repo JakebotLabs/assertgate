@@ -657,6 +657,124 @@ def test_class_c_class_helper_methods(tmp_path: Path, capsys: pytest.CaptureFixt
         assert safe_fn not in out.out
 
 
+def test_class_c_try_handler_typed_exceptions(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    sample = tmp_path / "test_try_typed.py"
+    sample.write_text(
+        "from subprocess import run\n"
+        "def test_const_arith_before_shadow_valueerror_safe(fake_run):\n"
+        "    try:\n"
+        "        x = 1 + 2\n"
+        "        y = x * 3\n"
+        "        run = fake_run\n"
+        "        raise ValueError('boom')\n"
+        "    except ValueError:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_zero_div_before_shadow_valueerror_safe(fake_run):\n"
+        "    try:\n"
+        "        _ = 1 / 0\n"
+        "        run = fake_run\n"
+        "        raise ValueError('boom')\n"
+        "    except ValueError:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_zero_div_before_shadow_caught_flags(fake_run):\n"
+        "    try:\n"
+        "        _ = 1 / 0\n"
+        "        run = fake_run\n"
+        "    except ZeroDivisionError:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_zero_div_before_shadow_arith_flags(fake_run):\n"
+        "    try:\n"
+        "        _ = 1 / 0\n"
+        "        run = fake_run\n"
+        "    except ArithmeticError:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_zero_div_before_shadow_finally_flags(fake_run):\n"
+        "    try:\n"
+        "        _ = 1 / 0\n"
+        "        run = fake_run\n"
+        "    except ValueError:\n"
+        "        return\n"
+        "    finally:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_raise_keyerror_does_not_hit_valueerror_safe(fake_run):\n"
+        "    try:\n"
+        "        if fake_run:\n"
+        "            raise KeyError('k')\n"
+        "        run = fake_run\n"
+        "        raise ValueError('v')\n"
+        "    except ValueError:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_shadowed_exception_name_stays_conservative(fake_run):\n"
+        "    ValueError = ZeroDivisionError\n"
+        "    try:\n"
+        "        _ = 1 / 0\n"
+        "        run = fake_run\n"
+        "    except ValueError:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_unbound_name_skips_valueerror_safe(fake_run):\n"
+        "    try:\n"
+        "        run = missing_fake\n"
+        "        run = fake_run\n"
+        "        raise ValueError('v')\n"
+        "    except ValueError:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n",
+        encoding="utf-8",
+    )
+    rc = _LINT.main([str(sample)])
+    out = capsys.readouterr()
+    assert rc == 1
+    for safe_fn in (
+        "test_const_arith_before_shadow_valueerror_safe",
+        "test_zero_div_before_shadow_valueerror_safe",
+        "test_raise_keyerror_does_not_hit_valueerror_safe",
+        "test_unbound_name_skips_valueerror_safe",
+    ):
+        assert safe_fn not in out.out
+    for bad_fn in (
+        "test_zero_div_before_shadow_caught_flags",
+        "test_zero_div_before_shadow_arith_flags",
+        "test_zero_div_before_shadow_finally_flags",
+        "test_shadowed_exception_name_stays_conservative",
+    ):
+        assert f"class_C_destructive_unshimmed] {bad_fn}" in out.out
+
+
+def test_class_c_mro_c3_dispatch(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    sample = tmp_path / "test_mro.py"
+    sample.write_text(
+        "import subprocess\n"
+        "class DestructiveMixin:\n"
+        "    def _restart(self):\n"
+        "        return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "class SafeMixin:\n"
+        "    def _restart(self):\n"
+        "        return type('R', (), {'returncode': 0})()\n"
+        "class ParentBad(DestructiveMixin, SafeMixin):\n"
+        "    pass\n"
+        "class ParentSafe(SafeMixin, DestructiveMixin):\n"
+        "    pass\n"
+        "class CallingMixin:\n"
+        "    def _restart(self):\n"
+        "        return super()._restart()\n"
+        "class TestOpsBadMro(ParentBad, SafeMixin):\n"
+        "    def test_mro_selects_destructive(self):\n"
+        "        assert self._restart().returncode == 0\n"
+        "class TestOpsSafeMro(ParentSafe, DestructiveMixin):\n"
+        "    def test_mro_selects_safe(self):\n"
+        "        assert self._restart().returncode == 0\n"
+        "class TestOpsSuperMixin(CallingMixin, DestructiveMixin):\n"
+        "    def test_cooperative_super_hits_destructive(self):\n"
+        "        assert self._restart().returncode == 0\n",
+        encoding="utf-8",
+    )
+    rc = _LINT.main([str(sample)])
+    out = capsys.readouterr()
+    assert rc == 1
+    assert "class_C_destructive_unshimmed] test_mro_selects_destructive" in out.out
+    assert "class_C_destructive_unshimmed] test_cooperative_super_hits_destructive" in out.out
+    assert "test_mro_selects_safe" not in out.out
+
+
 def test_parse_error_and_missing_path_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     broken = tmp_path / "test_broken.py"
     broken.write_text("def test_bad(:\n    pass\n", encoding="utf-8")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ast
 import builtins
+import operator
 import re
 import shlex
 import sys
@@ -20,6 +21,47 @@ _ALLOW_REASON_RE = re.compile(r"theater:[ \t]*allow(?:[ \t]*[:\-][ \t]*|[ \t]+)(
 _SHIM_TOKENS = ("write_text", "write_bytes", "chmod", "PATH", "tmp_path", "tmpdir", "TemporaryDirectory")
 _PASSTHROUGH_CALLS = frozenset({"str", "list", "tuple", "Path", "pathlib.Path", "os.fspath", "shlex.split", "split"})
 _BUILTIN_NAMES = frozenset(dir(builtins))
+_UNKNOWN = object()
+_CONST_TYPES = (int, float, complex, bool, str, bytes, type(None))
+_BUILTIN_EXCS: dict[str, type[BaseException]] = {
+    name: obj
+    for name, obj in vars(builtins).items()
+    if isinstance(obj, type) and issubclass(obj, BaseException)
+}
+_BUILTIN_EXC_SET = frozenset(_BUILTIN_EXCS.values())
+_BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+    ast.LShift: operator.lshift,
+    ast.RShift: operator.rshift,
+    ast.BitOr: operator.or_,
+    ast.BitXor: operator.xor,
+    ast.BitAnd: operator.and_,
+}
+_UNARY_OPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+    ast.Invert: operator.invert,
+    ast.Not: operator.not_,
+}
+_CMP_OPS = {
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+    ast.Is: operator.is_,
+    ast.IsNot: operator.is_not,
+    ast.In: lambda a, b: a in b,
+    ast.NotIn: lambda a, b: a not in b,
+}
+_ExcSet = frozenset[type[BaseException]] | None
 
 
 @dataclass(frozen=True)
@@ -328,35 +370,328 @@ def _known_names(env: dict[str, list[_Binding]], imports: dict[str, str]) -> set
     return set(env.keys()) | set(imports.keys()) | set(_BUILTIN_NAMES)
 
 
-def _expr_may_raise(expr: ast.AST, known_names: set[str]) -> bool:
+def _union_excs(*items: _ExcSet) -> _ExcSet:
+    out: set[type[BaseException]] = set()
+    for item in items:
+        if item is None:
+            return None
+        out.update(item)
+    return frozenset(out)
+
+
+def _eval_binop_const(op: ast.operator, left: object, right: object) -> tuple[object, _ExcSet]:
+    fn = _BIN_OPS.get(type(op))
+    if fn is None or type(left) not in _CONST_TYPES or type(right) not in _CONST_TYPES:
+        return _UNKNOWN, None
+    if isinstance(op, ast.Mod) and isinstance(left, (str, bytes)):
+        return _UNKNOWN, None
+    if isinstance(op, ast.Pow):
+        if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+            if left == 0 and right < 0:
+                return _UNKNOWN, frozenset({ZeroDivisionError})
+            if abs(left) > 1000 or not (0 <= right <= 64):
+                return _UNKNOWN, None
+        else:
+            return _UNKNOWN, None
+    elif isinstance(op, (ast.LShift, ast.RShift)):
+        if type(left) in (int, bool) and type(right) in (int, bool):
+            if abs(int(right)) > 64 or int(left).bit_length() > 64:
+                return _UNKNOWN, None
+        else:
+            return _UNKNOWN, None
+    elif isinstance(op, ast.Mult):
+        if isinstance(left, (str, bytes)) and type(right) in (int, bool):
+            if len(left) > 1000 or abs(int(right)) > 1000 or len(left) * abs(int(right)) > 4096:
+                return _UNKNOWN, None
+        elif isinstance(right, (str, bytes)) and type(left) in (int, bool):
+            if len(right) > 1000 or abs(int(left)) > 1000 or len(right) * abs(int(left)) > 4096:
+                return _UNKNOWN, None
+        elif type(left) in (int, bool) and type(right) in (int, bool):
+            if int(left).bit_length() + int(right).bit_length() > 1024:
+                return _UNKNOWN, None
+    elif isinstance(op, ast.Add) and isinstance(left, (str, bytes)) and isinstance(right, (str, bytes)):
+        if len(left) + len(right) > 1000:
+            return _UNKNOWN, None
+    try:
+        return fn(left, right), frozenset()
+    except BaseException as exc:
+        exc_type = type(exc)
+        return (_UNKNOWN, frozenset({exc_type})) if exc_type in _BUILTIN_EXC_SET else (_UNKNOWN, None)
+
+
+def _eval_expr_const(
+    expr: ast.AST,
+    known_names: set[str],
+    const_env: dict[str, object],
+) -> tuple[object, _ExcSet]:
     if isinstance(expr, ast.Constant):
-        return False
+        return (expr.value, frozenset()) if type(expr.value) in _CONST_TYPES else (_UNKNOWN, frozenset())
     if isinstance(expr, ast.Name):
-        return expr.id not in known_names
+        if expr.id not in known_names:
+            return _UNKNOWN, frozenset({NameError})
+        if expr.id in const_env:
+            return const_env[expr.id], frozenset()
+        return _UNKNOWN, frozenset()
+    if isinstance(expr, ast.UnaryOp):
+        fn = _UNARY_OPS.get(type(expr.op))
+        val, excs = _eval_expr_const(expr.operand, known_names, const_env)
+        if val is _UNKNOWN or fn is None:
+            return _UNKNOWN, excs if isinstance(expr.operand, ast.Name) and excs else None
+        try:
+            return fn(val), frozenset()
+        except BaseException as exc:
+            exc_type = type(exc)
+            return (_UNKNOWN, frozenset({exc_type})) if exc_type in _BUILTIN_EXC_SET else (_UNKNOWN, None)
+    if isinstance(expr, ast.BinOp):
+        lval, lexcs = _eval_expr_const(expr.left, known_names, const_env)
+        if lval is _UNKNOWN:
+            return _UNKNOWN, lexcs if lexcs else None
+        rval, rexcs = _eval_expr_const(expr.right, known_names, const_env)
+        if rval is _UNKNOWN:
+            return _UNKNOWN, rexcs if rexcs else None
+        return _eval_binop_const(expr.op, lval, rval)
+    if isinstance(expr, ast.BoolOp):
+        acc_excs: _ExcSet = frozenset()
+        last_val: object = _UNKNOWN
+        for v in expr.values:
+            val, vexcs = _eval_expr_const(v, known_names, const_env)
+            acc_excs = _union_excs(acc_excs, vexcs)
+            if val is _UNKNOWN:
+                return _UNKNOWN, vexcs if vexcs else None
+            if (isinstance(expr.op, ast.And) and not val) or (isinstance(expr.op, ast.Or) and val):
+                return val, acc_excs
+            last_val = val
+        return last_val, acc_excs
+    if isinstance(expr, ast.Compare):
+        lval, lexcs = _eval_expr_const(expr.left, known_names, const_env)
+        if lval is _UNKNOWN:
+            return _UNKNOWN, lexcs if lexcs else None
+        for op, comp in zip(expr.ops, expr.comparators):
+            fn = _CMP_OPS.get(type(op))
+            rval, rexcs = _eval_expr_const(comp, known_names, const_env)
+            if rval is _UNKNOWN or fn is None:
+                return _UNKNOWN, rexcs if rexcs else None
+            try:
+                res = bool(fn(lval, rval))
+            except BaseException as exc:
+                exc_type = type(exc)
+                return (_UNKNOWN, frozenset({exc_type})) if exc_type in _BUILTIN_EXC_SET else (_UNKNOWN, None)
+            if not res:
+                return False, frozenset()
+            lval = rval
+        return True, frozenset()
+    if isinstance(expr, ast.IfExp):
+        tval, texcs = _eval_expr_const(expr.test, known_names, const_env)
+        if tval is not _UNKNOWN:
+            return _eval_expr_const(expr.body if tval else expr.orelse, known_names, const_env)
+        return _UNKNOWN, texcs if texcs else None
     if isinstance(expr, ast.Lambda):
         defaults = [*expr.args.defaults, *(d for d in expr.args.kw_defaults if d is not None)]
-        return any(_expr_may_raise(d, known_names) for d in defaults)
-    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
-        return any(_expr_may_raise(e, known_names) for e in expr.elts)
+        return _UNKNOWN, _union_excs(*(_expr_raises(d, known_names, const_env) for d in defaults))
+    if isinstance(expr, (ast.List, ast.Tuple)):
+        return _UNKNOWN, _union_excs(*(_expr_raises(e, known_names, const_env) for e in expr.elts))
+    if isinstance(expr, ast.Set):
+        out_excs: set[type[BaseException]] = set()
+        for elt in expr.elts:
+            val, excs = _eval_expr_const(elt, known_names, const_env)
+            if val is _UNKNOWN:
+                return _UNKNOWN, excs if excs else None
+            if excs:
+                out_excs.update(excs)
+        return _UNKNOWN, frozenset(out_excs)
     if isinstance(expr, ast.Dict):
-        return any(
-            k is None or _expr_may_raise(k, known_names) or _expr_may_raise(v, known_names)
-            for k, v in zip(expr.keys, expr.values)
-        )
-    return True
+        out_excs = set()
+        for k, v in zip(expr.keys, expr.values):
+            if k is None:
+                return _UNKNOWN, None
+            kval, kexcs = _eval_expr_const(k, known_names, const_env)
+            if kval is _UNKNOWN:
+                return _UNKNOWN, kexcs if kexcs else None
+            vexcs = _expr_raises(v, known_names, const_env)
+            if vexcs is None:
+                return _UNKNOWN, None
+            if kexcs:
+                out_excs.update(kexcs)
+            out_excs.update(vexcs)
+        return _UNKNOWN, frozenset(out_excs)
+    if isinstance(expr, ast.JoinedStr):
+        out_excs = set()
+        parts: list[str] = []
+        all_const = True
+        for part in expr.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                parts.append(part.value)
+            elif (
+                isinstance(part, ast.FormattedValue)
+                and part.format_spec is None
+                and part.conversion in (-1, ord("s"), ord("r"), ord("a"))
+            ):
+                val, vexcs = _eval_expr_const(part.value, known_names, const_env)
+                if val is _UNKNOWN:
+                    return _UNKNOWN, vexcs if vexcs else None
+                conv = {ord("s"): str, ord("r"): repr, ord("a"): ascii}.get(part.conversion, str)
+                rendered = conv(val)
+                if len(rendered) > 1000:
+                    all_const = False
+                else:
+                    parts.append(rendered)
+            else:
+                return _UNKNOWN, None
+        joined = "".join(parts)
+        return (joined if all_const and len(joined) <= 1000 else _UNKNOWN), frozenset(out_excs)
+    return _UNKNOWN, None
 
 
-def _target_may_raise(target: ast.AST, value: ast.AST | None) -> bool:
+def _expr_raises(expr: ast.AST, known_names: set[str], const_env: dict[str, object]) -> _ExcSet:
+    return _eval_expr_const(expr, known_names, const_env)[1]
+
+
+def _builtin_exc_types(
+    expr: ast.AST | None,
+    env: dict[str, list[_Binding]],
+    imports: dict[str, str],
+) -> tuple[type[BaseException], ...] | None:
+    if expr is None:
+        return (BaseException,)
+    if isinstance(expr, ast.Name):
+        if expr.id not in env and expr.id not in imports and expr.id in _BUILTIN_EXCS:
+            return (_BUILTIN_EXCS[expr.id],)
+        return None
+    if isinstance(expr, ast.Tuple):
+        out: list[type[BaseException]] = []
+        for elt in expr.elts:
+            sub = _builtin_exc_types(elt, env, imports)
+            if sub is None:
+                return None
+            out.extend(sub)
+        return tuple(out) if out else None
+    return None
+
+
+def _raise_stmt_excs(
+    stmt: ast.Raise,
+    known_names: set[str],
+    env: dict[str, list[_Binding]],
+    imports: dict[str, str],
+    const_env: dict[str, object],
+) -> _ExcSet:
+    if stmt.exc is None:
+        return None
+    if stmt.cause is not None:
+        cval, cexcs = _eval_expr_const(stmt.cause, known_names, const_env)
+        if cval is not None or cexcs is None or cexcs:
+            return None
+    exc_node = stmt.exc
+    if isinstance(exc_node, ast.Name):
+        types = _builtin_exc_types(exc_node, env, imports)
+        return frozenset(types) if types is not None else None
+    if (
+        isinstance(exc_node, ast.Call)
+        and isinstance(exc_node.func, ast.Name)
+        and not exc_node.keywords
+        and not any(isinstance(a, ast.Starred) for a in exc_node.args)
+    ):
+        types = _builtin_exc_types(exc_node.func, env, imports)
+        if types is None:
+            return None
+        arg_excs = _union_excs(*(_expr_raises(a, known_names, const_env) for a in exc_node.args))
+        if arg_excs is None:
+            return None
+        return frozenset(types) | arg_excs
+    return None
+
+
+def _target_raises(target: ast.AST, value: ast.AST | None) -> _ExcSet:
     if isinstance(target, ast.Name):
-        return False
+        return frozenset()
     if (
         isinstance(target, (ast.Tuple, ast.List))
         and isinstance(value, (ast.Tuple, ast.List))
         and len(target.elts) == len(value.elts)
         and not any(isinstance(e, ast.Starred) for e in (*target.elts, *value.elts))
     ):
-        return any(_target_may_raise(t, v) for t, v in zip(target.elts, value.elts))
-    return True
+        return _union_excs(*(_target_raises(t, v) for t, v in zip(target.elts, value.elts)))
+    return None
+
+
+def _drop_const_target(const_env: dict[str, object], target: ast.AST) -> None:
+    if isinstance(target, ast.Name):
+        const_env.pop(target.id, None)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _drop_const_target(const_env, elt)
+    elif isinstance(target, ast.Starred):
+        _drop_const_target(const_env, target.value)
+
+
+def _merge_const(left: dict[str, object], right: dict[str, object]) -> dict[str, object]:
+    return {k: v for k, v in left.items() if k in right and type(right[k]) is type(v) and right[k] == v}
+
+
+def _assigned_names_in_stmts(stmts: list[ast.stmt]) -> set[str]:
+    names: set[str] = set()
+
+    def add_target(node: ast.AST) -> None:
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            for elt in node.elts:
+                add_target(elt)
+        elif isinstance(node, ast.Starred):
+            add_target(node.value)
+
+    for stmt in stmts:
+        if isinstance(stmt, ast.Assign):
+            for t in stmt.targets:
+                add_target(t)
+        elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+            add_target(stmt.target)
+        elif isinstance(stmt, ast.Delete):
+            for t in stmt.targets:
+                add_target(t)
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for alias in stmt.names:
+                if alias.name != "*":
+                    names.add(alias.asname or alias.name.split(".", 1)[0])
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(stmt.name)
+            continue
+        elif isinstance(stmt, (ast.Global, ast.Nonlocal)):
+            names.update(stmt.names)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            add_target(stmt.target)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                if item.optional_vars is not None:
+                    add_target(item.optional_vars)
+        for attr in ("body", "orelse", "finalbody"):
+            sub = getattr(stmt, attr, None)
+            if isinstance(sub, list):
+                names.update(_assigned_names_in_stmts(sub))
+        if isinstance(stmt, ast.Try):
+            for h in stmt.handlers:
+                if h.name:
+                    names.add(h.name)
+                names.update(_assigned_names_in_stmts(h.body))
+    return names
+
+
+def _scoped_nonconsts(stmts: list[ast.stmt]) -> frozenset[str]:
+    out: set[str] = set()
+    for stmt in stmts:
+        if isinstance(stmt, (ast.Global, ast.Nonlocal)):
+            out.update(stmt.names)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        else:
+            for attr in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, attr, None)
+                if isinstance(sub, list):
+                    out.update(_scoped_nonconsts(sub))
+            if isinstance(stmt, ast.Try):
+                for h in stmt.handlers:
+                    out.update(_scoped_nonconsts(h.body))
+    return frozenset(out)
 
 
 def _merge_states(
@@ -398,14 +733,18 @@ def _collect_calls_in_stmts(
     env: dict[str, list[_Binding]],
     imports: dict[str, str],
     out: list[tuple[ast.Call, dict[str, list[_Binding]], dict[str, str]]],
-    raise_acc: list[tuple[dict[str, list[_Binding]], dict[str, str]]] | None = None,
-) -> tuple[dict[str, list[_Binding]], dict[str, str]]:
+    raise_acc: list[tuple[dict[str, list[_Binding]], dict[str, str], _ExcSet]] | None = None,
+    const_env: dict[str, object] | None = None,
+    nonconst_names: frozenset[str] | None = None,
+) -> tuple[dict[str, list[_Binding]], dict[str, str], dict[str, object]]:
     cur = dict(env)
     cur_imports = dict(imports)
+    cur_const = dict(const_env) if const_env is not None else {}
+    blocked_const = nonconst_names if nonconst_names is not None else _scoped_nonconsts(stmts)
 
-    def record_raise() -> None:
-        if raise_acc is not None:
-            raise_acc.append((dict(cur), dict(cur_imports)))
+    def record_raise(exc_types: _ExcSet = None) -> None:
+        if raise_acc is not None and (exc_types is None or exc_types):
+            raise_acc.append((dict(cur), dict(cur_imports), exc_types))
 
     def visit_expr(
         expr: ast.AST | None,
@@ -424,34 +763,43 @@ def _collect_calls_in_stmts(
             record_raise()
             cur_imports = dict(cur_imports)
             _apply_import(stmt, cur_imports)
+            for alias in stmt.names:
+                if alias.name != "*":
+                    cur_const.pop(alias.asname or alias.name.split(".", 1)[0], None)
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             if stmt.decorator_list or (isinstance(stmt, ast.ClassDef) and stmt.bases):
                 record_raise()
             cur_imports = dict(cur_imports)
             cur_imports[stmt.name] = "other"
+            cur_const.pop(stmt.name, None)
         elif isinstance(stmt, ast.Assign):
             snap = dict(cur)
             orig_imp = cur_imports
             visit_expr(stmt.value, snap, dict(orig_imp))
-            if _expr_may_raise(stmt.value, _known_names(cur, orig_imp)) or any(
-                _target_may_raise(t, stmt.value) for t in stmt.targets
-            ):
-                record_raise()
+            val_const, val_excs = _eval_expr_const(stmt.value, _known_names(cur, orig_imp), cur_const)
+            tgt_excs = _union_excs(*(_target_raises(t, stmt.value) for t in stmt.targets))
+            record_raise(_union_excs(val_excs, tgt_excs))
             new_imp = dict(orig_imp)
             for target in stmt.targets:
                 _bind_target(cur, target, stmt.value, _span(stmt), snap)
                 _apply_shadow(new_imp, target, stmt.value, orig_imp)
+                if isinstance(target, ast.Name) and val_const is not _UNKNOWN and target.id not in blocked_const:
+                    cur_const[target.id] = val_const
+                else:
+                    _drop_const_target(cur_const, target)
             cur_imports = new_imp
         elif isinstance(stmt, ast.AnnAssign):
             snap = dict(cur)
             visit_expr(stmt.value, snap, dict(cur_imports))
             if stmt.value is not None:
-                if _expr_may_raise(stmt.value, _known_names(cur, cur_imports)) or _target_may_raise(
-                    stmt.target, stmt.value
-                ):
-                    record_raise()
+                val_const, val_excs = _eval_expr_const(stmt.value, _known_names(cur, cur_imports), cur_const)
+                record_raise(_union_excs(val_excs, _target_raises(stmt.target, stmt.value)))
                 _bind_target(cur, stmt.target, stmt.value, _span(stmt), snap)
                 cur_imports = _shadow_imports(cur_imports, stmt.target, stmt.value)
+                if isinstance(stmt.target, ast.Name) and val_const is not _UNKNOWN and stmt.target.id not in blocked_const:
+                    cur_const[stmt.target.id] = val_const
+                else:
+                    _drop_const_target(cur_const, stmt.target)
         elif isinstance(stmt, ast.AugAssign):
             snap = dict(cur)
             imp_snap = dict(cur_imports)
@@ -461,89 +809,165 @@ def _collect_calls_in_stmts(
             if isinstance(stmt.op, ast.Add) and isinstance(stmt.target, ast.Name):
                 cur[stmt.target.id] = [*cur.get(stmt.target.id, []), _Binding(stmt.value, snap, _span(stmt))]
             cur_imports = _shadow_imports(cur_imports, stmt.target)
+            _drop_const_target(cur_const, stmt.target)
         elif isinstance(stmt, ast.Delete):
             snap = dict(cur)
             orig_imp = cur_imports
             imp_snap = dict(orig_imp)
             known = _known_names(cur, orig_imp)
-            if any(not isinstance(t, ast.Name) or t.id not in known for t in stmt.targets):
+            if any(not isinstance(t, ast.Name) for t in stmt.targets):
                 record_raise()
+            elif any(isinstance(t, ast.Name) and t.id not in known for t in stmt.targets):
+                record_raise(frozenset({NameError}))
             new_imp = dict(orig_imp)
             for target in stmt.targets:
                 visit_expr(target, snap, imp_snap)
                 _apply_shadow(new_imp, target, None, orig_imp)
+                _drop_const_target(cur_const, target)
             cur_imports = new_imp
         elif isinstance(stmt, ast.If):
             visit_expr(stmt.test, dict(cur), dict(cur_imports))
-            if _expr_may_raise(stmt.test, _known_names(cur, cur_imports)):
-                record_raise()
-            body_env, body_imp = _collect_calls_in_stmts(stmt.body, cur, cur_imports, out, raise_acc)
-            else_env, else_imp = _collect_calls_in_stmts(stmt.orelse, cur, cur_imports, out, raise_acc)
+            record_raise(_expr_raises(stmt.test, _known_names(cur, cur_imports), cur_const))
+            body_env, body_imp, body_const = _collect_calls_in_stmts(
+                stmt.body, cur, cur_imports, out, raise_acc, cur_const, blocked_const
+            )
+            else_env, else_imp, else_const = _collect_calls_in_stmts(
+                stmt.orelse, cur, cur_imports, out, raise_acc, cur_const, blocked_const
+            )
             cur = _merge_env(body_env, else_env)
             cur_imports = _merge_imports(body_imp, else_imp)
+            cur_const = _merge_const(body_const, else_const)
         elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            loop_const = dict(cur_const)
+            for name in _assigned_names_in_stmts(stmt.body):
+                loop_const.pop(name, None)
+            if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                _drop_const_target(loop_const, stmt.target)
             header = stmt.test if isinstance(stmt, ast.While) else stmt.iter
             visit_expr(header, dict(cur), dict(cur_imports))
-            if isinstance(stmt, (ast.For, ast.AsyncFor)) or _expr_may_raise(
-                header, _known_names(cur, cur_imports)
-            ):
+            if isinstance(stmt, (ast.For, ast.AsyncFor)):
                 record_raise()
+            else:
+                record_raise(_expr_raises(header, _known_names(cur, cur_imports), loop_const))
             body_start_imp = _shadow_imports(cur_imports, stmt.target) if isinstance(stmt, (ast.For, ast.AsyncFor)) else cur_imports
-            body_env, body_imp = _collect_calls_in_stmts(stmt.body, cur, body_start_imp, out, raise_acc)
-            else_env, else_imp = _collect_calls_in_stmts(
-                stmt.orelse, _merge_env(cur, body_env), _merge_imports(cur_imports, body_imp), out, raise_acc
+            body_env, body_imp, body_const = _collect_calls_in_stmts(
+                stmt.body, cur, body_start_imp, out, raise_acc, loop_const, blocked_const
+            )
+            else_env, else_imp, else_const = _collect_calls_in_stmts(
+                stmt.orelse,
+                _merge_env(cur, body_env),
+                _merge_imports(cur_imports, body_imp),
+                out,
+                raise_acc,
+                _merge_const(loop_const, body_const),
+                blocked_const,
             )
             cur = _merge_env(cur, _merge_env(body_env, else_env))
             cur_imports = _merge_imports(cur_imports, _merge_imports(body_imp, else_imp))
+            cur_const = _merge_const(loop_const, _merge_const(body_const, else_const))
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             for item in stmt.items:
                 visit_expr(item.context_expr, dict(cur), dict(cur_imports))
                 record_raise()
                 if item.optional_vars is not None:
                     cur_imports = _shadow_imports(cur_imports, item.optional_vars)
-            cur, cur_imports = _collect_calls_in_stmts(stmt.body, cur, cur_imports, out, raise_acc)
+                    _drop_const_target(cur_const, item.optional_vars)
+            cur, cur_imports, cur_const = _collect_calls_in_stmts(
+                stmt.body, cur, cur_imports, out, raise_acc, cur_const, blocked_const
+            )
         elif isinstance(stmt, ast.Try):
-            body_raises: list[tuple[dict[str, list[_Binding]], dict[str, str]]] = []
-            body_env, body_imp = _collect_calls_in_stmts(stmt.body, cur, cur_imports, out, body_raises)
-            if raise_acc is not None:
-                raise_acc.extend(body_raises)
-            handler_in_env, handler_in_imp = _merge_states(body_raises) if body_raises else (body_env, body_imp)
-            else_env, else_imp = _collect_calls_in_stmts(stmt.orelse, body_env, body_imp, out, raise_acc)
+            body_raises: list[tuple[dict[str, list[_Binding]], dict[str, str], _ExcSet]] = []
+            body_env, body_imp, body_const = _collect_calls_in_stmts(
+                stmt.body, cur, cur_imports, out, body_raises, cur_const, blocked_const
+            )
+            remaining = list(body_raises)
+            else_env, else_imp, else_const = _collect_calls_in_stmts(
+                stmt.orelse, body_env, body_imp, out, raise_acc, body_const, blocked_const
+            )
             exit_states: list[tuple[dict[str, list[_Binding]], dict[str, str]]] = []
+            exit_consts: list[dict[str, object]] = []
             if not _always_exits(stmt.body) and not _always_exits(stmt.orelse):
                 exit_states.append((else_env, else_imp))
-            final_states: list[tuple[dict[str, list[_Binding]], dict[str, str]]] = [(else_env, else_imp), *body_raises]
+                exit_consts.append(else_const)
+            final_states: list[tuple[dict[str, list[_Binding]], dict[str, str]]] = [
+                (else_env, else_imp),
+                *((r_env, r_imp) for r_env, r_imp, _ in body_raises),
+            ]
             for handler in stmt.handlers:
+                matched: list[tuple[dict[str, list[_Binding]], dict[str, str]]] = []
+                next_remaining: list[tuple[dict[str, list[_Binding]], dict[str, str], _ExcSet]] = []
+                for r_env, r_imp, r_excs in remaining:
+                    if handler.type is None:
+                        matched.append((r_env, r_imp))
+                        continue
+                    h_types = _builtin_exc_types(handler.type, r_env, r_imp)
+                    if h_types is None:
+                        matched.append((r_env, r_imp))
+                        next_remaining.append((r_env, r_imp, r_excs))
+                    elif r_excs is None:
+                        matched.append((r_env, r_imp))
+                        next_remaining.append((r_env, r_imp, None))
+                    else:
+                        caught = {e for e in r_excs if issubclass(e, h_types)}
+                        uncaught = r_excs - caught
+                        if caught:
+                            matched.append((r_env, r_imp))
+                        if uncaught:
+                            next_remaining.append((r_env, r_imp, frozenset(uncaught)))
+                remaining = next_remaining
+                handler_in_env, handler_in_imp = _merge_states(matched) if matched else (body_env, body_imp)
                 visit_expr(handler.type, handler_in_env, dict(handler_in_imp))
                 h_start_imp = dict(handler_in_imp)
                 if handler.name:
                     h_start_imp[handler.name] = "other"
-                h_env, h_imp = _collect_calls_in_stmts(handler.body, handler_in_env, h_start_imp, out, raise_acc)
+                h_env, h_imp, h_const = _collect_calls_in_stmts(
+                    handler.body, handler_in_env, h_start_imp, out, raise_acc, {}, blocked_const
+                )
                 if handler.name:
                     h_imp = dict(h_imp)
                     h_imp[handler.name] = "other"
                 final_states.append((h_env, h_imp))
                 if not _always_exits(handler.body):
                     exit_states.append((h_env, h_imp))
+                    exit_consts.append(h_const)
+            if raise_acc is not None:
+                raise_acc.extend(remaining)
             if stmt.finalbody:
                 final_in_env, final_in_imp = _merge_states(final_states)
-                cur, cur_imports = _collect_calls_in_stmts(stmt.finalbody, final_in_env, final_in_imp, out, raise_acc)
+                cur, cur_imports, cur_const = _collect_calls_in_stmts(
+                    stmt.finalbody, final_in_env, final_in_imp, out, raise_acc, {}, blocked_const
+                )
+            elif exit_states:
+                cur, cur_imports = _merge_states(exit_states)
+                cur_const = exit_consts[0]
+                for ec in exit_consts[1:]:
+                    cur_const = _merge_const(cur_const, ec)
             else:
-                cur, cur_imports = _merge_states(exit_states) if exit_states else (body_env, body_imp)
+                cur, cur_imports, cur_const = body_env, body_imp, body_const
         else:
             snap = dict(cur)
             imp_snap = dict(cur_imports)
             for child in ast.iter_child_nodes(stmt):
                 visit_expr(child, snap, imp_snap)
             known = _known_names(cur, imp_snap)
-            if isinstance(stmt, (ast.Pass, ast.Break, ast.Continue, ast.Global, ast.Nonlocal)):
+            if isinstance(stmt, (ast.Pass, ast.Break, ast.Continue)):
                 pass
+            elif isinstance(stmt, (ast.Global, ast.Nonlocal)):
+                for name in stmt.names:
+                    cur_const.pop(name, None)
             elif isinstance(stmt, ast.Return):
-                if stmt.value is not None and _expr_may_raise(stmt.value, known):
-                    record_raise()
+                if stmt.value is not None:
+                    record_raise(_expr_raises(stmt.value, known, cur_const))
             elif isinstance(stmt, ast.Expr):
-                if _expr_may_raise(stmt.value, known):
-                    record_raise()
+                record_raise(_expr_raises(stmt.value, known, cur_const))
+            elif isinstance(stmt, ast.Raise):
+                record_raise(_raise_stmt_excs(stmt, known, cur, imp_snap, cur_const))
+            elif isinstance(stmt, ast.Assert):
+                test_val, test_excs = _eval_expr_const(stmt.test, known, cur_const)
+                record_raise(test_excs)
+                if test_val is not True:
+                    msg_excs = _expr_raises(stmt.msg, known, cur_const) if stmt.msg is not None else frozenset()
+                    record_raise(_union_excs(frozenset({AssertionError}), msg_excs))
             else:
                 record_raise()
             if (
@@ -556,7 +980,7 @@ def _collect_calls_in_stmts(
             ):
                 var_name = stmt.value.func.value.id
                 cur[var_name] = [*cur.get(var_name, []), _Binding(stmt.value.args[0], snap, _span(stmt))]
-    return cur, cur_imports
+    return cur, cur_imports, cur_const
 
 
 def _bind_call_args(
@@ -602,29 +1026,69 @@ def _receiver_name(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
     return params[0].arg if params else None
 
 
+def _c3_mro(
+    cls: ast.ClassDef,
+    classes: dict[str, ast.ClassDef],
+    visiting: set[int] | None = None,
+) -> list[ast.ClassDef]:
+    if visiting is None:
+        visiting = set()
+    cid = id(cls)
+    if cid in visiting:
+        return [cls]
+    visiting.add(cid)
+    try:
+        direct_bases: list[ast.ClassDef] = []
+        seen_bases: set[int] = set()
+        for base in cls.bases:
+            if isinstance(base, ast.Name) and base.id in classes:
+                b_cls = classes[base.id]
+                if id(b_cls) not in seen_bases:
+                    seen_bases.add(id(b_cls))
+                    direct_bases.append(b_cls)
+        if not direct_bases:
+            return [cls]
+        seqs = [list(_c3_mro(b, classes, visiting)) for b in direct_bases]
+        seqs.append(list(direct_bases))
+        result: list[ast.ClassDef] = [cls]
+        while True:
+            seqs = [s for s in seqs if s]
+            if not seqs:
+                break
+            candidate: ast.ClassDef | None = None
+            for seq in seqs:
+                head = seq[0]
+                if all(all(head is not x for x in s[1:]) for s in seqs):
+                    candidate = head
+                    break
+            if candidate is None:
+                for seq in seqs:
+                    for item in seq:
+                        if all(item is not r for r in result):
+                            result.append(item)
+                break
+            result.append(candidate)
+            for seq in seqs:
+                if seq[0] is candidate:
+                    seq.pop(0)
+        return result
+    finally:
+        visiting.remove(cid)
+
+
 def _class_bases(
     cls: ast.ClassDef,
     classes: dict[str, ast.ClassDef],
     *,
     include_self: bool = True,
+    after_cls: ast.ClassDef | None = None,
 ) -> list[ast.ClassDef]:
-    out: list[ast.ClassDef] = []
-    seen: set[int] = set()
-    queue = (
-        [cls]
-        if include_self
-        else [classes[b.id] for b in cls.bases if isinstance(b, ast.Name) and b.id in classes]
-    )
-    while queue:
-        cur = queue.pop(0)
-        if id(cur) in seen:
-            continue
-        seen.add(id(cur))
-        out.append(cur)
-        for base in cur.bases:
-            if isinstance(base, ast.Name) and base.id in classes:
-                queue.append(classes[base.id])
-    return out
+    mro = _c3_mro(cls, classes)
+    if after_cls is not None:
+        for idx, item in enumerate(mro):
+            if item is after_cls:
+                return mro[idx + 1 :]
+    return mro if include_self else mro[1:]
 
 
 def _lookup_class_method(
@@ -634,8 +1098,9 @@ def _lookup_class_method(
     class_methods: dict[int, dict[str, ast.FunctionDef | ast.AsyncFunctionDef]],
     *,
     include_self: bool = True,
+    after_cls: ast.ClassDef | None = None,
 ) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef] | None:
-    for base in _class_bases(cls, classes, include_self=include_self):
+    for base in _class_bases(cls, classes, include_self=include_self, after_cls=after_cls):
         method = class_methods.get(id(base), {}).get(name)
         if method is not None:
             return method, base
@@ -669,7 +1134,8 @@ def _resolve_helper_call(
         and def_cls is not None
         and "staticmethod" not in cur_decs
     ):
-        hit = _lookup_class_method(def_cls, attr, classes, class_methods, include_self=False)
+        search_cls = cur_cls if cur_cls is not None else def_cls
+        hit = _lookup_class_method(search_cls, attr, classes, class_methods, include_self=False, after_cls=def_cls)
         if hit is not None:
             method, found_cls = hit
             return method, cur_cls, found_cls, "staticmethod" not in _decorator_names(method)
