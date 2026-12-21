@@ -190,6 +190,67 @@ def test_nested_helper_side_effects_follow_call_order() -> None:  # theater: all
     for src in (before, rev_after):
         assert scan_python_theater("tests/test_hlp.py", src) == []
 
+def test_assignment_aliases_preserve_execution_symbols() -> None:  # theater: allow - AST scanner test passes source strings, never runs subprocess
+    bad_cases = [
+        "import subprocess\ndef test_mod_alias():\n    runner = subprocess\n    runner.run(['systemctl', 'stop'])\n",
+        "import subprocess\ndef test_fn_alias():\n    runner = subprocess.run\n    runner(['systemctl', 'stop'])\n",
+        "import subprocess\nrunner = subprocess\ndef test_top_mod_alias():\n    runner.run(['systemctl', 'stop'])\n",
+        "import subprocess\nrunner = subprocess.run\ndef test_top_fn_alias():\n    runner(['systemctl', 'stop'])\n",
+        "import subprocess\ndef test_chain():\n    a = subprocess\n    b = a.run\n    b(['systemctl', 'stop'])\n",
+        "import subprocess\ndef test_swap():\n    a, b = subprocess, subprocess.run\n    a, b = b, a\n    a(['systemctl', 'stop'])\n",
+        "import os\ndef test_os_alias():\n    exec_fn = os.system\n    exec_fn('reboot')\n",
+        "import subprocess\ndef test_walrus():\n    if (r := subprocess):\n        r.run(['systemctl', 'stop'])\n",
+    ]
+    clean_cases = [
+        "import subprocess\ndef test_reassigned():\n    runner = subprocess\n    runner = type('F', (), {'run': staticmethod(lambda c: 0)})()\n    runner.run(['systemctl', 'stop'])\n",
+        "import subprocess\ndef test_non_exec():\n    fmt = subprocess.list2cmdline\n    fmt(['systemctl', 'stop'])\n",
+        "import subprocess\ndef test_param_not_aliased(subprocess):\n    runner = subprocess\n    runner.run(['systemctl', 'stop'])\n",
+    ]
+    for src in bad_cases:
+        assert _rules(scan_python_theater("tests/test_alias.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}
+    for src in clean_cases:
+        assert scan_python_theater("tests/test_alias.py", src) == []
+
+def test_module_level_helpers_and_arguments() -> None:  # theater: allow - AST scanner test passes source strings, never runs subprocess
+    bad_cases = [
+        "import subprocess\ndef _restart():\n    subprocess.run(['systemctl', 'stop'])\ndef test_direct():\n    _restart()\n",
+        "import subprocess\ndef _run(cmd):\n    subprocess.run(cmd)\ndef test_arg():\n    _run(['systemctl', 'stop'])\n",
+        "import subprocess\ndef _run(cmd):\n    subprocess.run(cmd)\ndef test_kw():\n    _run(cmd=['systemctl', 'stop'])\n",
+        "import subprocess\ndef _wrap(cmd):\n    _run(cmd)\ndef _run(cmd):\n    subprocess.run(cmd)\ndef test_hop():\n    _wrap(['systemctl', 'stop'])\n",
+        "import subprocess\ndef _restart():\n    subprocess.run(['systemctl', 'stop'])\ndef test_param_no_leak(subprocess):\n    _restart()\n",
+        "import subprocess\ndef _run(cmd, runner=subprocess.run):\n    runner(cmd)\ndef test_default_runner():\n    _run(['systemctl', 'stop'])\n",
+        "import subprocess\ndef _run(cmd, runner):\n    runner(cmd)\ndef test_passed_runner():\n    _run(['systemctl', 'stop'], subprocess.run)\n",
+        "import subprocess\ndef _restart():\n    subprocess.run(['systemctl', 'stop'])\n_alias = _restart\ndef test_alias_helper():\n    _alias()\n",
+        "import subprocess\ndef _b():\n    subprocess.run(['systemctl', 'stop'])\ndef _a():\n    _b()\ndef test_nested_no_shadow():\n    def _b():\n        return None\n    _a()\n",
+    ]
+    clean_cases = [
+        "import subprocess\ndef _run(cmd):\n    subprocess.run(cmd)\ndef test_local_no_leak():\n    cmd = ['systemctl', 'stop']\n    _run(['echo', 'ok'])\n",
+        "import subprocess\ndef _run(cmd, subprocess):\n    subprocess.run(cmd)\ndef test_helper_param_shadow():\n    _run(['systemctl', 'stop'], object())\n",
+        "import subprocess\ndef _restart():\n    subprocess.run(['systemctl', 'stop'])\ndef test_shadowed_helper(_restart):\n    _restart()\n",
+        "import subprocess\ndef _wire(d, monkeypatch):\n    s = d / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    s.chmod(0o755)\n    monkeypatch.setenv('PATH', str(d))\ndef test_shimmed_helper(tmp_path, monkeypatch):\n    _wire(tmp_path, monkeypatch)\n    subprocess.run(['systemctl', 'status'])\n",
+        "import subprocess\ndef _restart():\n    subprocess.run(['systemctl', 'stop'])\ndef test_uncalled():\n    assert 1 + 1 == 2\n",
+    ]
+    for src in bad_cases:
+        assert _rules(scan_python_theater("tests/test_modhlp.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}
+    for src in clean_cases:
+        assert scan_python_theater("tests/test_modhlp.py", src) == []
+
+def test_unawaited_async_helper_has_no_side_effects() -> None:  # theater: allow - AST scanner test passes source strings, never runs subprocess
+    wire = "    async def wire_path(d):\n        s = d / 'systemctl'\n        s.write_text('#!/bin/sh\\n')\n        s.chmod(0o755)\n        monkeypatch.setenv('PATH', str(d))\n"
+    unawaited_shim = f"import subprocess\nasync def test_u(tmp_path, monkeypatch):\n{wire}    wire_path(tmp_path)\n    subprocess.run(['systemctl', 'stop'])\n"
+    stored_coro = f"import subprocess\nasync def test_s(tmp_path, monkeypatch):\n{wire}    c = wire_path(tmp_path)\n    subprocess.run(['systemctl', 'stop'])\n"
+    awaited_shim = f"import subprocess\nasync def test_a(tmp_path, monkeypatch):\n{wire}    await wire_path(tmp_path)\n    subprocess.run(['systemctl', 'stop'])\n"
+    mod_unawaited = "import subprocess\nasync def _wire(d, monkeypatch):\n    s = d / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    s.chmod(0o755)\n    monkeypatch.setenv('PATH', str(d))\nasync def test_mu(tmp_path, monkeypatch):\n    _wire(tmp_path, monkeypatch)\n    subprocess.run(['systemctl', 'stop'])\n"
+    mod_awaited = "import subprocess\nasync def _wire(d, monkeypatch):\n    s = d / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    s.chmod(0o755)\n    monkeypatch.setenv('PATH', str(d))\nasync def test_ma(tmp_path, monkeypatch):\n    await _wire(tmp_path, monkeypatch)\n    subprocess.run(['systemctl', 'stop'])\n"
+    arg_eval = "import subprocess\nasync def _noop(x):\n    return x\nasync def test_ae():\n    _noop(subprocess.run(['systemctl', 'stop']))\n"
+    unawaited_op = "import subprocess\nasync def _restart():\n    subprocess.run(['systemctl', 'stop'])\nasync def test_uo():\n    _restart()\n"
+    awaited_op = "import subprocess\nasync def _restart():\n    subprocess.run(['systemctl', 'stop'])\nasync def test_ao():\n    await _restart()\n"
+    ifexp_partial = f"import subprocess\nasync def test_ie(tmp_path, monkeypatch, c):\n{wire}    async def noop():\n        pass\n    await (wire_path(tmp_path) if c else noop())\n    subprocess.run(['systemctl', 'stop'])\n"
+    for src in (unawaited_shim, stored_coro, mod_unawaited, arg_eval, awaited_op, ifexp_partial):
+        assert _rules(scan_python_theater("tests/test_async.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}
+    for src in (awaited_shim, mod_awaited, unawaited_op):
+        assert scan_python_theater("tests/test_async.py", src) == []
+
 def test_syntax_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"):
         scan_python_theater("tests/broken.py", "def broken(:\n")
