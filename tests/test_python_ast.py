@@ -510,6 +510,34 @@ def test_conditional_command_fstring_and_string_helpers() -> None:  # theater: a
     for src in clean_cases:
         assert scan_python_theater("tests/test_fstr.py", src) == [], src
 
+def test_string_and_list_concatenation_commands() -> None:  # theater: allow - AST scanner test passes source strings, never runs subprocess
+    bad_cases = [
+        "import subprocess\ndef test_prefix_lit():\n    prefix = '/usr/bin/'\n    subprocess.run([prefix + 'systemctl', 'status'])\n",
+        "import subprocess\ndef test_var_plus_var():\n    prefix = '/usr/bin/'\n    binary = 'systemctl'\n    subprocess.run([prefix + binary, 'status'])\n",
+        "import subprocess\ndef test_chained_parts():\n    a = 'sys'\n    b = 'tem'\n    subprocess.run([a + b + 'ctl', 'status'])\n",
+        "import subprocess\ndef test_cond_concat(use_abs, dry_run):\n    prefix = '/usr/bin/' if use_abs else ''\n    binary = 'echo' if dry_run else 'systemctl'\n    subprocess.run([prefix + binary, 'status'])\n",
+        "import subprocess\ndef test_if_branch_prefix(use_abs):\n    if use_abs:\n        prefix = '/usr/bin/'\n    else:\n        prefix = ''\n    subprocess.run([prefix + 'systemctl', 'status'])\n",
+        "import subprocess\ndef test_shell_concat():\n    wrapper = 'env FOO=1 '\n    subprocess.run(wrapper + 'systemctl status', shell=True)\n",
+        "import subprocess\ndef test_split_concat(dry_run):\n    binary = 'echo' if dry_run else 'systemctl'\n    subprocess.run((binary + ' status').split())\n",
+        "import shlex, subprocess\ndef test_shlex_concat():\n    prefix = '/usr/bin/'\n    subprocess.run(shlex.split(prefix + 'systemctl status'))\n",
+        "import subprocess\ndef test_unk_prefix_concat(prefix):\n    subprocess.run([prefix + 'systemctl', 'status'])\n",
+        "import os, subprocess\ndef test_join_plus_str():\n    subprocess.run([os.path.join('/usr', 'bin') + '/systemctl', 'status'])\n",
+        "import subprocess\ndef test_list_plus_list():\n    base = ['env', 'FOO=1']\n    subprocess.run(base + ['systemctl', 'status'])\n",
+    ]
+    clean_cases = [
+        "import subprocess\ndef test_ok_prefix_echo():\n    prefix = '/usr/bin/'\n    subprocess.run([prefix + 'echo', 'systemctl'])\n",
+        "import subprocess\ndef test_ok_shell_echo():\n    prefix = 'echo '\n    subprocess.run(prefix + 'systemctl', shell=True)\n",
+        "import subprocess\ndef test_ok_prefix_help():\n    prefix = '/usr/bin/'\n    subprocess.run([prefix + 'systemctl', '--help'])\n",
+        "import subprocess\ndef test_ok_empty_prefix_shimmed(tmp_path, monkeypatch):\n    s = tmp_path / 'systemctl'; s.write_text('#!/bin/sh\\n'); s.chmod(0o755)\n    monkeypatch.setenv('PATH', str(tmp_path))\n    prefix = ''\n    subprocess.run([prefix + 'systemctl', 'status'])\n",
+        "import subprocess\ndef test_ok_unk_list_concat(args):\n    subprocess.run(args + ['systemctl'])\n",
+        "import subprocess\ndef test_ok_list_concat_echo():\n    base = ['echo', 'ok']\n    subprocess.run(base + ['systemctl'])\n",
+        "import subprocess\ndef test_ok_split_concat():\n    binary = 'echo'\n    subprocess.run((binary + ' systemctl').split())\n",
+    ]
+    for src in bad_cases:
+        assert _rules(scan_python_theater("tests/test_concat.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}, src
+    for src in clean_cases:
+        assert scan_python_theater("tests/test_concat.py", src) == [], src
+
 def test_syntax_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"):
         scan_python_theater("tests/broken.py", "def broken(:\n")

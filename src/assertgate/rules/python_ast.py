@@ -639,40 +639,61 @@ def _join_cmd_parts(parts: list[list[list[str]]], sep: str = "") -> list[list[st
         acc = list(nxt)[:_MAX_CMDS]
     return [[s] for s in acc] or [[""]]
 
-def _resolve_cmds(node: ast.AST, env: _Env, seen: frozenset[int] = frozenset()) -> list[list[str]]:
-    if isinstance(node, ast.Constant) and isinstance(node.value, str): return [[node.value]]
+_CmdItem = tuple[str, list[str]]
+
+def _combine_add(left: list[_CmdItem], right: list[_CmdItem]) -> list[_CmdItem]:
+    out: dict[tuple[str, tuple[str, ...]], None] = {}
+    for lk, lv in left:
+        for rk, rv in right:
+            if (lk == "str" or rk == "str") and lk != "seq" and rk != "seq":
+                key: tuple[str, tuple[str, ...]] = ("str", ((lv[0] if lv else "") + (rv[0] if rv else ""),))
+            elif (lk == "seq" or rk == "seq") and lk != "str" and rk != "str":
+                key = ("seq", (*lv, *rv))
+            elif lk == "unk" and rk == "unk":
+                key = ("unk", ("",))
+            else:
+                continue
+            out.setdefault(key, None)
+            if len(out) >= _MAX_CMDS:
+                return [(k, list(v)) for k, v in out]
+    return [(k, list(v)) for k, v in out] or [("unk", [""])]
+
+def _resolve_cmd_items(node: ast.AST, env: _Env, seen: frozenset[int] = frozenset()) -> list[_CmdItem]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str): return [("str", [node.value])]
     if isinstance(node, ast.Name):
-        if node.id not in env: return [[""]]
-        out: list[list[str]] = []
+        if node.id not in env: return [("unk", [""])]
+        out: list[_CmdItem] = []
         for b in env[node.id]:
-            if id(b) not in seen: out.extend(_resolve_cmds(b[0], b[1], seen | {id(b)}))
-        return out[:_MAX_CMDS] or [[""]]
+            if id(b) not in seen: out.extend(_resolve_cmd_items(b[0], b[1], seen | {id(b)}))
+        return out[:_MAX_CMDS] or [("unk", [""])]
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        return _seq_product([_resolve_cmds(e, env, seen) for e in node.elts])
-    if isinstance(node, ast.Starred): return _resolve_cmds(node.value, env, seen)
+        return [("seq", c) for c in _seq_product([[v for _, v in _resolve_cmd_items(e, env, seen)] for e in node.elts])]
+    if isinstance(node, ast.Starred): return _resolve_cmd_items(node.value, env, seen)
     if isinstance(node, ast.IfExp):
-        return [*_resolve_cmds(node.body, env, seen), *_resolve_cmds(node.orelse, env, seen)][:_MAX_CMDS]
+        return [*_resolve_cmd_items(node.body, env, seen), *_resolve_cmd_items(node.orelse, env, seen)][:_MAX_CMDS]
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        l, r = _resolve_cmds(node.left, env, seen), _resolve_cmds(node.right, env, seen)
-        is_str = isinstance(node.left, ast.Constant) and isinstance(node.right, ast.Constant) and isinstance(node.left.value, str) and isinstance(node.right.value, str)
-        if is_str and l and r: return [[l[0][0] + r[0][0]]]
-        return _seq_product([l, r])
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div): return _resolve_cmds(node.right, env, seen)
+        return _combine_add(_resolve_cmd_items(node.left, env, seen), _resolve_cmd_items(node.right, env, seen))
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div): return _resolve_cmd_items(node.right, env, seen)
     if isinstance(node, ast.JoinedStr):
-        parts = [_resolve_cmds(v.value if isinstance(v, ast.FormattedValue) else v, env, seen) for v in node.values]
-        return _join_cmd_parts(parts)
+        parts = [[v for _, v in _resolve_cmd_items(x.value if isinstance(x, ast.FormattedValue) else x, env, seen)] for x in node.values]
+        return [("str", c) for c in _join_cmd_parts(parts)]
     if isinstance(node, ast.Call):
         ch = _chain(node.func)
         if isinstance(node.func, ast.Attribute) and node.func.attr == "split" and not node.args and ch != "shlex.split":
-            return [_split_single_arg(c[0]) for c in _resolve_cmds(node.func.value, env, seen) if c] or [[""]]
+            return [("seq", _split_single_arg(v[0])) for _, v in _resolve_cmd_items(node.func.value, env, seen) if v] or [("unk", [""])]
         if ch in _STR_CALLS:
             if ch in {"shlex.split", "split"}:
-                return [_split_single_arg(c[0]) for c in _resolve_cmds(node.args[0], env, seen) if c] or [[""]] if node.args else [[""]]
-            if ch in {"list", "tuple"} and node.args: return _resolve_cmds(node.args[0], env, seen)
+                return [("seq", _split_single_arg(v[0])) for _, v in _resolve_cmd_items(node.args[0], env, seen) if v] or [("unk", [""])] if node.args else [("unk", [""])]
+            if ch in {"list", "tuple"} and node.args: return [("seq", v) for _, v in _resolve_cmd_items(node.args[0], env, seen)]
             if ch == "os.path.join" and node.args:
-                return _join_cmd_parts([_resolve_cmds(arg, env, seen) for arg in node.args], "/")
-            if node.args: return _resolve_cmds(node.args[0], env, seen)
-    return [[""]]
+                return [("str", c) for c in _join_cmd_parts([[v for _, v in _resolve_cmd_items(arg, env, seen)] for arg in node.args], "/")]
+            if ch in {"str", "os.fspath"} and node.args:
+                return [("str" if len(v) == 1 else k, v) for k, v in _resolve_cmd_items(node.args[0], env, seen)]
+            if node.args: return _resolve_cmd_items(node.args[0], env, seen)
+    return [("unk", [""])]
+
+def _resolve_cmds(node: ast.AST, env: _Env, seen: frozenset[int] = frozenset()) -> list[list[str]]:
+    return [v for _, v in _resolve_cmd_items(node, env, seen)]
 
 def _destructive_hit(argv: list[str], is_shell: bool, depth: int = 0) -> str | None:
     if depth > 4 or not argv: return None
