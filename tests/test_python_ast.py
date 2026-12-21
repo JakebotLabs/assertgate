@@ -57,6 +57,17 @@ def test_raises_bare_vs_callable() -> None:
         assert _rules(scan_python_theater("tests/test_r.py", src)) == {RuleId.MOCK_ONLY_THEATER}
     assert scan_python_theater("tests/test_r.py", callable_ok) == []
 
+def test_monkeypatch_setattr_dotted_and_attr_forms() -> None:
+    dotted = "def test_parse_row(monkeypatch):\n    monkeypatch.setattr('pkg.parse_row', lambda x: x)\n    assert 1 + 1 == 2\n"
+    dotted_str_val = "def test_parse_row(monkeypatch):\n    monkeypatch.setattr('pkg.parse_row', 'fake')\n    assert 1 + 1 == 2\n"
+    attr_3 = "def test_parse_row(monkeypatch, pkg):\n    monkeypatch.setattr(pkg, 'parse_row', lambda x: x)\n    assert 1 + 1 == 2\n"
+    attr_kw = "def test_parse_row(monkeypatch, pkg):\n    monkeypatch.setattr(pkg, 'parse_row', value=lambda x: x)\n    assert 1 + 1 == 2\n"
+    dotted_kw = "def test_parse_row(monkeypatch):\n    monkeypatch.setattr('pkg.parse_row', value=lambda x: x)\n    assert 1 + 1 == 2\n"
+    collab = "def test_parse_row(monkeypatch):\n    monkeypatch.setattr('pkg.http_client', 'parse_row')\n    assert 1 + 1 == 2\n"
+    for src in (dotted, dotted_str_val, attr_3, attr_kw, dotted_kw):
+        assert _rules(scan_python_theater("tests/test_mp.py", src)) == {RuleId.SUT_MOCKING}
+    assert scan_python_theater("tests/test_mp.py", collab) == []
+
 def test_allow_markers_reasoned_vs_unreasoned() -> None:
     reasoned = "def test_ok(m):  # theater: allow - verifies callback contract\n    m.assert_called_once()\n"
     unreasoned = "def test_bad(m):  # assertgate: allow\n    m.assert_called_once()\n"

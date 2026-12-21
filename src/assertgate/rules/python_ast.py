@@ -126,8 +126,13 @@ def _check_sut_mock(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, path
         target: str | None = None
         if ch.rsplit(".", 1)[-1] == "patch" and n.args and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str):
             target = n.args[0].value.rsplit(".", 1)[-1]
-        elif ch.endswith(("patch.object", "monkeypatch.setattr")) and len(n.args) >= 2 and isinstance(n.args[1], ast.Constant) and isinstance(n.args[1].value, str):
+        elif ch.endswith("patch.object") and len(n.args) >= 2 and isinstance(n.args[1], ast.Constant) and isinstance(n.args[1].value, str):
             target = n.args[1].value
+        elif ch.endswith("monkeypatch.setattr") and n.args:
+            is_attr = len(n.args) >= 3 or (len(n.args) == 2 and any(k.arg == "value" for k in n.keywords))
+            arg = n.args[1] if is_attr else n.args[0]
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                target = arg.value if is_attr else arg.value.rsplit(".", 1)[-1]
         if target == sut:
             out.append(Finding(RuleId.SUT_MOCKING, Severity.ERROR, path, n.lineno, f"patches test target '{target}'", qname))
     return out
