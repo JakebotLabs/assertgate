@@ -371,6 +371,73 @@ def test_path_proof_join_normalizes_resolved_paths() -> None:  # theater: allow 
     for src in bad_cases:
         assert _rules(scan_python_theater("tests/test_join.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}
 
+def test_path_segments_and_mutations() -> None:  # theater: allow - AST scanner test passes source strings, never runs subprocess
+    setup = "import os, subprocess\nfrom unittest.mock import patch\ndef test_x(tmp_path, monkeypatch, c):\n    s = tmp_path / 'systemctl'; s.write_text('#!/bin/sh\\n'); s.chmod(0o755)\n"
+    clean_cases = [
+        f"{setup}    monkeypatch.setenv('PATH', f'{{tmp_path}}:/usr/bin')\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    b = tmp_path / 'bin' / 'systemctl'; b.write_text('#!/bin/sh\\n'); b.chmod(0o755)\n    monkeypatch.setenv('PATH', f'{{tmp_path}}/bin:/usr/bin')\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    p = f'{{tmp_path}}'\n    monkeypatch.setenv('PATH', f'{{p}}:/usr/bin')\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', f'{{s.parent}}:/usr/bin')\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', str(tmp_path))\n    monkeypatch.setenv('PATH', f'{{tmp_path}}/extra', prepend=':')\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', os.pathsep.join([str(tmp_path), '/usr/bin']))\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    monkeypatch.delenv('PATH', raising=False)\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    monkeypatch.setenv('PATH', str(tmp_path))\n    os.environ['PATH'] += ':/usr/bin'\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', str(tmp_path))\n    os.environ.update({{'FOO': '1'}})\n    subprocess.run(['systemctl', 'status'])\n",
+    ]
+    bad_cases = [
+        f"{setup}    monkeypatch.setenv('PATH', f'{{tmp_path}}/bin:/usr/bin')\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', f'{{tmp_path}}bin:/usr/bin')\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', f'/usr/bin:{{tmp_path}}')\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', f\"{{os.environ['PATH']}}:{{tmp_path}}\")\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', f'{{s.parent}}/bin:/usr/bin')\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    p = f'{{tmp_path}}/bin:/usr/bin'\n    monkeypatch.setenv('PATH', p)\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', str(tmp_path))\n    monkeypatch.delenv('PATH', raising=False)\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', str(tmp_path))\n    monkeypatch.delitem(os.environ, 'PATH', raising=False)\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', str(tmp_path))\n    del os.environ['PATH']\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', str(tmp_path))\n    os.environ.pop('PATH', None)\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', str(tmp_path))\n    os.environ.clear()\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', str(tmp_path))\n    os.unsetenv('PATH')\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', str(tmp_path))\n    monkeypatch.undo()\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', str(tmp_path))\n    if c:\n        monkeypatch.delenv('PATH')\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', str(tmp_path))\n    monkeypatch.setenv('PATH', '/usr/bin', prepend=':')\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', str(tmp_path))\n    os.environ['PATH'] += 'bin'\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    env = os.environ.copy(); env['PATH'] = str(tmp_path); env.pop('PATH')\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    monkeypatch.setenv('PATH', str(tmp_path))\n    env = os.environ.copy(); monkeypatch.delitem(env, 'PATH')\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    monkeypatch.setenv('PATH', str(tmp_path))\n    env = os.environ.copy(); del env['PATH']\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}; env.clear()\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    monkeypatch.setenv('PATH', f':{{tmp_path}}')\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    env = {{'PATH': str(tmp_path)}}\n    if c:\n        del env['PATH']\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"{setup}    monkeypatch.setenv('PATH', str(tmp_path))\n    os.putenv('PATH', f'{{tmp_path}}/bin:/usr/bin')\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    with patch.dict(os.environ, {{'PATH': f'{{tmp_path}}/bin:/usr/bin'}}):\n        subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    monkeypatch.setenv('PATH', str(tmp_path))\n    os.environ.update(extra_env)\n    subprocess.run(['systemctl', 'status'])\n",
+        f"{setup}    p = str(tmp_path) if c else '/usr/bin'\n    monkeypatch.setenv('PATH', p)\n    subprocess.run(['systemctl', 'status'])\n",
+    ]
+    for src in clean_cases:
+        assert scan_python_theater("tests/test_seg.py", src) == [], src
+    for src in bad_cases:
+        assert _rules(scan_python_theater("tests/test_seg.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}, src
+
+def test_unittest_mock_only_assertions() -> None:
+    bad_cases = [
+        "import unittest\nclass T(unittest.TestCase):\n    def test_c(self, mock):\n        self.assertTrue(mock.called)\n",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_cnt(self, mock):\n        self.assertEqual(mock.call_count, 1)\n",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_rev(self, mock):\n        self.assertEqual(1, mock.call_count, 'once')\n",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_f(self, mock):\n        self.assertFalse(mock.called)\n",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_n(self, mock):\n        self.assertIsNone(mock.call_args)\n",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_gt(self, mock):\n        self.assertGreater(mock.call_count, 0)\n",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_len(self, mock):\n        self.assertEqual(len(mock.call_args_list), 1)\n",
+    ]
+    clean_cases = [
+        "import unittest\nclass T(unittest.TestCase):\n    def test_mix(self, mock):\n        self.assertTrue(mock.called)\n        self.assertEqual(2 + 2, 4)\n",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_msg(self, mock):\n        self.assertEqual(2 + 2, 4, msg=mock.call_count)\n",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_rv(self, mock):\n        self.assertEqual(mock.return_value, 4)\n",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_both(self, mock, res):\n        self.assertTrue(res.ok and mock.called)\n",
+    ]
+    for src in bad_cases:
+        assert _rules(scan_python_theater("tests/test_ut.py", src)) == {RuleId.MOCK_ONLY_THEATER}, src
+    for src in clean_cases:
+        assert scan_python_theater("tests/test_ut.py", src) == [], src
+
 def test_syntax_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"):
         scan_python_theater("tests/broken.py", "def broken(:\n")
