@@ -103,7 +103,10 @@ def _analyze_fn_body(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[int, i
             elif isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and (ch := _chain(s.value.func)):
                 leaf = ch.rsplit(".", 1)[-1]
                 if leaf in _MOCK_CALLS: mock_n += 1
-                elif leaf in _RAISES_SUFFIXES: real_n += 1
+                elif leaf in _RAISES_SUFFIXES:
+                    idx = 2 if leaf.endswith("Regex") else 1
+                    if len(s.value.args) > idx and not (isinstance(s.value.args[idx], ast.Constant) and s.value.args[idx].value is None):
+                        real_n += 1
                 elif ch.startswith("self.assert"):
                     if leaf == "assertTrue" and s.value.args and isinstance(s.value.args[0], ast.Constant) and bool(s.value.args[0].value): hollow_lines.append(s.lineno)
                     else: real_n += 1

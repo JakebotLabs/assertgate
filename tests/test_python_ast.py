@@ -47,6 +47,16 @@ def test_real_unittest_pytest_raises_and_collaborator_patch_are_clean() -> None:
     )
     assert scan_python_theater("tests/test_ok.py", src) == []
 
+def test_raises_bare_vs_callable() -> None:
+    bare_pytest = "import pytest\ndef test_b(m):\n    m.assert_called_once()\n    pytest.raises(ValueError)\n"
+    bare_match = "import pytest\ndef test_bm(m):\n    m.assert_called_once()\n    pytest.raises(ValueError, match='bad')\n"
+    bare_unit = "import unittest\nclass T(unittest.TestCase):\n    def test_u(self, m):\n        m.assert_called_once()\n        self.assertRaises(ValueError)\n"
+    bare_regex = "import unittest\nclass T(unittest.TestCase):\n    def test_ur(self, m):\n        m.assert_called_once()\n        self.assertRaisesRegex(ValueError, 'bad')\n"
+    callable_ok = "import pytest, unittest\ndef test_c(m):\n    m.assert_called_once()\n    pytest.raises(ValueError, int, 'x')\nclass T(unittest.TestCase):\n    def test_cr(self, m):\n        m.assert_called_once()\n        self.assertRaisesRegex(ValueError, 'bad', int, 'x')\n"
+    for src in (bare_pytest, bare_match, bare_unit, bare_regex):
+        assert _rules(scan_python_theater("tests/test_r.py", src)) == {RuleId.MOCK_ONLY_THEATER}
+    assert scan_python_theater("tests/test_r.py", callable_ok) == []
+
 def test_allow_markers_reasoned_vs_unreasoned() -> None:
     reasoned = "def test_ok(m):  # theater: allow - verifies callback contract\n    m.assert_called_once()\n"
     unreasoned = "def test_bad(m):  # assertgate: allow\n    m.assert_called_once()\n"
