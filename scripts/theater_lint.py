@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ast
 import re
+import shlex
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +17,7 @@ DESTRUCTIVE_BINS = ("systemctl", "reboot", "shutdown", "poweroff", "halt")
 SKIP_PARTS = frozenset({".git", ".venv", "venv", "node_modules", "__pycache__", ".tox"})
 _ALLOW_REASON_RE = re.compile(r"theater:[ \t]*allow(?:[ \t]*[:\-][ \t]*|[ \t]+)(\S[^\n]*)")
 _SHIM_TOKENS = ("write_text", "write_bytes", "chmod", "PATH", "tmp_path", "tmpdir", "TemporaryDirectory")
+_PASSTHROUGH_CALLS = frozenset({"str", "list", "tuple", "Path", "pathlib.Path", "os.fspath", "shlex.split", "split"})
 
 
 @dataclass(frozen=True)
@@ -25,6 +27,14 @@ class Finding:
     name: str
     line: int
     detail: str
+
+
+@dataclass(frozen=True)
+class _Binding:
+    expr: ast.AST
+    env: dict[str, list[_Binding]] | None
+    span: range
+    ambiguous: bool = False
 
 
 def _attr_chain(node: ast.AST) -> str | None:
@@ -84,19 +94,233 @@ def _count_asserts(body: list[ast.stmt]) -> tuple[int, int]:
     return mock_n, real_n
 
 
-def _call_strings(call: ast.Call) -> list[str]:
-    out: list[str] = []
+def _span(node: ast.AST) -> range:
+    start = getattr(node, "lineno", 0)
+    end = getattr(node, "end_lineno", start) or start
+    return range(start, end + 1) if start else range(0)
 
-    def collect(node: ast.AST) -> None:
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            out.append(node.value)
-        elif isinstance(node, (ast.List, ast.Tuple)):
-            for elt in node.elts:
-                collect(elt)
 
-    for arg in (*call.args, *(kw.value for kw in call.keywords)):
-        collect(arg)
+def _split_cmd(text: str) -> list[str]:
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+def _merge_env(
+    left: dict[str, list[_Binding]], right: dict[str, list[_Binding]]
+) -> dict[str, list[_Binding]]:
+    out = {k: list(v) for k, v in left.items()}
+    for k, vals in right.items():
+        if k not in out:
+            out[k] = [_Binding(b.expr, b.env, b.span, True) for b in vals]
+        elif out[k] != vals:
+            seen = {id(b.expr) for b in out[k]}
+            extra = [b for b in vals if id(b.expr) not in seen]
+            if extra:
+                out[k] = [_Binding(b.expr, b.env, b.span, True) for b in (*out[k], *extra)]
     return out
+
+
+def _bind_target(
+    env: dict[str, list[_Binding]],
+    target: ast.AST,
+    value: ast.AST,
+    span: range,
+    snapshot: dict[str, list[_Binding]],
+) -> None:
+    if isinstance(target, ast.Name):
+        env[target.id] = [_Binding(value, snapshot, span)]
+    elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
+        if len(target.elts) == len(value.elts):
+            for t_elt, v_elt in zip(target.elts, value.elts):
+                _bind_target(env, t_elt, v_elt, span, snapshot)
+
+
+def _module_bindings(tree: ast.Module) -> dict[str, list[_Binding]]:
+    env: dict[str, list[_Binding]] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            snap = dict(env)
+            for target in stmt.targets:
+                _bind_target(env, target, stmt.value, _span(stmt), snap)
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            _bind_target(env, stmt.target, stmt.value, _span(stmt), dict(env))
+    return env
+
+
+def _resolve_expr(
+    node: ast.AST,
+    env: dict[str, list[_Binding]],
+    used_spans: set[int],
+    visiting: set[str],
+    depth: int = 0,
+) -> tuple[list[str], bool]:
+    if depth > 8:
+        return [], True
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value], False
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        out: list[str] = []
+        amb = False
+        for elt in node.elts:
+            s, a = _resolve_expr(elt, env, used_spans, visiting, depth + 1)
+            out.extend(s)
+            amb = amb or a
+        return out, amb
+    if isinstance(node, ast.Starred):
+        return _resolve_expr(node.value, env, used_spans, visiting, depth + 1)
+    if isinstance(node, ast.Name):
+        if node.id in visiting or node.id not in env:
+            return [], False
+        visiting.add(node.id)
+        try:
+            out = []
+            amb = any(b.ambiguous for b in env[node.id])
+            for b in env[node.id]:
+                used_spans.update(b.span)
+                s, a = _resolve_expr(b.expr, b.env if b.env is not None else env, used_spans, visiting, depth + 1)
+                out.extend(s)
+                amb = amb or a
+            return out, amb
+        finally:
+            visiting.remove(node.id)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, la = _resolve_expr(node.left, env, used_spans, visiting, depth + 1)
+        right, ra = _resolve_expr(node.right, env, used_spans, visiting, depth + 1)
+        if isinstance(node.left, ast.Constant) and isinstance(node.right, ast.Constant):
+            if isinstance(node.left.value, str) and isinstance(node.right.value, str):
+                return [node.left.value + node.right.value], la or ra
+        return [*left, *right], la or ra
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        amb, all_single = False, True
+        for val in node.values:
+            s, a = _resolve_expr(val.value if isinstance(val, ast.FormattedValue) else val, env, used_spans, visiting, depth + 1)
+            amb, all_single = amb or a, all_single and len(s) == 1
+            parts.extend(s)
+        return (["".join(parts)], amb) if all_single and parts else (parts, amb)
+    if isinstance(node, ast.Call):
+        chain = _attr_chain(node.func)
+        if chain in _PASSTHROUGH_CALLS:
+            out = []
+            amb = False
+            for arg in node.args:
+                s, a = _resolve_expr(arg, env, used_spans, visiting, depth + 1)
+                if chain in {"shlex.split", "split"}:
+                    for item in s:
+                        out.extend(_split_cmd(item))
+                else:
+                    out.extend(s)
+                amb = amb or a
+            return out, amb
+    return [], False
+
+
+def _call_strings(
+    call: ast.Call, env: dict[str, list[_Binding]], used_spans: set[int]
+) -> tuple[list[str], bool]:
+    out: list[str] = []
+    amb = False
+    is_shell = any(
+        kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+        for kw in call.keywords
+    )
+    for arg in (*call.args, *(kw.value for kw in call.keywords)):
+        s, a = _resolve_expr(arg, env, used_spans, set())
+        if is_shell:
+            for item in s:
+                out.extend(_split_cmd(item))
+        else:
+            out.extend(s)
+        amb = amb or a
+    return out, amb
+
+
+def _collect_calls_in_stmts(
+    stmts: list[ast.stmt], env: dict[str, list[_Binding]], out: list[tuple[ast.Call, dict[str, list[_Binding]]]]
+) -> dict[str, list[_Binding]]:
+    cur = dict(env)
+
+    def visit_expr(expr: ast.AST | None, snap: dict[str, list[_Binding]]) -> None:
+        if expr is None:
+            return
+        if isinstance(expr, ast.Call):
+            out.append((expr, snap))
+        for child in ast.iter_child_nodes(expr):
+            visit_expr(child, snap)
+
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, ast.Assign):
+            snap = dict(cur)
+            visit_expr(stmt.value, snap)
+            for target in stmt.targets:
+                _bind_target(cur, target, stmt.value, _span(stmt), snap)
+        elif isinstance(stmt, ast.AnnAssign):
+            snap = dict(cur)
+            visit_expr(stmt.value, snap)
+            if stmt.value is not None:
+                _bind_target(cur, stmt.target, stmt.value, _span(stmt), snap)
+        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.op, ast.Add) and isinstance(stmt.target, ast.Name):
+            snap = dict(cur)
+            visit_expr(stmt.value, snap)
+            cur[stmt.target.id] = [*cur.get(stmt.target.id, []), _Binding(stmt.value, snap, _span(stmt))]
+        elif isinstance(stmt, ast.If):
+            visit_expr(stmt.test, dict(cur))
+            body_env = _collect_calls_in_stmts(stmt.body, cur, out)
+            else_env = _collect_calls_in_stmts(stmt.orelse, cur, out)
+            cur = _merge_env(body_env, else_env)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            visit_expr(stmt.test if isinstance(stmt, ast.While) else stmt.iter, dict(cur))
+            body_env = _collect_calls_in_stmts(stmt.body, cur, out)
+            else_env = _collect_calls_in_stmts(stmt.orelse, _merge_env(cur, body_env), out)
+            cur = _merge_env(cur, _merge_env(body_env, else_env))
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                visit_expr(item.context_expr, dict(cur))
+            cur = _collect_calls_in_stmts(stmt.body, cur, out)
+        elif isinstance(stmt, ast.Try):
+            body_env = _collect_calls_in_stmts(stmt.body, cur, out)
+            merged = _merge_env(cur, body_env)
+            for handler in stmt.handlers:
+                merged = _merge_env(merged, _collect_calls_in_stmts(handler.body, merged, out))
+            else_env = _collect_calls_in_stmts(stmt.orelse, body_env, out)
+            merged = _merge_env(merged, else_env)
+            cur = _collect_calls_in_stmts(stmt.finalbody, merged, out)
+        else:
+            snap = dict(cur)
+            for child in ast.iter_child_nodes(stmt):
+                visit_expr(child, snap)
+            if (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Attribute)
+                and isinstance(stmt.value.func.value, ast.Name)
+                and stmt.value.func.attr in {"append", "extend"}
+                and stmt.value.args
+            ):
+                var_name = stmt.value.func.value.id
+                cur[var_name] = [*cur.get(var_name, []), _Binding(stmt.value.args[0], snap, _span(stmt))]
+    return cur
+
+
+def _bind_call_args(
+    helper: ast.FunctionDef | ast.AsyncFunctionDef,
+    call: ast.Call,
+    caller_env: dict[str, list[_Binding]],
+    base_env: dict[str, list[_Binding]],
+) -> dict[str, list[_Binding]]:
+    bound = dict(base_env)
+    span = _span(call)
+    params = [p.arg for p in (*helper.args.posonlyargs, *helper.args.args)]
+    for param, arg in zip(params, call.args):
+        bound[param] = [_Binding(arg, caller_env, span)]
+    for kw in call.keywords:
+        if kw.arg:
+            bound[kw.arg] = [_Binding(kw.value, caller_env, span)]
+    return bound
 
 
 def _is_subprocess_call(call: ast.Call) -> bool:
@@ -110,38 +334,58 @@ def _is_subprocess_call(call: ast.Call) -> bool:
 def _missing_shims(
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
     helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    module_env: dict[str, list[_Binding]],
     lines: list[str],
 ) -> list[str]:
-    seen: set[str] = set()
-    queue: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, int]] = [(fn, 0)]
-    nodes: list[ast.FunctionDef | ast.AsyncFunctionDef] = [fn]
-    while queue:
-        cur, depth = queue.pop(0)
+    visited_nodes: list[ast.FunctionDef | ast.AsyncFunctionDef] = [fn]
+    seen_calls: set[tuple[str, tuple[str, ...]]] = set()
+    queue: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, dict[str, list[_Binding]], int]] = [(fn, dict(module_env), 0)]
+    all_calls: list[tuple[ast.Call, dict[str, list[_Binding]]]] = []
+    while queue and len(all_calls) < 512:
+        cur, cur_env, depth = queue.pop(0)
+        cur_calls: list[tuple[ast.Call, dict[str, list[_Binding]]]] = []
+        _collect_calls_in_stmts(cur.body, cur_env, cur_calls)
+        all_calls.extend(cur_calls)
         if depth >= 8:
             continue
-        for child in ast.walk(cur):
-            if isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
-                name = child.func.id
-                if name in helpers and name not in seen:
-                    seen.add(name)
-                    nodes.append(helpers[name])
-                    queue.append((helpers[name], depth + 1))
+        for call, snap in cur_calls:
+            if isinstance(call.func, ast.Name) and call.func.id in helpers:
+                helper = helpers[call.func.id]
+                sig_spans: set[int] = set()
+                sig_args, _ = _call_strings(call, snap, sig_spans)
+                key = (helper.name, tuple(sig_args))
+                if key not in seen_calls and len(seen_calls) < 64:
+                    seen_calls.add(key)
+                    visited_nodes.append(helper)
+                    queue.append((helper, _bind_call_args(helper, call, snap, module_env), depth + 1))
 
-    combined = "\n".join("\n".join(lines[n.lineno - 1 : (n.end_lineno or n.lineno)]) for n in nodes)
-    non_sub = "\n".join(ln for ln in combined.splitlines() if "subprocess" not in ln and "Popen" not in ln)
+    used_spans: set[int] = set()
+    matched_bins: set[str] = set()
+    for call, snap in all_calls:
+        if not _is_subprocess_call(call):
+            continue
+        args, amb = _call_strings(call, snap, used_spans)
+        if not amb and "--help" in args and "--force" not in args and "--reboot" not in args:
+            continue
+        for binary in DESTRUCTIVE_BINS:
+            if any(a == binary or a.endswith(f"/{binary}") for a in args):
+                matched_bins.add(binary)
+
+    if not matched_bins:
+        return []
+    node_lines = sorted({ln for n in visited_nodes for ln in range(n.lineno, (n.end_lineno or n.lineno) + 1)})
+    non_sub = "\n".join(
+        lines[ln - 1]
+        for ln in node_lines
+        if (ln not in used_spans or any(tok in lines[ln - 1] for tok in _SHIM_TOKENS))
+        and "subprocess" not in lines[ln - 1]
+        and "Popen" not in lines[ln - 1]
+    )
     missing: set[str] = set()
-    for node in nodes:
-        for child in ast.walk(node):
-            if not isinstance(child, ast.Call) or not _is_subprocess_call(child):
-                continue
-            args = _call_strings(child)
-            if "--help" in args and "--force" not in args and "--reboot" not in args:
-                continue
-            for binary in DESTRUCTIVE_BINS:
-                if any(a == binary or a.endswith(f"/{binary}") for a in args):
-                    named = any(tok in non_sub for tok in (f'"{binary}"', f"'{binary}'", f"/{binary}"))
-                    if not (named and any(tok in non_sub for tok in _SHIM_TOKENS)):
-                        missing.add(binary)
+    for binary in matched_bins:
+        named = any(tok in non_sub for tok in (f'"{binary}"', f"'{binary}'", f"/{binary}"))
+        if not (named and any(tok in non_sub for tok in _SHIM_TOKENS)):
+            missing.add(binary)
     return sorted(missing)
 
 
@@ -152,6 +396,7 @@ def analyze_source(source: str, path: str = "<string>") -> list[Finding]:
         raise ValueError(f"parse error in {path}: {exc}") from exc
 
     lines = source.splitlines()
+    module_env = _module_bindings(tree)
     helpers = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and not _is_test_func(n)}
     findings: list[Finding] = []
     targets = [fn for node in tree.body for fn in (node.body if isinstance(node, ast.ClassDef) else [node]) if _is_test_func(fn)]
@@ -162,7 +407,7 @@ def analyze_source(source: str, path: str = "<string>") -> list[Finding]:
         mock_n, real_n = _count_asserts(fn.body)
         if mock_n > 0 and real_n == 0:
             findings.append(Finding("class_A_mock_only", path, fn.name, fn.lineno, f"mock_asserts={mock_n} real_asserts=0"))
-        missing = _missing_shims(fn, helpers, lines)
+        missing = _missing_shims(fn, helpers, module_env, lines)
         if missing:
             findings.append(Finding("class_C_destructive_unshimmed", path, fn.name, fn.lineno, f"missing_shims={missing}"))
     return findings

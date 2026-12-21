@@ -99,6 +99,80 @@ def test_with_and_async_with_do_not_crash(tmp_path: Path, capsys: pytest.Capture
     assert "test_async_with_block" not in out.out
 
 
+def test_class_c_variable_held_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    sample = tmp_path / "test_var_ops.py"
+    sample.write_text(
+        "import subprocess\n"
+        "CTL_BIN = '/usr/bin/systemctl'\n"
+        "def _run_var_helper():\n"
+        "    cmd = ['/usr/bin/systemctl', 'status', 'demo']\n"
+        "    return subprocess.run(cmd)\n"
+        "def _exec(argv):\n"
+        "    return subprocess.run(argv)\n"
+        "def _run_concat():\n"
+        "    exe = [CTL_BIN]\n"
+        "    args = ['status']\n"
+        "    return subprocess.run(exe + args)\n"
+        "def test_helper_local_var():\n"
+        "    assert _run_var_helper().returncode == 0\n"
+        "def test_helper_local_var_with_unrelated_tmp_path(tmp_path):\n"
+        "    (tmp_path / 'note.txt').write_text('ok')\n"
+        "    assert _run_var_helper().returncode == 0\n"
+        "def test_passed_var_to_helper(tmp_path):\n"
+        "    (tmp_path / 'note.txt').write_text('ok')\n"
+        "    cmd = ['/usr/bin/systemctl', 'status', 'demo']\n"
+        "    assert _exec(cmd).returncode == 0\n"
+        "def test_module_const_concat():\n"
+        "    assert _run_concat().returncode == 0\n"
+        "def test_branch_help_cannot_mask_restart(flag):\n"
+        "    cmd = ['/usr/bin/systemctl', '--help']\n"
+        "    if flag:\n"
+        "        cmd = ['/usr/bin/systemctl', 'restart', 'demo']\n"
+        "    assert subprocess.run(cmd).returncode == 0\n"
+        "def test_help_var_then_restart_var():\n"
+        "    cmd = ['/usr/bin/systemctl', '--help']\n"
+        "    assert subprocess.run(cmd).returncode == 0\n"
+        "    cmd = ['/usr/bin/systemctl', 'restart', 'demo']\n"
+        "    assert subprocess.run(cmd).returncode == 0\n"
+        "def test_shell_true_var():\n"
+        "    cmd = '/usr/bin/systemctl status demo'\n"
+        "    assert subprocess.run(cmd, shell=True).returncode == 0\n"
+        "def test_help_var_only():\n"
+        "    cmd = ['/usr/bin/systemctl', '--help']\n"
+        "    assert subprocess.run(cmd).returncode == 0\n"
+        "def test_shimmed_var_cmd(tmp_path):\n"
+        "    shim = tmp_path / 'systemctl'\n"
+        "    shim.write_text('#!/bin/sh\\nexit 0\\n')\n"
+        "    cmd = ['/usr/bin/systemctl', 'status', 'demo']\n"
+        "    assert subprocess.run(cmd).returncode == 0\n"
+        "def test_mixed_help_and_bad_helper():\n"
+        "    assert _exec(['/usr/bin/systemctl', '--help']).returncode == 0\n"
+        "    assert _exec(['/usr/bin/systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_append_force_on_help():\n"
+        "    cmd = ['/usr/bin/systemctl', '--help']\n"
+        "    cmd.append('--force')\n"
+        "    assert subprocess.run(cmd).returncode == 0\n",
+        encoding="utf-8",
+    )
+    rc = _LINT.main([str(sample)])
+    out = capsys.readouterr()
+    assert rc == 1
+    for bad_fn in (
+        "test_helper_local_var",
+        "test_helper_local_var_with_unrelated_tmp_path",
+        "test_passed_var_to_helper",
+        "test_module_const_concat",
+        "test_branch_help_cannot_mask_restart",
+        "test_help_var_then_restart_var",
+        "test_shell_true_var",
+        "test_mixed_help_and_bad_helper",
+        "test_append_force_on_help",
+    ):
+        assert f"class_C_destructive_unshimmed] {bad_fn}" in out.out
+    assert "test_help_var_only" not in out.out
+    assert "test_shimmed_var_cmd" not in out.out
+
+
 def test_parse_error_and_missing_path_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     broken = tmp_path / "test_broken.py"
     broken.write_text("def test_bad(:\n    pass\n", encoding="utf-8")
