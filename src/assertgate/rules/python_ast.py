@@ -39,7 +39,9 @@ _MAX_CMDS = 32
 _Bind = tuple[ast.AST, dict[str, list["_Bind"]]]
 _Env = dict[str, list[_Bind]]
 _Scope = dict[str, str]
-_Fx = tuple[list[_Bind], dict[str, list[_Bind]], dict[str, set[tuple[str, ...]]], set[tuple[str, ...]], dict[tuple[str, ...], tuple[str, ...]]]
+_PathProof = tuple[str, tuple[str, ...]]
+_PathProofs = set[_PathProof]
+_Fx = tuple[_PathProofs, dict[str, _PathProofs], dict[str, set[tuple[str, ...]]], set[tuple[str, ...]], dict[tuple[str, ...], tuple[str, ...]]]
 class _ClsRef(NamedTuple): node: ast.ClassDef; def_env: _Env; is_mod: bool; methods: dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, str]]; bases: tuple["_ClsRef", ...]; def_scope: _Scope
 class _InstRef(NamedTuple): cls: _ClsRef
 class _FnRef(NamedTuple): node: ast.FunctionDef | ast.AsyncFunctionDef; def_env: _Env; is_mod: bool; kind: str = "fn"; owner_cls: _ClsRef | None = None; def_cls: _ClsRef | None = None; recv: _ClsRef | _InstRef | None = None; skip_self: bool = False; def_scope: _Scope | None = None
@@ -392,25 +394,42 @@ def _is_direct_shim(node: ast.AST, paths: set[tuple[str, ...]], env: _Env, seen:
         target = target.values[0].value
     return (p := _path_parts(target, env, seen)) is not None and p in paths
 
-def _refs_shim_dir(expr: ast.AST, paths: set[tuple[str, ...]], dirs: set[tuple[str, ...]], env: _Env, seen: frozenset[int] = frozenset()) -> bool:
-    if (p := _path_parts(expr, env, seen)) is not None: return p in dirs
+def _extract_path_proofs(expr: ast.AST, env: _Env, seen: frozenset[int] = frozenset()) -> _PathProofs:
+    if isinstance(expr, ast.Subscript) and _is_environ_target(expr.value): return set()
+    if (p := _path_parts(expr, env, seen)) is not None: return {("dir", p)}
     if isinstance(expr, ast.Attribute) and expr.attr == "parent":
-        return (p := _path_parts(expr.value, env, seen)) is not None and p in paths
+        if (p := _path_parts(expr.value, env, seen)) is not None:
+            return {("dir", p[:-1]) if len(p) >= 2 else ("parent", p)}
+        return set()
     if isinstance(expr, ast.Call) and _chain(expr.func) in {"os.path.dirname", "dirname"} and expr.args:
-        return (p := _path_parts(expr.args[0], env, seen)) is not None and p in paths
+        if (p := _path_parts(expr.args[0], env, seen)) is not None:
+            return {("dir", p[:-1]) if len(p) >= 2 else ("parent", p)}
+        return set()
     if isinstance(expr, ast.Name):
-        return expr.id in env and any(_refs_shim_dir(b[0], paths, dirs, b[1], seen | {id(b)}) for b in env[expr.id] if id(b) not in seen)
-    return any(_refs_shim_dir(c, paths, dirs, env, seen) for c in ast.iter_child_nodes(expr))
+        if expr.id not in env: return set()
+        out: _PathProofs = set()
+        for b in env[expr.id]:
+            if id(b) not in seen: out.update(_extract_path_proofs(b[0], b[1], seen | {id(b)}))
+        return out
+    out = set()
+    for c in ast.iter_child_nodes(expr):
+        out.update(_extract_path_proofs(c, env, seen))
+    return out
 
-def _env_path_bindings(node: ast.AST, env: _Env, env_paths: dict[str, list[_Bind]], global_paths: list[_Bind]) -> list[_Bind]:
+def _proofs_from_binds(binds: list[_Bind]) -> _PathProofs:
+    out: _PathProofs = set()
+    for expr, snap in binds: out.update(_extract_path_proofs(expr, snap))
+    return out
+
+def _env_path_proofs(node: ast.AST, env: _Env, env_paths: dict[str, _PathProofs], global_paths: _PathProofs) -> _PathProofs:
     if isinstance(node, ast.Name):
         if node.id in env_paths: return env_paths[node.id]
         if node.id in env:
             b, b_env = env[node.id][-1]
-            return _env_path_bindings(b, b_env, env_paths, global_paths)
-        return []
-    if vals := _dict_path_vals(node): return [(v, env) for v in vals]
-    return list(global_paths) if _is_environ_copy(node) else []
+            return _env_path_proofs(b, b_env, env_paths, global_paths)
+        return set()
+    if vals := _dict_path_vals(node): return _proofs_from_binds([(v, env) for v in vals])
+    return set(global_paths) if _is_environ_copy(node) else set()
 
 def _eval_int_mode(node: ast.AST, env: _Env, scope: _Scope, seen: frozenset[int] = frozenset()) -> int | None:
     if isinstance(node, ast.Constant) and type(node.value) is int: return node.value
@@ -568,8 +587,8 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
     shim_paths: dict[str, set[tuple[str, ...]]] = {}
     exec_paths: set[tuple[str, ...]] = set()
     symlinks: dict[tuple[str, ...], tuple[str, ...]] = {}
-    env_paths: dict[str, list[_Bind]] = {}
-    global_paths: list[_Bind] = []
+    env_paths: dict[str, _PathProofs] = {}
+    global_paths: _PathProofs = set()
     call_stack: set[int] = set()
     fn_scope, fn_helpers = dict(mod_scope), dict(mod_helpers)
     cur_thk: _ThunkEnv = {}
@@ -662,17 +681,17 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
             exec_paths.discard(lparts)
 
     def _snap_fx() -> _Fx:
-        return list(global_paths), {k: list(v) for k, v in env_paths.items()}, {k: set(v) for k, v in shim_paths.items()}, set(exec_paths), dict(symlinks)
+        return set(global_paths), {k: set(v) for k, v in env_paths.items()}, {k: set(v) for k, v in shim_paths.items()}, set(exec_paths), dict(symlinks)
 
     def _restore_fx(st: _Fx) -> None:
         nonlocal global_paths, env_paths, shim_paths, exec_paths, symlinks
-        global_paths, env_paths = list(st[0]), {k: list(v) for k, v in st[1].items()}
+        global_paths, env_paths = set(st[0]), {k: set(v) for k, v in st[1].items()}
         shim_paths, exec_paths, symlinks = {k: set(v) for k, v in st[2].items()}, set(st[3]), dict(st[4])
 
     def _fx_join(a: _Fx, b: _Fx) -> _Fx:
         return (
-            [x for x in a[0] if x in b[0]],
-            {k: [x for x in a[1][k] if x in b[1][k]] for k in set(a[1]) & set(b[1])},
+            a[0] & b[0],
+            {k: a[1][k] & b[1][k] for k in set(a[1]) & set(b[1])},
             {k: a[2][k] & b[2][k] for k in set(a[2]) & set(b[2])},
             a[3] & b[3],
             {k: v for k, v in a[4].items() if b[4].get(k) == v},
@@ -764,12 +783,14 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
                 val = node.args[1] if len(node.args) >= 2 else next((k.value for k in node.keywords if k.arg == "value"), None)
                 if val is not None:
                     keep = len(node.args) >= 3 or any(k.arg == "prepend" and not (isinstance(k.value, ast.Constant) and not k.value.value) for k in node.keywords) or _has_environ_ref(val)
-                    global_paths = [*global_paths, (val, dict(env))] if keep else [(val, dict(env))]
+                    proofs = _extract_path_proofs(val, env)
+                    global_paths = (global_paths | proofs) if keep else proofs
             elif isinstance(node.func, ast.Attribute) and node.func.attr == "update":
                 vals = [(v, dict(env)) for a in node.args for v in _dict_path_vals(a)] + [(k.value, dict(env)) for k in node.keywords if k.arg == "PATH"]
                 if vals:
-                    if _chain(node.func.value) == "os.environ": global_paths = [*global_paths, *vals] if any(_has_environ_ref(v) for v, _ in vals) else vals
-                    elif isinstance(node.func.value, ast.Name): env_paths[node.func.value.id] = vals
+                    proofs = _proofs_from_binds(vals)
+                    if _chain(node.func.value) == "os.environ": global_paths = (global_paths | proofs) if any(_has_environ_ref(v) for v, _ in vals) else proofs
+                    elif isinstance(node.func.value, ast.Name): env_paths[node.func.value.id] = proofs
             elif sym and (sym.startswith("fn:subprocess.") or sym == "fn:os.system"):
                 cmd = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "args"), None)
                 if cmd is not None:
@@ -784,8 +805,8 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
                         exec_dirs = {p[:-1] for p in exec_hits if len(p) >= 2}
                         env_kw = next((k.value for k in node.keywords if k.arg == "env"), None)
                         use_env = env_kw is not None and not (isinstance(env_kw, ast.Constant) and env_kw.value is None)
-                        pbinds = _env_path_bindings(env_kw, env, env_paths, global_paths) if use_env else global_paths  # type: ignore[arg-type]
-                        if not any(_refs_shim_dir(e, exec_hits, exec_dirs, snap) for e, snap in pbinds):
+                        pproofs = _env_path_proofs(env_kw, env, env_paths, global_paths) if use_env else global_paths  # type: ignore[arg-type]
+                        if not any((kind == "dir" and p in exec_dirs) or (kind == "parent" and p in exec_hits) for kind, p in pproofs):
                             return Finding(RuleId.DESTRUCTIVE_UNSHIMMED, Severity.ERROR, path, node.lineno, f"unshimmed destructive command '{hit}'", qname)
             elif sym == "fn:asyncio.run": return run_thunks(atk.get(0, ktk.get("main", [])), "coro")
             elif sym in {"fn:asyncio.gather", "fn:asyncio.wait"}:
@@ -812,17 +833,18 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
     def assign_target(target: ast.AST, value: ast.AST, env: _Env, snap: _Env, scope: _Scope, orig_sc: _Scope, helpers: _Helpers, orig_hlp: _Helpers) -> None:
         nonlocal global_paths
         if isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant) and target.slice.value == "PATH":
+            proofs = _extract_path_proofs(value, snap)
             if _chain(target.value) == "os.environ":
-                global_paths = [*global_paths, (value, snap)] if _has_environ_ref(value) else [(value, snap)]
+                global_paths = (global_paths | proofs) if _has_environ_ref(value) else proofs
             elif isinstance(target.value, ast.Name):
                 keep = any(isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == target.value.id for n in ast.walk(value))
-                env_paths[target.value.id] = [*env_paths.get(target.value.id, []), (value, snap)] if keep else [(value, snap)]
+                env_paths[target.value.id] = (env_paths.get(target.value.id, set()) | proofs) if keep else proofs
             return
         if isinstance(target, ast.Name):
-            if vals := _dict_path_vals(value): env_paths[target.id] = [(v, snap) for v in vals]
-            elif _is_environ_copy(value): env_paths[target.id] = list(global_paths)
+            if vals := _dict_path_vals(value): env_paths[target.id] = _proofs_from_binds([(v, snap) for v in vals])
+            elif _is_environ_copy(value): env_paths[target.id] = set(global_paths)
             elif isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr == "copy" and isinstance(value.func.value, ast.Name) and value.func.value.id in env_paths:
-                env_paths[target.id] = list(env_paths[value.func.value.id])
+                env_paths[target.id] = set(env_paths[value.func.value.id])
             else: env_paths.pop(target.id, None)
         _drop(target, scope, helpers)
         _bind_scope(scope, target, value, orig_sc)
@@ -862,7 +884,7 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
                 if bad := scan_expr(s.value, env, scope, helpers): return bad, True
                 _drop(s.target, scope, helpers)
             elif isinstance(s, (ast.With, ast.AsyncWith)):
-                saved, is_async, exit_thk = list(global_paths), isinstance(s, ast.AsyncWith), []
+                saved, is_async, exit_thk = set(global_paths), isinstance(s, ast.AsyncWith), []
                 want_kind = "acm" if is_async else "cm"
                 for item in s.items:
                     items: list[_Thunk] = []
@@ -870,8 +892,8 @@ def _check_destructive(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, p
                     c = item.context_expr
                     if isinstance(c, ast.Call) and (_chain(c.func) or "").endswith("patch.dict") and len(c.args) >= 2 and _is_environ_target(c.args[0]):
                         vals = [(v, dict(env)) for v in _dict_path_vals(c.args[1])] + [(k.value, dict(env)) for k in c.keywords if k.arg == "PATH"]
-                        if vals: global_paths = vals
-                        elif any(k.arg == "clear" and isinstance(k.value, ast.Constant) and k.value.value for k in c.keywords): global_paths = []
+                        if vals: global_paths = _proofs_from_binds(vals)
+                        elif any(k.arg == "clear" and isinstance(k.value, ast.Constant) and k.value.value for k in c.keywords): global_paths = set()
                     if bad := run_thunks(items, want_kind, "enter"): return bad, True
                     exit_thk.extend(t for t in items if t.kind == want_kind)
                     if isinstance(h := _resolve_hlp(c, helpers, cur_ctx), _InstRef) and (m := _bind_method(h, "__aenter__" if is_async else "__enter__")):

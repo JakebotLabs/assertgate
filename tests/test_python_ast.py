@@ -348,6 +348,29 @@ def test_helper_early_return_control_flow() -> None:  # theater: allow - AST sca
     for src in clean_cases:
         assert scan_python_theater("tests/test_ret.py", src) == []
 
+def test_path_proof_join_normalizes_resolved_paths() -> None:  # theater: allow - AST scanner test passes source strings, never runs subprocess
+    shim_fn = "def _shim(d, monkeypatch):\n    s = d / 'systemctl'\n    s.write_text('#!/bin/sh\\n')\n    s.chmod(0o755)\n    monkeypatch.setenv('PATH', str(d))\n"
+    clean_cases = [
+        f"import subprocess\n{shim_fn}def _wire(d, monkeypatch, ready):\n    if ready:\n        _shim(d, monkeypatch)\n        return\n    _shim(d, monkeypatch)\ndef test_ret_and_fall(tmp_path, monkeypatch, ready):\n    _wire(tmp_path, monkeypatch, ready)\n    subprocess.run(['systemctl', 'status'])\n",
+        f"import subprocess\n{shim_fn}def _wire(d, monkeypatch):\n    try:\n        _shim(d, monkeypatch)\n    except RuntimeError:\n        _shim(d, monkeypatch)\ndef test_try_except(tmp_path, monkeypatch):\n    _wire(tmp_path, monkeypatch)\n    subprocess.run(['systemctl', 'status'])\n",
+        "import os, subprocess\ndef test_spellings(tmp_path, monkeypatch, c):\n    s = tmp_path / 'systemctl'; s.write_text('#!/bin/sh\\n'); s.chmod(0o755)\n    if c:\n        monkeypatch.setenv('PATH', f\"{tmp_path}:{os.environ['PATH']}\")\n    else:\n        monkeypatch.setenv('PATH', str(s.parent))\n    subprocess.run(['systemctl', 'status'])\n",
+        "import os, subprocess\ndef test_dirname_env(tmp_path, c):\n    s = tmp_path / 'systemctl'; s.write_text('#!/bin/sh\\n'); s.chmod(0o755)\n    env = os.environ.copy()\n    if c:\n        env['PATH'] = str(tmp_path)\n    else:\n        env['PATH'] = os.path.dirname(s)\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        f"import subprocess\n{shim_fn}def test_extra_dir(tmp_path, monkeypatch, ready):\n    if ready:\n        _shim(tmp_path, monkeypatch)\n    else:\n        _shim(tmp_path, monkeypatch)\n        monkeypatch.setenv('PATH', f\"{{tmp_path / 'extra'}}:{{tmp_path}}\")\n    subprocess.run(['systemctl', 'status'])\n",
+        "import subprocess\ndef test_rebind_after_env_ok(tmp_path, other):\n    d = tmp_path\n    s = d / 'systemctl'; s.write_text('#!/bin/sh\\n'); s.chmod(0o755)\n    env = {'PATH': str(d)}\n    d = other\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+    ]
+    bad_cases = [
+        f"import subprocess\n{shim_fn}def _wire(d, other, monkeypatch, ready):\n    if ready:\n        _shim(d, monkeypatch)\n        return\n    _shim(other, monkeypatch)\ndef test_diff_helper(tmp_path, other, monkeypatch, ready):\n    _wire(tmp_path, other, monkeypatch, ready)\n    subprocess.run(['systemctl', 'status'])\n",
+        f"import subprocess\n{shim_fn}def _wire(d, other, monkeypatch):\n    try:\n        _shim(d, monkeypatch)\n    except RuntimeError:\n        monkeypatch.setenv('PATH', str(other))\ndef test_try_other(tmp_path, other, monkeypatch):\n    _wire(tmp_path, other, monkeypatch)\n    subprocess.run(['systemctl', 'status'])\n",
+        "import subprocess\ndef test_multidir_no_leak(tmp_path, monkeypatch, c):\n    d1, d2, d3 = tmp_path / 'a', tmp_path / 'b', tmp_path / 'c'\n    s = d2 / 'systemctl'; s.write_text('#!/bin/sh\\n'); s.chmod(0o755)\n    if c:\n        monkeypatch.setenv('PATH', f'{d1}:{d2}')\n    else:\n        monkeypatch.setenv('PATH', f'{d1}:{d3}')\n    subprocess.run(['systemctl', 'status'])\n",
+        "import subprocess\ndef test_triple_no_leak(tmp_path, monkeypatch, c1, c2):\n    d1, d2, d3 = tmp_path / 'a', tmp_path / 'b', tmp_path / 'c'\n    s = d2 / 'systemctl'; s.write_text('#!/bin/sh\\n'); s.chmod(0o755)\n    if c1:\n        monkeypatch.setenv('PATH', f'{d1}:{d2}')\n    else:\n        monkeypatch.setenv('PATH', f'{d1}:{d3}')\n    if c2:\n        monkeypatch.setenv('PATH', f'{d2}:{d3}')\n    subprocess.run(['systemctl', 'status'])\n",
+        "import subprocess\ndef test_rebind_before_env_bad(tmp_path, other):\n    d = tmp_path\n    s = d / 'systemctl'; s.write_text('#!/bin/sh\\n'); s.chmod(0o755)\n    d = other\n    env = {'PATH': str(d)}\n    subprocess.run(['systemctl', 'status'], env=env)\n",
+        "import os, subprocess\nfrom pathlib import Path\ndef test_environ_path_literal_bad(monkeypatch):\n    s = Path('PATH') / 'systemctl'; s.write_text('#!/bin/sh\\n'); s.chmod(0o755)\n    monkeypatch.setenv('PATH', os.environ['PATH'])\n    subprocess.run(['systemctl', 'status'])\n",
+    ]
+    for src in clean_cases:
+        assert scan_python_theater("tests/test_join.py", src) == []
+    for src in bad_cases:
+        assert _rules(scan_python_theater("tests/test_join.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}
+
 def test_syntax_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"):
         scan_python_theater("tests/broken.py", "def broken(:\n")
