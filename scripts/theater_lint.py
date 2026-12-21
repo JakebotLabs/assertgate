@@ -276,6 +276,52 @@ def _merge_imports(left: dict[str, str], right: dict[str, str]) -> dict[str, str
     return out
 
 
+def _expr_import_kind(expr: ast.AST, imports: dict[str, str]) -> str:
+    chain = _attr_chain(expr)
+    if not chain:
+        return "other"
+    parts = chain.split(".")
+    if len(parts) == 1:
+        kind = imports.get(parts[0])
+        if kind in {"module", "func"}:
+            return kind
+        return "module" if parts[0] == "subprocess" and kind is None else "other"
+    if len(parts) == 2 and parts[1] in SUBPROCESS_FUNCS:
+        kind = imports.get(parts[0])
+        if kind == "module" or (parts[0] == "subprocess" and kind is None):
+            return "func"
+    return "other"
+
+
+def _apply_shadow(
+    imports: dict[str, str],
+    target: ast.AST,
+    value: ast.AST | None,
+    orig_imports: dict[str, str],
+) -> None:
+    if isinstance(target, ast.Name):
+        imports[target.id] = _expr_import_kind(value, orig_imports) if value is not None else "other"
+    elif isinstance(target, ast.Starred):
+        _apply_shadow(imports, target.value, None, orig_imports)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
+            for t_elt, v_elt in zip(target.elts, value.elts):
+                _apply_shadow(imports, t_elt, v_elt, orig_imports)
+        else:
+            for t_elt in target.elts:
+                _apply_shadow(imports, t_elt, None, orig_imports)
+
+
+def _shadow_imports(
+    imports: dict[str, str],
+    target: ast.AST,
+    value: ast.AST | None = None,
+) -> dict[str, str]:
+    out = dict(imports)
+    _apply_shadow(out, target, value, imports)
+    return out
+
+
 def _collect_module_imports(stmts: list[ast.stmt], base: dict[str, str]) -> dict[str, str]:
     cur = dict(base)
     for stmt in stmts:
@@ -283,19 +329,43 @@ def _collect_module_imports(stmts: list[ast.stmt], base: dict[str, str]) -> dict
             _apply_import(stmt, cur)
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             cur[stmt.name] = "other"
+        elif isinstance(stmt, ast.Assign):
+            orig = cur
+            nxt = dict(orig)
+            for target in stmt.targets:
+                _apply_shadow(nxt, target, stmt.value, orig)
+            cur = nxt
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            cur = _shadow_imports(cur, stmt.target, stmt.value)
+        elif isinstance(stmt, ast.AugAssign):
+            cur = _shadow_imports(cur, stmt.target)
+        elif isinstance(stmt, ast.Delete):
+            orig = cur
+            nxt = dict(orig)
+            for target in stmt.targets:
+                _apply_shadow(nxt, target, None, orig)
+            cur = nxt
         elif isinstance(stmt, ast.If):
             cur = _merge_imports(_collect_module_imports(stmt.body, cur), _collect_module_imports(stmt.orelse, cur))
         elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
-            body_imp = _collect_module_imports(stmt.body, cur)
+            body_base = _shadow_imports(cur, stmt.target) if isinstance(stmt, (ast.For, ast.AsyncFor)) else cur
+            body_imp = _collect_module_imports(stmt.body, body_base)
             else_imp = _collect_module_imports(stmt.orelse, _merge_imports(cur, body_imp))
             cur = _merge_imports(cur, _merge_imports(body_imp, else_imp))
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-            cur = _collect_module_imports(stmt.body, cur)
+            with_base = cur
+            for item in stmt.items:
+                if item.optional_vars is not None:
+                    with_base = _shadow_imports(with_base, item.optional_vars)
+            cur = _collect_module_imports(stmt.body, with_base)
         elif isinstance(stmt, ast.Try):
             body_imp = _collect_module_imports(stmt.body, cur)
             merged = _merge_imports(cur, body_imp)
             for handler in stmt.handlers:
-                merged = _merge_imports(merged, _collect_module_imports(handler.body, merged))
+                h_base = dict(merged)
+                if handler.name:
+                    h_base[handler.name] = "other"
+                merged = _merge_imports(merged, _collect_module_imports(handler.body, h_base))
             merged = _merge_imports(merged, _collect_module_imports(stmt.orelse, body_imp))
             cur = _collect_module_imports(stmt.finalbody, merged)
     return cur
@@ -346,18 +416,36 @@ def _collect_calls_in_stmts(
             cur_imports[stmt.name] = "other"
         elif isinstance(stmt, ast.Assign):
             snap = dict(cur)
-            visit_expr(stmt.value, snap, dict(cur_imports))
+            orig_imp = cur_imports
+            visit_expr(stmt.value, snap, dict(orig_imp))
+            new_imp = dict(orig_imp)
             for target in stmt.targets:
                 _bind_target(cur, target, stmt.value, _span(stmt), snap)
+                _apply_shadow(new_imp, target, stmt.value, orig_imp)
+            cur_imports = new_imp
         elif isinstance(stmt, ast.AnnAssign):
             snap = dict(cur)
             visit_expr(stmt.value, snap, dict(cur_imports))
             if stmt.value is not None:
                 _bind_target(cur, stmt.target, stmt.value, _span(stmt), snap)
-        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.op, ast.Add) and isinstance(stmt.target, ast.Name):
+                cur_imports = _shadow_imports(cur_imports, stmt.target, stmt.value)
+        elif isinstance(stmt, ast.AugAssign):
             snap = dict(cur)
-            visit_expr(stmt.value, snap, dict(cur_imports))
-            cur[stmt.target.id] = [*cur.get(stmt.target.id, []), _Binding(stmt.value, snap, _span(stmt))]
+            imp_snap = dict(cur_imports)
+            visit_expr(stmt.target, snap, imp_snap)
+            visit_expr(stmt.value, snap, imp_snap)
+            if isinstance(stmt.op, ast.Add) and isinstance(stmt.target, ast.Name):
+                cur[stmt.target.id] = [*cur.get(stmt.target.id, []), _Binding(stmt.value, snap, _span(stmt))]
+            cur_imports = _shadow_imports(cur_imports, stmt.target)
+        elif isinstance(stmt, ast.Delete):
+            snap = dict(cur)
+            orig_imp = cur_imports
+            imp_snap = dict(orig_imp)
+            new_imp = dict(orig_imp)
+            for target in stmt.targets:
+                visit_expr(target, snap, imp_snap)
+                _apply_shadow(new_imp, target, None, orig_imp)
+            cur_imports = new_imp
         elif isinstance(stmt, ast.If):
             visit_expr(stmt.test, dict(cur), dict(cur_imports))
             body_env, body_imp = _collect_calls_in_stmts(stmt.body, cur, cur_imports, out)
@@ -366,7 +454,8 @@ def _collect_calls_in_stmts(
             cur_imports = _merge_imports(body_imp, else_imp)
         elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
             visit_expr(stmt.test if isinstance(stmt, ast.While) else stmt.iter, dict(cur), dict(cur_imports))
-            body_env, body_imp = _collect_calls_in_stmts(stmt.body, cur, cur_imports, out)
+            body_start_imp = _shadow_imports(cur_imports, stmt.target) if isinstance(stmt, (ast.For, ast.AsyncFor)) else cur_imports
+            body_env, body_imp = _collect_calls_in_stmts(stmt.body, cur, body_start_imp, out)
             else_env, else_imp = _collect_calls_in_stmts(
                 stmt.orelse, _merge_env(cur, body_env), _merge_imports(cur_imports, body_imp), out
             )
@@ -375,13 +464,18 @@ def _collect_calls_in_stmts(
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             for item in stmt.items:
                 visit_expr(item.context_expr, dict(cur), dict(cur_imports))
+                if item.optional_vars is not None:
+                    cur_imports = _shadow_imports(cur_imports, item.optional_vars)
             cur, cur_imports = _collect_calls_in_stmts(stmt.body, cur, cur_imports, out)
         elif isinstance(stmt, ast.Try):
             body_env, body_imp = _collect_calls_in_stmts(stmt.body, cur, cur_imports, out)
             merged = _merge_env(cur, body_env)
             merged_imp = _merge_imports(cur_imports, body_imp)
             for handler in stmt.handlers:
-                h_env, h_imp = _collect_calls_in_stmts(handler.body, merged, merged_imp, out)
+                h_start_imp = dict(merged_imp)
+                if handler.name:
+                    h_start_imp[handler.name] = "other"
+                h_env, h_imp = _collect_calls_in_stmts(handler.body, merged, h_start_imp, out)
                 merged = _merge_env(merged, h_env)
                 merged_imp = _merge_imports(merged_imp, h_imp)
             else_env, else_imp = _collect_calls_in_stmts(stmt.orelse, body_env, body_imp, out)

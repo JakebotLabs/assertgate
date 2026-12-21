@@ -356,6 +356,123 @@ def test_class_c_subprocess_import_forms(tmp_path: Path, capsys: pytest.CaptureF
     assert "class_C_destructive_unshimmed] test_star_check_call" in out.out
 
 
+def test_class_c_subprocess_assignment_shadowing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    sample = tmp_path / "test_shadowing.py"
+    sample.write_text(
+        "import subprocess\n"
+        "import subprocess as sp\n"
+        "from subprocess import run\n"
+        "def _helper():\n"
+        "    return run(['systemctl', 'restart', 'demo'])\n"
+        "def test_shadow_run_safe(fake_run):\n"
+        "    run = fake_run\n"
+        "    assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_shadow_sp_safe(fake_mod):\n"
+        "    sp = fake_mod\n"
+        "    assert sp.run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_shadow_subprocess_safe(fake_mod):\n"
+        "    subprocess = fake_mod\n"
+        "    assert subprocess.run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_shadow_annassign_unpack_and_blocks(fake_run, runners, ctx):\n"
+        "    run: object = fake_run\n"
+        "    assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "    sp, _other = fake_run, 1\n"
+        "    assert sp.run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "    for run in runners:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "    with ctx() as run:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "    try:\n"
+        "        pass\n"
+        "    except Exception as run:\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_shadow_both_branches_safe(flag, fake_a, fake_b):\n"
+        "    if flag:\n"
+        "        run = fake_a\n"
+        "    else:\n"
+        "        run = fake_b\n"
+        "    assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_shadow_in_if_body_only_safe(flag, fake_run):\n"
+        "    if flag:\n"
+        "        run = fake_run\n"
+        "        assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "    assert True\n"
+        "def test_shadow_del_and_augassign_safe():\n"
+        "    del run\n"
+        "    assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "    sp += 1\n"
+        "    assert sp.run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_shadow_local_does_not_hide_helper(fake_run):\n"
+        "    run = fake_run\n"
+        "    assert _helper().returncode == 0\n"
+        "def test_rhs_before_shadow_still_flags():\n"
+        "    run = run(['systemctl', 'restart', 'demo'])\n"
+        "    assert run.returncode == 0\n"
+        "def test_conditional_shadow_still_flags(flag, fake_run):\n"
+        "    if flag:\n"
+        "        run = fake_run\n"
+        "    assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_rebind_to_subprocess_still_flags():\n"
+        "    run = subprocess.run\n"
+        "    assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "    sp = sp\n"
+        "    assert sp.run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_reimport_after_shadow_still_flags(fake_run):\n"
+        "    run = fake_run\n"
+        "    from subprocess import run\n"
+        "    assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_bare_annotation_and_attr_assign_still_flag(obj, d):\n"
+        "    run: object\n"
+        "    obj.run = lambda cmd: None\n"
+        "    d[run] = 1\n"
+        "    assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_alias_saved_before_shadow_still_flags(fake_run):\n"
+        "    saved = run\n"
+        "    run = fake_run\n"
+        "    assert saved(['systemctl', 'restart', 'demo']).returncode == 0\n",
+        encoding="utf-8",
+    )
+    rc = _LINT.main([str(sample)])
+    out = capsys.readouterr()
+    assert rc == 1
+    for safe_fn in (
+        "test_shadow_run_safe",
+        "test_shadow_sp_safe",
+        "test_shadow_subprocess_safe",
+        "test_shadow_annassign_unpack_and_blocks",
+        "test_shadow_both_branches_safe",
+        "test_shadow_in_if_body_only_safe",
+        "test_shadow_del_and_augassign_safe",
+    ):
+        assert safe_fn not in out.out
+    for bad_fn in (
+        "test_shadow_local_does_not_hide_helper",
+        "test_rhs_before_shadow_still_flags",
+        "test_conditional_shadow_still_flags",
+        "test_rebind_to_subprocess_still_flags",
+        "test_reimport_after_shadow_still_flags",
+        "test_bare_annotation_and_attr_assign_still_flag",
+        "test_alias_saved_before_shadow_still_flags",
+    ):
+        assert f"class_C_destructive_unshimmed] {bad_fn}" in out.out
+
+    mod_shadow = tmp_path / "test_mod_shadow.py"
+    mod_shadow.write_text(
+        "from subprocess import run\n"
+        "import subprocess as sp\n"
+        "run = lambda cmd: type('R', (), {'returncode': 0})()\n"
+        "sp = object()\n"
+        "def test_module_level_shadow_safe():\n"
+        "    assert run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "    assert sp.run(['systemctl', 'restart', 'demo']).returncode == 0\n",
+        encoding="utf-8",
+    )
+    rc = _LINT.main([str(mod_shadow)])
+    out = capsys.readouterr()
+    assert rc == 0
+    assert out.out == ""
+
+
 def test_parse_error_and_missing_path_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     broken = tmp_path / "test_broken.py"
     broken.write_text("def test_bad(:\n    pass\n", encoding="utf-8")
