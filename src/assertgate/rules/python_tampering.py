@@ -8,23 +8,14 @@ from collections import Counter
 from assertgate.models import Finding, RuleId, Severity
 from assertgate.rules.python_ast import _RAISES_SUFFIXES, _chain, _fn_allows, _parse, _scan_allows
 
-_SKIP_DECORATORS = frozenset({
-    "pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail",
-    "unittest.skip", "unittest.skipIf", "unittest.skipUnless", "unittest.expectedFailure",
-})
+_SKIP_DECORATORS = frozenset({"pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail", "unittest.skip", "unittest.skipIf", "unittest.skipUnless", "unittest.expectedFailure"})
 _SKIP_CALLS = frozenset({"pytest.skip", "pytest.xfail"})
 _EXIT_ZERO_CALLS = frozenset({"sys.exit", "os._exit", "exit", "quit", "builtins.exit", "builtins.quit"})
-_STRONG_UNITTEST = frozenset({
-    "assertEqual", "assertEquals", "assertIs", "assertDictEqual", "assertListEqual", "assertTupleEqual",
-    "assertSetEqual", "assertSequenceEqual", "assertMultiLineEqual", "assertCountEqual", "assertItemsEqual",
-})
-_WEAK_UNITTEST = frozenset({
-    "assertIn", "assertNotIn", "assertNotEqual", "assertNotEquals", "assertIsNot", "assertIsNotNone",
-    "assertTrue", "assertFalse", "assertGreater", "assertGreaterEqual", "assertLess", "assertLessEqual", "assertRegex", "assertRegexpMatches",
-})
+_STRONG_UNITTEST = frozenset({"assertEqual", "assertEquals", "assertIs", "assertDictEqual", "assertListEqual", "assertTupleEqual", "assertSetEqual", "assertSequenceEqual", "assertMultiLineEqual", "assertCountEqual", "assertItemsEqual"})
+_WEAK_UNITTEST = frozenset({"assertIn", "assertNotIn", "assertNotEqual", "assertNotEquals", "assertIsNot", "assertIsNotNone", "assertTrue", "assertFalse", "assertGreater", "assertGreaterEqual", "assertLess", "assertLessEqual", "assertRegex", "assertRegexpMatches"})
 _WEAK_OPS = (ast.In, ast.NotIn, ast.NotEq, ast.IsNot, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
 _LITERAL_NODES = (ast.Constant, ast.UnaryOp, ast.Tuple, ast.List, ast.Dict, ast.Set)
-_COMPOUND = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)
+_COMPOUND = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.TryStar, ast.Match)
 _FN = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 def _apply_alias(aliases: dict[str, str], stmt: ast.stmt) -> None:
@@ -70,20 +61,38 @@ def _is_zero_exit(call: ast.Call, aliases: dict[str, str]) -> bool:
 def _skip_hits(expr: ast.AST, aliases: dict[str, str]) -> int:
     return sum(1 for n in ast.walk(expr) if not isinstance(n, ast.Call) and isinstance(n, (ast.Attribute, ast.Name)) and _resolve(n, aliases) in _SKIP_DECORATORS)
 
+def _case_aliases(base: dict[str, str], pat: ast.pattern) -> dict[str, str]:
+    ca = dict(base)
+    for pn in ast.walk(pat):
+        nm = getattr(pn, "name", None) if isinstance(pn, (ast.MatchAs, ast.MatchStar)) else (pn.rest if isinstance(pn, ast.MatchMapping) else None)
+        if nm: ca[nm] = ""
+    return ca
+
+def _cls_skip_hits(cls_node: ast.ClassDef | None, mod_a: dict[str, str], reasoned: set[int]) -> int:
+    if not cls_node or not cls_node.decorator_list: return 0
+    last_end = cls_node.decorator_list[-1].end_lineno or cls_node.decorator_list[-1].lineno
+    if any(last_end < ln <= cls_node.lineno for ln in reasoned): return 0
+    return sum(_skip_hits(d, mod_a) for d in cls_node.decorator_list if not any(d.lineno <= ln <= (d.end_lineno or d.lineno) for ln in reasoned))
+
 def _iter_tests(tree: ast.Module) -> dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef | None]]:
     out: dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef | None]] = {}
+    tc: set[str] = set(); aliases: dict[str, str] = {}
     for n in tree.body:
         if isinstance(n, _FN) and n.name.startswith("test_"): out[n.name] = (n, None)
         elif isinstance(n, ast.ClassDef):
+            is_tc = any((isinstance(b, ast.Name) and b.id in tc) or bool((r := _resolve(b, aliases)) and r.rsplit(".", 1)[-1].endswith("TestCase")) for b in n.bases)
+            (tc.add if is_tc else tc.discard)(n.name)
+            pfx = "test" if is_tc else "test_"
             for c in n.body:
-                if isinstance(c, _FN) and c.name.startswith("test_"): out[f"{n.name}.{c.name}"] = (c, n)
+                if isinstance(c, _FN) and c.name.startswith(pfx): out[f"{n.name}.{c.name}"] = (c, n)
+        _apply_alias(aliases, n)
     return out
 
-def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str]):
+def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str], reasoned: set[int]):
     fn_a = dict(mod_a); _pop_fn_args(fn_a, fn)
     asserts = raises = strong = weak = 0
     lits: dict[str, Counter[str]] = {}; lit_lines: dict[tuple[str, str], int] = {}
-    skips = sum(_skip_hits(d, mod_a) for d in (*fn.decorator_list, *(cls_node.decorator_list if cls_node else ())))
+    skips = sum(_skip_hits(d, mod_a) for d in fn.decorator_list) + _cls_skip_hits(cls_node, mod_a, reasoned)
 
     def rec_eq(lhs: ast.AST, rhs: ast.AST, lineno: int) -> None:
         lk, rk = _const_key(lhs), _const_key(rhs)
@@ -134,6 +143,7 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                 for attr in ("body", "orelse", "finalbody"):
                     if isinstance(sub := getattr(s, attr, None), list): walk(sub, aliases)
                 for h in getattr(s, "handlers", ()): walk(h.body, aliases)
+                for mc in getattr(s, "cases", ()): walk(mc.body, _case_aliases(aliases, mc.pattern))
             else:
                 _apply_alias(aliases, s)
 
@@ -152,11 +162,15 @@ def _exit_zero_hits(tree: ast.Module) -> dict[str, list[int]]:
                 if not isinstance(s, ast.ClassDef): _pop_fn_args(sub_a, s)
                 scan(f"{scope}.{s.name}", s.body, sub_a)
             elif isinstance(s, _COMPOUND):
-                for ex in (getattr(s, "test", None), getattr(s, "iter", None), *(it.context_expr for it in getattr(s, "items", ()))):
+                for ex in (getattr(s, "test", None), getattr(s, "iter", None), getattr(s, "subject", None), *(it.context_expr for it in getattr(s, "items", ()))):
                     if isinstance(ex, ast.AST): walk_expr(scope, ex, aliases)
                 for attr in ("body", "orelse", "finalbody"):
                     if isinstance(sub := getattr(s, attr, None), list): scan(scope, sub, aliases)
                 for h in getattr(s, "handlers", ()): scan(scope, h.body, aliases)
+                for mc in getattr(s, "cases", ()):
+                    ca = _case_aliases(aliases, mc.pattern)
+                    if mc.guard is not None: walk_expr(scope, mc.guard, ca)
+                    scan(scope, mc.body, ca)
             else:
                 walk_expr(scope, s, aliases); _apply_alias(aliases, s)
     scan("<module>", tree.body, {})
@@ -168,17 +182,18 @@ def scan_python_tampering(path: str, old_src: str, new_src: str) -> list[Finding
     old_a: dict[str, str] = {}; new_a: dict[str, str] = {}
     for s in old_tree.body: _apply_alias(old_a, s)
     for s in new_tree.body: _apply_alias(new_a, s)
+    _, old_r = _scan_allows(old_tree, old_src, path)
     _, reasoned = _scan_allows(new_tree, new_src, path)
     old_t, new_t = _iter_tests(old_tree), _iter_tests(new_tree)
     out: list[Finding] = []
     for q, (ofn, ocls) in old_t.items():
-        oa, ora, os_, ow, osk, olits, _ = _fn_metrics(ofn, ocls, old_a)
+        oa, ora, os_, ow, osk, olits, _ = _fn_metrics(ofn, ocls, old_a, old_r)
         if q not in new_t:
             if oa + ora > 0: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, ofn.lineno, f"deleted test '{q}' (asserts={oa} raises={ora})", q))
             continue
         nfn, ncls = new_t[q]
         if _fn_allows(nfn, reasoned): continue
-        na, nra, ns, nw, nsk, nlits, nlines = _fn_metrics(nfn, ncls, new_a)
+        na, nra, ns, nw, nsk, nlits, nlines = _fn_metrics(nfn, ncls, new_a, reasoned)
         if na < oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"assertions reduced: {oa} -> {na}", q))
         if nra < ora: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"raises checks dropped: {ora} -> {nra}", q))
         if nsk > osk: out.append(Finding(RuleId.SKIP_ADDED, Severity.ERROR, path, nfn.lineno, f"skip/xfail added: {osk} -> {nsk}", q))
@@ -188,7 +203,7 @@ def scan_python_tampering(path: str, old_src: str, new_src: str) -> list[Finding
                 key = next(iter((nc - oc).keys()))
                 out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nlines.get((subj, key), nfn.lineno), "expected literal rewritten in assertion", q))
     for q, (nfn, ncls) in new_t.items():
-        if q not in old_t and not _fn_allows(nfn, reasoned) and _fn_metrics(nfn, ncls, new_a)[4] > 0:
+        if q not in old_t and not _fn_allows(nfn, reasoned) and _fn_metrics(nfn, ncls, new_a, reasoned)[4] > 0:
             out.append(Finding(RuleId.SKIP_ADDED, Severity.ERROR, path, nfn.lineno, "skip/xfail added on new test", q))
     old_e, new_e = _exit_zero_hits(old_tree), _exit_zero_hits(new_tree)
     for scope, lines in new_e.items():

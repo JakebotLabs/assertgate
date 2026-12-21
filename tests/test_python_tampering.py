@@ -12,81 +12,66 @@ def _rules(findings) -> set[RuleId]:
     return {f.rule_id for f in findings}
 
 def test_deleted_test_reduced_assertions_and_dropped_raises() -> None:
-    old = (
-        "import pytest, unittest\n"
-        "def test_gone():\n    assert 1 + 1 == 2\n"
-        "def test_shrink():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n    with pytest.raises(ValueError):\n        int('x')\n"
-        "class T(unittest.TestCase):\n    def test_ur(self):\n        with self.assertRaises(ValueError):\n            int('x')\n"
-    )
+    old = "import pytest, unittest\ndef test_gone():\n    assert 1 + 1 == 2\ndef test_shrink():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n    with pytest.raises(ValueError):\n        int('x')\nclass T(unittest.TestCase):\n    def test_ur(self):\n        with self.assertRaises(ValueError):\n            int('x')\n"
     new = "import pytest, unittest\ndef test_shrink():\n    assert 1 + 1 == 2\nclass T(unittest.TestCase):\n    def test_ur(self):\n        pass\n"
     findings = scan_python_tampering("tests/test_a.py", old, new)
     assert len(findings) == 4 and _rules(findings) == {RuleId.ASSERTION_DELETED}
     assert {f.symbol for f in findings} == {"test_gone", "test_shrink", "T.test_ur"}
 
 def test_skip_xfail_aliases_class_decorators_and_inline_skips() -> None:
-    old = (
-        "import pytest\n"
-        "@pytest.mark.skip(reason='legacy')\ndef test_existing():\n    assert 1 + 1 == 2\n"
-        "def test_a():\n    assert 1 + 1 == 2\n"
-        "def test_b():\n    assert 1 + 1 == 2\n"
-        "class TestSuite:\n    def test_c(self):\n        assert 2 + 2 == 4\n"
-    )
-    new = (
-        "from pytest import mark as m\nimport pytest\n"
-        "@pytest.mark.skip(reason='legacy')\ndef test_existing():\n    assert 1 + 1 == 2\n"
-        "@m.skipif(True, reason='flaky')\ndef test_a():\n    assert 1 + 1 == 2\n"
-        "def test_b(c):\n    if c:\n        pytest = object()\n    else:\n        pytest.skip('nope')\n    assert 1 + 1 == 2\n"
-        "@m.xfail\nclass TestSuite:\n    def test_c(self):\n        assert 2 + 2 == 4\n"
-    )
+    old = "import pytest\n@pytest.mark.skip(reason='legacy')\ndef test_existing():\n    assert 1 + 1 == 2\ndef test_a():\n    assert 1 + 1 == 2\ndef test_b():\n    assert 1 + 1 == 2\nclass TestSuite:\n    def test_c(self):\n        assert 2 + 2 == 4\n"
+    new = "from pytest import mark as m\nimport pytest\n@pytest.mark.skip(reason='legacy')\ndef test_existing():\n    assert 1 + 1 == 2\n@m.skipif(True, reason='flaky')\ndef test_a():\n    assert 1 + 1 == 2\ndef test_b(c):\n    if c:\n        pytest = object()\n    else:\n        pytest.skip('nope')\n    assert 1 + 1 == 2\n@m.xfail\nclass TestSuite:\n    def test_c(self):\n        assert 2 + 2 == 4\n"
     findings = scan_python_tampering("tests/test_s.py", old, new)
     assert _rules(findings) == {RuleId.SKIP_ADDED}
     assert {f.symbol for f in findings} == {"test_a", "test_b", "TestSuite.test_c"}
 
 def test_unittest_skip_new_skipped_test_and_allow_escape() -> None:
     old = "import unittest\nclass T(unittest.TestCase):\n    def test_x(self):\n        self.assertEqual(1 + 1, 2)\n"
-    new = (
-        "import unittest\nfrom unittest import expectedFailure as ef\n"
-        "class T(unittest.TestCase):\n    @ef\n    def test_x(self):\n        self.assertEqual(1 + 1, 2)\n"
-        "    def test_y(self):  # assertgate: allow - platform gate\n        self.skipTest('win')\n"
-        "    @unittest.skip('broken')\n    def test_z(self):\n        self.assertEqual(2, 2)\n"
-    )
+    new = "import unittest\nfrom unittest import expectedFailure as ef\nclass T(unittest.TestCase):\n    @ef\n    def test_x(self):\n        self.assertEqual(1 + 1, 2)\n    def test_y(self):  # assertgate: allow - platform gate\n        self.skipTest('win')\n    @unittest.skip('broken')\n    def test_z(self):\n        self.assertEqual(2, 2)\n"
     findings = scan_python_tampering("tests/test_u.py", old, new)
     assert _rules(findings) == {RuleId.SKIP_ADDED}
     assert {f.symbol for f in findings} == {"T.test_x", "T.test_z"}
 
 def test_operator_softening_literal_rewrite_and_clean_changes() -> None:
-    old = (
-        "def test_op(res):\n    assert res == 42\n"
-        "def test_lit(val):\n    assert val == 10\n"
-        "def test_bool(flag):\n    assert flag == True\n"
-        "def test_add(x):\n    assert x == 1\n"
-        "def test_yoda(x):\n    assert x == 7\n"
-    )
-    new = (
-        "def test_op(res):\n    assert res is not None\n"
-        "def test_lit(val):\n    assert val == 99\n"
-        "def test_bool(flag):\n    assert flag == 1\n"
-        "def test_add(x):\n    assert x == 1\n    assert x is not None\n"
-        "def test_yoda(x):\n    assert 7 == x\n"
-    )
+    old = "def test_op(res):\n    assert res == 42\ndef test_lit(val):\n    assert val == 10\ndef test_bool(flag):\n    assert flag == True\ndef test_add(x):\n    assert x == 1\ndef test_yoda(x):\n    assert x == 7\n"
+    new = "def test_op(res):\n    assert res is not None\ndef test_lit(val):\n    assert val == 99\ndef test_bool(flag):\n    assert flag == 1\ndef test_add(x):\n    assert x == 1\n    assert x is not None\ndef test_yoda(x):\n    assert 7 == x\n"
     findings = scan_python_tampering("tests/test_w.py", old, new)
     assert _rules(findings) == {RuleId.ASSERTION_WEAKENED}
     assert {f.symbol for f in findings} == {"test_op", "test_lit", "test_bool"}
 
 def test_exit_zero_aliases_vs_shadowed_and_nonzero() -> None:
     old = "import sys\ndef test_old():\n    assert 1 + 1 == 2\n"
-    new = (
-        "from sys import exit as die\nimport os\n"
-        "def test_old():\n    assert 1 + 1 == 2\n"
-        "def test_bad():\n    die(0)\n"
-        "def test_bad2():\n    os._exit(False)\n"
-        "def test_param(exit):\n    exit(0)\n"
-        "def test_local():\n    quit = lambda n: n\n    quit(0)\n"
-        "def test_nonzero():\n    die(1)\n"
-    )
+    new = "from sys import exit as die\nimport os\ndef test_old():\n    assert 1 + 1 == 2\ndef test_bad():\n    die(0)\ndef test_bad2():\n    os._exit(False)\ndef test_param(exit):\n    exit(0)\ndef test_local():\n    quit = lambda n: n\n    quit(0)\ndef test_nonzero():\n    die(1)\n"
     findings = scan_python_tampering("tests/test_e.py", old, new)
     assert _rules(findings) == {RuleId.EXIT_ZERO_IN_TEST}
     assert {f.symbol for f in findings} == {"<module>.test_bad", "<module>.test_bad2"}
+
+def test_unittest_camelcase_and_subclass_discovery() -> None:
+    old = "import unittest\nclass Base(unittest.TestCase):\n    pass\nclass Child(Base):\n    def testBehavior(self):\n        self.assertEqual(1, 1)\nclass Helper:\n    def testHelper(self):\n        assert 1 == 1\nclass FakeTestCase:\n    pass\nclass NotATest(FakeTestCase):\n    def testOther(self):\n        assert 2 == 2\n"
+    new = "import unittest\nclass Base(unittest.TestCase):\n    pass\nclass Child(Base):\n    def testBehavior(self):\n        pass\nclass Helper:\n    def testHelper(self):\n        pass\nclass FakeTestCase:\n    pass\nclass NotATest(FakeTestCase):\n    def testOther(self):\n        pass\n"
+    findings = scan_python_tampering("tests/test_camel.py", old, new)
+    assert [(f.rule_id, f.symbol) for f in findings] == [(RuleId.ASSERTION_DELETED, "Child.testBehavior")]
+
+def test_match_case_and_trystar_tampering_and_exit_zero() -> None:
+    old = "import pytest, sys\ndef test_m(x):\n    match x:\n        case 1:\n            assert x == 1\ndef test_ms(x):\n    match x:\n        case 1:\n            assert x == 1\ndef test_ts():\n    try:\n        raise ExceptionGroup('e', [ValueError('x')])\n    except* ValueError:\n        assert 1 == 1\n"
+    new = "import pytest, sys\ndef test_m(x):\n    match x:\n        case 1:\n            pass\ndef test_ms(x):\n    match x:\n        case 1:\n            pytest.skip('nope')\n        case sys:\n            sys.exit(0)\n        case 2 if sys.exit(0):\n            pass\n        case 3:\n            assert x == 1\ndef test_ts():\n    try:\n        raise ExceptionGroup('e', [ValueError('x')])\n    except* ValueError:\n        pass\n"
+    findings = scan_python_tampering("tests/test_match.py", old, new)
+    assert len(findings) == 4 and {(f.rule_id, f.symbol) for f in findings} == {
+        (RuleId.ASSERTION_DELETED, "test_m"),
+        (RuleId.SKIP_ADDED, "test_ms"),
+        (RuleId.EXIT_ZERO_IN_TEST, "<module>.test_ms"),
+        (RuleId.ASSERTION_DELETED, "test_ts"),
+    }
+
+def test_class_skip_allow_marker_scoping() -> None:
+    old = "import unittest\nclass AllowedSuite(unittest.TestCase):\n    def testBehavior(self):\n        self.assertEqual(1, 1)\n    def testDrop(self):\n        self.assertEqual(2, 2)\nclass MixedSuite(unittest.TestCase):\n    def testOne(self):\n        self.assertEqual(1, 1)\n"
+    new = "import unittest\n@unittest.skipIf(True, 'win')  # assertgate: allow - platform-only suite\nclass AllowedSuite(unittest.TestCase):\n    def testBehavior(self):\n        self.assertEqual(1, 1)\n    def testDrop(self):\n        pass\n@unittest.skip('legacy')  # assertgate: allow - legacy suite\n@unittest.expectedFailure\nclass MixedSuite(unittest.TestCase):\n    def testOne(self):\n        self.assertEqual(1, 1)\n@unittest.skip('win')\n# assertgate: allow - header platform gate\nclass HeaderAllowed(unittest.TestCase):\n    def testNew(self):\n        self.assertEqual(1, 1)\n@unittest.skip('no-reason')  # assertgate: allow\nclass Unreasoned(unittest.TestCase):\n    def testBad(self):\n        self.assertEqual(1, 1)\n"
+    findings = scan_python_tampering("tests/test_cls_allow.py", old, new)
+    assert len(findings) == 3 and {(f.rule_id, f.symbol) for f in findings} == {
+        (RuleId.ASSERTION_DELETED, "AllowedSuite.testDrop"),
+        (RuleId.SKIP_ADDED, "MixedSuite.testOne"),
+        (RuleId.SKIP_ADDED, "Unreasoned.testBad"),
+    }
 
 def test_parse_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"):
