@@ -272,6 +272,53 @@ def test_deferred_asyncio_and_contextmanager_semantics() -> None:  # theater: al
     bad = [f"{ag}{aw}    g = asyncio.gather(wire(tmp_path)); subprocess.run(['systemctl', 'stop'])\n", f"{ag[:-3]}, c):\n{aw}    async def noop(): pass\n    await asyncio.gather(wire(tmp_path) if c else noop()); subprocess.run(['systemctl', 'stop'])\n", f"{cm}def test_cmu(tmp_path, monkeypatch):\n    wire(tmp_path, monkeypatch); subprocess.run(['systemctl', 'stop'])\n", f"{cm}def test_cms(tmp_path, monkeypatch):\n    c = wire(tmp_path, monkeypatch); subprocess.run(['systemctl', 'stop'])\n", f"{cm}    s.chmod(0o644)\ndef test_cmp(tmp_path, monkeypatch):\n    with wire(tmp_path, monkeypatch): pass\n    subprocess.run(['systemctl', 'stop'])\n", f"{acm}async def test_sw(tmp_path, monkeypatch):\n    with wire(tmp_path, monkeypatch): subprocess.run(['systemctl', 'stop'])\n", "from contextlib import contextmanager\nimport subprocess\n@contextmanager\ndef b(): subprocess.run(['systemctl', 'stop']); yield\ndef test_e():\n    with b(): pass\n", "import subprocess\nclass C:\n    def __enter__(self): subprocess.run(['systemctl', 'stop'])\n    def __exit__(self, *a): pass\ndef test_d():\n    c = C()\n    with c: pass\n"]
     assert all(scan_python_theater("tests/test_d.py", s) == [] for s in ok) and all(_rules(scan_python_theater("tests/test_d.py", s)) == {RuleId.DESTRUCTIVE_UNSHIMMED} for s in bad)
 
+def test_sut_mocking_in_descriptive_test_names() -> None:
+    bad_cases = [
+        "from unittest.mock import patch\n@patch('pkg.parse_row')\ndef test_parse_row_rejects_bad_input(m):\n    assert 1 + 1 == 2\n",
+        "from unittest.mock import patch\ndef test_parse_row_with_empty_dict(pkg):\n    with patch.object(pkg, 'parse_row', return_value=None):\n        assert 1 + 1 == 2\n",
+        "def test_parse_row_handles_none(monkeypatch):\n    monkeypatch.setattr('pkg.parse_row', lambda x: x)\n    assert 1 + 1 == 2\n",
+        "def test_parse_row_returns_default(monkeypatch, pkg):\n    monkeypatch.setattr(pkg, 'parse_row', lambda x: x)\n    assert 1 + 1 == 2\n",
+        "from unittest.mock import patch\n@patch('pkg.normalize')\ndef test_normalize_rejects_bad_input(m):\n    assert 1 + 1 == 2\n",
+    ]
+    clean_cases = [
+        "from unittest.mock import patch\n@patch('pkg.http_client')\ndef test_parse_row_calls_http_client(m):\n    assert 1 + 1 == 2\n",
+        "from unittest.mock import patch\n@patch('pkg.parse')\ndef test_parse_row_rejects_bad_input(m):\n    assert 1 + 1 == 2\n",
+        "from unittest.mock import patch\n@patch('pkg.parse_row_helper')\ndef test_parse_row_rejects_bad_input(m):\n    assert 1 + 1 == 2\n",
+        "from unittest.mock import patch\n@patch('json.load')\ndef test_load_config_reads_file(m):\n    assert 1 + 1 == 2\n",
+        "from unittest.mock import patch\n@patch('builtins.open')\ndef test_open_with_encoding(m):\n    assert 1 + 1 == 2\n",
+        "from unittest.mock import patch\n@patch('subprocess.run')\ndef test_run_returns_zero(m):\n    assert 1 + 1 == 2\n",
+    ]
+    for src in bad_cases:
+        assert _rules(scan_python_theater("tests/test_sut.py", src)) == {RuleId.SUT_MOCKING}
+    for src in clean_cases:
+        assert scan_python_theater("tests/test_sut.py", src) == []
+
+def test_destructive_control_flow_intersection() -> None:  # theater: allow - AST scanner test passes source strings, never runs subprocess
+    shim = "s = tmp_path / 'systemctl'; s.write_text('#!/bin/sh\\n'); s.chmod(0o755); monkeypatch.setenv('PATH', str(tmp_path))"
+    bad_cases = [
+        f"import subprocess\ndef test_try(tmp_path, monkeypatch):\n    try:\n        {shim}\n    except Exception:\n        pass\n    subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\ndef test_try_call_exc(tmp_path, monkeypatch):\n    try:\n        {shim}\n    except Exception:\n        subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\ndef test_try_fin(tmp_path, monkeypatch):\n    try:\n        {shim}\n    finally:\n        subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\ndef test_try_else(tmp_path, monkeypatch):\n    try:\n        pass\n    except Exception:\n        pass\n    else:\n        {shim}\n    subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\ndef test_try_revoke(tmp_path, monkeypatch):\n    {shim}\n    try:\n        s.chmod(0o644)\n    except Exception:\n        pass\n    subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\ndef test_for(tmp_path, monkeypatch):\n    for _ in []:\n        {shim}\n    subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\nasync def test_afor(tmp_path, monkeypatch, xs):\n    async for _ in xs:\n        {shim}\n    subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\ndef test_while(tmp_path, monkeypatch):\n    while False:\n        {shim}\n    subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\ndef test_for_else_brk(tmp_path, monkeypatch, xs, c):\n    for _ in xs:\n        if c:\n            break\n    else:\n        {shim}\n    subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\ndef test_for_rev(tmp_path, monkeypatch, xs):\n    {shim}\n    for _ in xs:\n        s.chmod(0o644)\n    subprocess.run(['systemctl', 'stop'])\n",
+        f"import subprocess\ndef test_if_rev(tmp_path, monkeypatch, c):\n    {shim}\n    if c:\n        s.chmod(0o644)\n    subprocess.run(['systemctl', 'stop'])\n",
+        "import subprocess\ndef test_try_cmd():\n    try:\n        cmd = ['systemctl', 'stop']\n    except Exception:\n        cmd = ['echo', 'ok']\n    subprocess.run(cmd)\n",
+    ]
+    clean_cases = [
+        f"import subprocess\ndef test_pre_try(tmp_path, monkeypatch):\n    {shim}\n    try:\n        assert 1 + 1 == 2\n    except Exception:\n        pass\n    subprocess.run(['systemctl', 'status'])\n",
+        f"import subprocess\ndef test_pre_loop(tmp_path, monkeypatch, xs):\n    {shim}\n    for _ in xs:\n        assert 1 + 1 == 2\n    subprocess.run(['systemctl', 'status'])\n",
+        f"import subprocess\ndef test_fin_ok(tmp_path, monkeypatch):\n    try:\n        {shim}\n    finally:\n        pass\n    subprocess.run(['systemctl', 'status'])\n",
+    ]
+    for src in bad_cases:
+        assert _rules(scan_python_theater("tests/test_cf.py", src)) == {RuleId.DESTRUCTIVE_UNSHIMMED}
+    for src in clean_cases:
+        assert scan_python_theater("tests/test_cf.py", src) == []
+
 def test_syntax_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"):
         scan_python_theater("tests/broken.py", "def broken(:\n")
