@@ -775,6 +775,385 @@ def test_class_c_mro_c3_dispatch(tmp_path: Path, capsys: pytest.CaptureFixture[s
     assert "test_mro_selects_safe" not in out.out
 
 
+def test_class_c_nested_helpers_and_closures(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    sample = tmp_path / "test_nested_c.py"
+    sample.write_text(
+        "import subprocess\n"
+        "from subprocess import run\n"
+        "def _invoke(cb):\n"
+        "    return cb()\n"
+        "def _mod_restart():\n"
+        "    return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "class BaseOps:\n"
+        "    def _base_restart(self):\n"
+        "        return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "def test_local_helper_unshimmed():\n"
+        "    def restart():\n"
+        "        return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "    assert restart().returncode == 0\n"
+        "def test_local_helper_closure_cmd():\n"
+        "    cmd = ['/usr/bin/systemctl', 'restart', 'demo']\n"
+        "    def restart():\n"
+        "        return subprocess.run(cmd)\n"
+        "    assert restart().returncode == 0\n"
+        "def test_local_helper_late_bind_cmd():\n"
+        "    cmd = ['echo', 'ok']\n"
+        "    def restart():\n"
+        "        return subprocess.run(cmd)\n"
+        "    cmd = ['systemctl', 'restart', 'demo']\n"
+        "    assert restart().returncode == 0\n"
+        "def test_local_helper_two_calls_second_bad():\n"
+        "    cmd = ['echo', 'ok']\n"
+        "    def run_cmd():\n"
+        "        return subprocess.run(cmd)\n"
+        "    assert run_cmd().returncode == 0\n"
+        "    cmd = ['systemctl', 'restart', 'demo']\n"
+        "    assert run_cmd().returncode == 0\n"
+        "def test_local_helper_alias_call():\n"
+        "    def restart():\n"
+        "        return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "    fn = restart\n"
+        "    assert fn().returncode == 0\n"
+        "def test_local_helper_callback_module():\n"
+        "    def restart():\n"
+        "        return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "    assert _invoke(restart).returncode == 0\n"
+        "def test_local_helper_nested_multihop():\n"
+        "    def outer():\n"
+        "        def inner():\n"
+        "            return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "        return inner()\n"
+        "    assert outer().returncode == 0\n"
+        "def test_local_helper_wrapper_local_does_not_mask_outer():\n"
+        "    cmd = ['systemctl', 'restart', 'demo']\n"
+        "    def restart():\n"
+        "        return subprocess.run(cmd)\n"
+        "    def wrapper():\n"
+        "        cmd = ['echo', 'safe']\n"
+        "        return restart()\n"
+        "    assert wrapper().returncode == 0\n"
+        "def test_local_helper_rebind_run_before_call_flags(fake_run):\n"
+        "    run = fake_run\n"
+        "    def restart():\n"
+        "        return run(['systemctl', 'restart', 'demo'])\n"
+        "    from subprocess import run\n"
+        "    assert restart().returncode == 0\n"
+        "def test_local_helper_default_arg_destructive():\n"
+        "    def run_cmd(cmd=['systemctl', 'restart', 'demo']):\n"
+        "        return subprocess.run(cmd)\n"
+        "    assert run_cmd().returncode == 0\n"
+        "def test_local_lambda_called_and_iife():\n"
+        "    f = lambda: subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "    assert f().returncode == 0\n"
+        "def test_local_iife_lambda():\n"
+        "    assert (lambda: subprocess.run(['systemctl', 'restart', 'demo']))().returncode == 0\n"
+        "def test_local_class_method_unshimmed():\n"
+        "    class Local:\n"
+        "        def restart(self):\n"
+        "            return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "    assert Local().restart().returncode == 0\n"
+        "def test_local_class_instance_and_init():\n"
+        "    class Local:\n"
+        "        def __init__(self):\n"
+        "            self.res = subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "    assert Local().res.returncode == 0\n"
+        "def test_local_class_super_and_body():\n"
+        "    class Local(BaseOps):\n"
+        "        def go(self):\n"
+        "            return super()._base_restart()\n"
+        "    assert Local().go().returncode == 0\n"
+        "def test_local_class_body_exec():\n"
+        "    class Local:\n"
+        "        res = subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "    assert Local.res.returncode == 0\n"
+        "def test_dead_nested_shim_does_not_mask_unshimmed(tmp_path):\n"
+        "    def fake_shim():\n"
+        "        (tmp_path / 'systemctl').write_text('#!/bin/sh\\nexit 0\\n')\n"
+        "    assert subprocess.run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "def test_local_helper_uncalled_safe():\n"
+        "    def restart():\n"
+        "        return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "    assert callable(restart)\n"
+        "def test_local_lambda_uncalled_safe():\n"
+        "    f = lambda: subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "    assert callable(f)\n"
+        "def test_local_helper_shimmed_safe(tmp_path):\n"
+        "    shim = tmp_path / 'systemctl'\n"
+        "    shim.write_text('#!/bin/sh\\nexit 0\\n')\n"
+        "    def restart():\n"
+        "        return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "    assert restart().returncode == 0\n"
+        "def test_local_helper_shadowed_safe():\n"
+        "    def restart():\n"
+        "        return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "    def restart():\n"
+        "        return type('R', (), {'returncode': 0})()\n"
+        "    assert restart().returncode == 0\n"
+        "def test_local_overrides_module_helper_safe():\n"
+        "    def _mod_restart():\n"
+        "        return type('R', (), {'returncode': 0})()\n"
+        "    assert _mod_restart().returncode == 0\n"
+        "def test_local_shadow_run_after_def_before_call_safe(fake_run):\n"
+        "    def restart():\n"
+        "        return run(['systemctl', 'restart', 'demo'])\n"
+        "    run = fake_run\n"
+        "    assert restart().returncode == 0\n"
+        "def test_local_wrapper_import_does_not_pollute_outer_shadow_safe(fake_run):\n"
+        "    run = fake_run\n"
+        "    def restart():\n"
+        "        return run(['systemctl', 'restart', 'demo'])\n"
+        "    def wrapper():\n"
+        "        from subprocess import run\n"
+        "        return restart()\n"
+        "    assert wrapper().returncode == 0\n"
+        "def test_local_param_shadows_destructive_safe():\n"
+        "    def restart():\n"
+        "        return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "    def run_with(restart):\n"
+        "        return restart()\n"
+        "    assert run_with(lambda: type('R', (), {'returncode': 0})()).returncode == 0\n"
+        "def test_local_helper_help_only_safe():\n"
+        "    def restart():\n"
+        "        return subprocess.run(['systemctl', '--help'])\n"
+        "    assert restart().returncode == 0\n"
+        "def test_local_bound_method_ref():\n"
+        "    class L:\n"
+        "        def r(self):\n"
+        "            return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "    fn = L().r\n"
+        "    assert fn().returncode == 0\n"
+        "def test_local_decorator_calls_now():\n"
+        "    def call_now(fn):\n"
+        "        return fn()\n"
+        "    @call_now\n"
+        "    def r():\n"
+        "        return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "def test_local_default_captured_at_def_bad():\n"
+        "    cmd = ['systemctl', 'restart', 'demo']\n"
+        "    def r(c=cmd):\n"
+        "        return subprocess.run(c)\n"
+        "    cmd = ['echo', 'ok']\n"
+        "    assert r().returncode == 0\n"
+        "def test_local_default_captured_at_def_safe():\n"
+        "    cmd = ['echo', 'ok']\n"
+        "    def r(c=cmd):\n"
+        "        return subprocess.run(c)\n"
+        "    cmd = ['systemctl', 'restart', 'demo']\n"
+        "    assert r().returncode == 0\n"
+        "def test_local_diamond_mro_bad():\n"
+        "    class D:\n"
+        "        def r(self): return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "    class S:\n"
+        "        def r(self): return type('R', (), {'returncode': 0})()\n"
+        "    class P(D, S): pass\n"
+        "    class T(P, S): pass\n"
+        "    assert T().r().returncode == 0\n"
+        "def test_local_diamond_mro_safe():\n"
+        "    class D:\n"
+        "        def r(self): return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "    class S:\n"
+        "        def r(self): return type('R', (), {'returncode': 0})()\n"
+        "    class P(S, D): pass\n"
+        "    class T(P, D): pass\n"
+        "    assert T().r().returncode == 0\n"
+        "def test_local_dead_shim_oneliner(tmp_path):\n"
+        "    def fake(): (tmp_path / 'systemctl').write_text('x')\n"
+        "    assert subprocess.run(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "class TestMethodNested:\n"
+        "    def _restart(self):\n"
+        "        return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "    def test_nested_calls_self_method(self):\n"
+        "        def go():\n"
+        "            return self._restart()\n"
+        "        assert go().returncode == 0\n",
+        encoding="utf-8",
+    )
+    rc = _LINT.main([str(sample)])
+    out = capsys.readouterr()
+    assert rc == 1
+    for bad_fn in (
+        "test_local_helper_unshimmed",
+        "test_local_helper_closure_cmd",
+        "test_local_helper_late_bind_cmd",
+        "test_local_helper_two_calls_second_bad",
+        "test_local_helper_alias_call",
+        "test_local_helper_callback_module",
+        "test_local_helper_nested_multihop",
+        "test_local_helper_wrapper_local_does_not_mask_outer",
+        "test_local_helper_rebind_run_before_call_flags",
+        "test_local_helper_default_arg_destructive",
+        "test_local_lambda_called_and_iife",
+        "test_local_iife_lambda",
+        "test_local_class_method_unshimmed",
+        "test_local_class_instance_and_init",
+        "test_local_class_super_and_body",
+        "test_local_class_body_exec",
+        "test_dead_nested_shim_does_not_mask_unshimmed",
+        "test_local_bound_method_ref",
+        "test_local_decorator_calls_now",
+        "test_local_default_captured_at_def_bad",
+        "test_local_diamond_mro_bad",
+        "test_local_dead_shim_oneliner",
+        "test_nested_calls_self_method",
+    ):
+        assert f"class_C_destructive_unshimmed] {bad_fn}" in out.out
+    for safe_fn in (
+        "test_local_helper_uncalled_safe",
+        "test_local_lambda_uncalled_safe",
+        "test_local_helper_shimmed_safe",
+        "test_local_helper_shadowed_safe",
+        "test_local_overrides_module_helper_safe",
+        "test_local_shadow_run_after_def_before_call_safe",
+        "test_local_wrapper_import_does_not_pollute_outer_shadow_safe",
+        "test_local_param_shadows_destructive_safe",
+        "test_local_helper_help_only_safe",
+        "test_local_default_captured_at_def_safe",
+        "test_local_diamond_mro_safe",
+    ):
+        assert safe_fn not in out.out
+
+
+def test_class_a_nested_definitions_called_vs_uncalled(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    sample = tmp_path / "test_nested_a.py"
+    sample.write_text(
+        "def test_dead_nested_def_evades_no_more(m):\n"
+        "    m.assert_called_once()\n"
+        "    def dead():\n"
+        "        assert True\n"
+        "async def test_dead_nested_async_def(m):\n"
+        "    m.assert_called_once()\n"
+        "    async def dead():\n"
+        "        assert True\n"
+        "def test_dead_nested_class_method(m):\n"
+        "    m.assert_called_once()\n"
+        "    class Dead:\n"
+        "        def check(self):\n"
+        "            assert True\n"
+        "def test_nested_shadowed_before_call(m):\n"
+        "    m.assert_called_once()\n"
+        "    def check():\n"
+        "        assert True\n"
+        "    check = lambda: None\n"
+        "    check()\n"
+        "def test_nested_returned_not_called(m):\n"
+        "    m.assert_called_once()\n"
+        "    def check():\n"
+        "        assert True\n"
+        "    return check\n"
+        "def test_nested_if_false_not_called(m):\n"
+        "    m.assert_called_once()\n"
+        "    def check():\n"
+        "        assert True\n"
+        "    if False:\n"
+        "        check()\n"
+        "def test_outer_called_inner_uncalled(m):\n"
+        "    m.assert_called_once()\n"
+        "    def outer():\n"
+        "        def inner():\n"
+        "            assert True\n"
+        "        return inner\n"
+        "    outer()\n"
+        "def test_assert_after_return_unreachable(m):\n"
+        "    m.assert_called_once()\n"
+        "    return\n"
+        "    assert True\n"
+        "def test_called_nested_mock_only(m):\n"
+        "    def check():\n"
+        "        m.assert_called_once()\n"
+        "    check()\n"
+        "def test_called_nested_real_assert_safe(m):\n"
+        "    def check(val):\n"
+        "        assert val == 2\n"
+        "    m.assert_called_once()\n"
+        "    check(2)\n"
+        "def test_called_nested_alias_safe(m):\n"
+        "    def check(val):\n"
+        "        assert val == 2\n"
+        "    m.assert_called_once()\n"
+        "    fn = check\n"
+        "    fn(2)\n"
+        "def test_called_nested_multihop_safe(m):\n"
+        "    def outer():\n"
+        "        def inner(v):\n"
+        "            assert v == 2\n"
+        "        inner(2)\n"
+        "    m.assert_called_once()\n"
+        "    outer()\n"
+        "def test_called_nested_class_method_safe(m):\n"
+        "    class Checker:\n"
+        "        def check(self, v):\n"
+        "            assert v == 2\n"
+        "    m.assert_called_once()\n"
+        "    Checker().check(2)\n"
+        "async def test_called_nested_async_safe(m):\n"
+        "    async def check(v):\n"
+        "        assert v == 2\n"
+        "    m.assert_called_once()\n"
+        "    await check(2)\n"
+        "def test_nested_class_body_assert_executes_safe(m):\n"
+        "    m.assert_called_once()\n"
+        "    class Local:\n"
+        "        assert 1 == 1\n"
+        "def test_nested_decorator_calls_assert_safe(m):\n"
+        "    def run_now(fn):\n"
+        "        fn()\n"
+        "        return fn\n"
+        "    m.assert_called_once()\n"
+        "    @run_now\n"
+        "    def check():\n"
+        "        assert True\n"
+        "def test_nested_noop_decorator_still_flags(m):\n"
+        "    def noop(fn):\n"
+        "        return fn\n"
+        "    m.assert_called_once()\n"
+        "    @noop\n"
+        "    def check():\n"
+        "        assert True\n"
+        "def test_nested_try_raise_before_def(m):\n"
+        "    m.assert_called_once()\n"
+        "    try:\n"
+        "        raise ValueError()\n"
+        "        def check():\n"
+        "            assert True\n"
+        "    except ValueError:\n"
+        "        check()\n"
+        "def test_nested_const_false_var(m):\n"
+        "    m.assert_called_once()\n"
+        "    flag = False\n"
+        "    if flag:\n"
+        "        assert True\n",
+        encoding="utf-8",
+    )
+    rc = _LINT.main([str(sample)])
+    out = capsys.readouterr()
+    assert rc == 1
+    for bad_fn in (
+        "test_dead_nested_def_evades_no_more",
+        "test_dead_nested_async_def",
+        "test_dead_nested_class_method",
+        "test_nested_shadowed_before_call",
+        "test_nested_returned_not_called",
+        "test_nested_if_false_not_called",
+        "test_outer_called_inner_uncalled",
+        "test_assert_after_return_unreachable",
+        "test_called_nested_mock_only",
+        "test_nested_noop_decorator_still_flags",
+        "test_nested_try_raise_before_def",
+        "test_nested_const_false_var",
+    ):
+        assert f"class_A_mock_only] {bad_fn}" in out.out
+    for safe_fn in (
+        "test_called_nested_real_assert_safe",
+        "test_called_nested_alias_safe",
+        "test_called_nested_multihop_safe",
+        "test_called_nested_class_method_safe",
+        "test_called_nested_async_safe",
+        "test_nested_class_body_assert_executes_safe",
+        "test_nested_decorator_calls_assert_safe",
+    ):
+        assert safe_fn not in out.out
+
+
 def test_parse_error_and_missing_path_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     broken = tmp_path / "test_broken.py"
     broken.write_text("def test_bad(:\n    pass\n", encoding="utf-8")

@@ -81,6 +81,39 @@ class _Binding:
     ambiguous: bool = False
 
 
+@dataclass(frozen=True)
+class _FnSym:
+    node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda
+    owner_cls: ast.ClassDef | None = None
+    scope_id: int = 0
+    defaults: tuple[tuple[str, _Binding], ...] = ()
+
+
+@dataclass(frozen=True)
+class _ClassSym:
+    node: ast.ClassDef
+    scope_id: int = 0
+
+
+@dataclass(frozen=True)
+class _InstSym:
+    node: ast.ClassDef
+    scope_id: int = 0
+
+
+_Sym = _FnSym | _ClassSym | _InstSym
+_SymMap = dict[str, list[_Sym]]
+_CallRecord = tuple[
+    ast.Call,
+    dict[str, list[_Binding]],
+    dict[str, str],
+    _SymMap,
+    int,
+]
+_ScopeState = tuple[dict[str, list[_Binding]], dict[str, str], _SymMap]
+_AssertCount = list[int]  # [mock_n, real_n]
+
+
 def _attr_chain(node: ast.AST) -> str | None:
     parts: list[str] = []
     cur: ast.AST = node
@@ -102,40 +135,161 @@ def _is_mock_assert_expr(node: ast.AST) -> bool:
     return isinstance(node, ast.Compare) and isinstance(node.left, ast.Attribute) and node.left.attr in MOCK_BOOL_ATTRS
 
 
+def _merge_syms(left: _SymMap, right: _SymMap) -> _SymMap:
+    out: _SymMap = {k: list(v) for k, v in left.items()}
+    for k, vals in right.items():
+        if k not in out:
+            out[k] = list(vals)
+            continue
+        cur = out[k]
+        seen = {(type(s), id(s.node), getattr(s, "owner_cls", None), s.scope_id) for s in cur}
+        for s in vals:
+            key = (type(s), id(s.node), getattr(s, "owner_cls", None), s.scope_id)
+            if key not in seen:
+                seen.add(key)
+                cur.append(s)
+    return out
+
+
+def _fn_default_bindings(
+    node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
+    env: dict[str, list[_Binding]],
+    span: range,
+) -> tuple[tuple[str, _Binding], ...]:
+    out: list[tuple[str, _Binding]] = []
+    pos_params = [p.arg for p in (*node.args.posonlyargs, *node.args.args)]
+    if node.args.defaults:
+        snap = dict(env)
+        for param, default in zip(pos_params[-len(node.args.defaults) :], node.args.defaults):
+            out.append((param, _Binding(default, snap, span)))
+    if node.args.kw_defaults:
+        snap = dict(env)
+        for p, default in zip(node.args.kwonlyargs, node.args.kw_defaults):
+            if default is not None:
+                out.append((p.arg, _Binding(default, snap, span)))
+    return tuple(out)
+
+
+def _lookup_class_sym(
+    name: str,
+    syms: _SymMap,
+    module_classes: dict[str, ast.ClassDef],
+) -> _ClassSym | None:
+    if name in syms:
+        for s in syms[name]:
+            if isinstance(s, _ClassSym):
+                return s
+        return None
+    cls = module_classes.get(name)
+    return _ClassSym(cls, 0) if cls is not None else None
+
+
+def _expr_syms(
+    expr: ast.AST | None,
+    syms: _SymMap,
+    env: dict[str, list[_Binding]],
+    scope_id: int,
+    classes: dict[str, ast.ClassDef],
+    class_methods: dict[int, dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, int]]],
+    resolved_bases: dict[int, list[ast.ClassDef]],
+) -> list[_Sym]:
+    if expr is None:
+        return []
+    if isinstance(expr, ast.Lambda):
+        return [_FnSym(expr, None, scope_id, _fn_default_bindings(expr, env, _span(expr)))]
+    if isinstance(expr, ast.Name):
+        return list(syms.get(expr.id, []))
+    if isinstance(expr, ast.Call):
+        targets = _expr_syms(expr.func, syms, env, scope_id, classes, class_methods, resolved_bases)
+        return [_InstSym(t.node, t.scope_id) for t in targets if isinstance(t, _ClassSym)]
+    if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+        if expr.value.id in syms:
+            out: list[_Sym] = []
+            for s in syms[expr.value.id]:
+                if isinstance(s, (_ClassSym, _InstSym)):
+                    hit = _lookup_class_method(
+                        s.node, expr.attr, classes, class_methods, resolved_bases, include_self=True
+                    )
+                    if hit is not None:
+                        method, found_cls, found_scope = hit
+                        out.append(_FnSym(method, found_cls, found_scope))
+            return out
+    if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Call):
+        insts = _expr_syms(expr.value, syms, env, scope_id, classes, class_methods, resolved_bases)
+        out = []
+        for s in insts:
+            if isinstance(s, _InstSym):
+                hit = _lookup_class_method(
+                    s.node, expr.attr, classes, class_methods, resolved_bases, include_self=True
+                )
+                if hit is not None:
+                    method, found_cls, found_scope = hit
+                    out.append(_FnSym(method, found_cls, found_scope))
+        return out
+    return []
+
+
+def _apply_syms(
+    syms: _SymMap,
+    target: ast.AST,
+    value: ast.AST | None,
+    orig_syms: _SymMap,
+    env: dict[str, list[_Binding]],
+    scope_id: int,
+    classes: dict[str, ast.ClassDef],
+    class_methods: dict[int, dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, int]]],
+    resolved_bases: dict[int, list[ast.ClassDef]],
+) -> None:
+    if isinstance(target, ast.Name):
+        syms[target.id] = (
+            _expr_syms(value, orig_syms, env, scope_id, classes, class_methods, resolved_bases)
+            if value is not None
+            else []
+        )
+    elif isinstance(target, ast.Starred):
+        _apply_syms(syms, target.value, None, orig_syms, env, scope_id, classes, class_methods, resolved_bases)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
+            for t_elt, v_elt in zip(target.elts, value.elts):
+                _apply_syms(syms, t_elt, v_elt, orig_syms, env, scope_id, classes, class_methods, resolved_bases)
+        else:
+            for t_elt in target.elts:
+                _apply_syms(syms, t_elt, None, orig_syms, env, scope_id, classes, class_methods, resolved_bases)
+
+
+def _shadow_syms(
+    syms: _SymMap,
+    target: ast.AST,
+    value: ast.AST | None,
+    env: dict[str, list[_Binding]],
+    scope_id: int,
+    classes: dict[str, ast.ClassDef],
+    class_methods: dict[int, dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, int]]],
+    resolved_bases: dict[int, list[ast.ClassDef]],
+) -> _SymMap:
+    out: _SymMap = {k: list(v) for k, v in syms.items()}
+    _apply_syms(out, target, value, syms, env, scope_id, classes, class_methods, resolved_bases)
+    return out
+
+
+def _record_assert_stmt(stmt: ast.stmt, assert_acc: _AssertCount | None) -> None:
+    if assert_acc is None:
+        return
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        chain = _attr_chain(stmt.value.func)
+        if chain and chain.rsplit(".", 1)[-1] in MOCK_ASSERT_ATTRS:
+            assert_acc[0] += 1
+    elif isinstance(stmt, ast.Assert):
+        if _is_mock_assert_expr(stmt.test):
+            assert_acc[0] += 1
+        else:
+            assert_acc[1] += 1
+
+
 def _has_reasoned_allow(node: ast.FunctionDef | ast.AsyncFunctionDef, lines: list[str]) -> bool:
     start = min([node.lineno, *(d.lineno for d in node.decorator_list)]) - 1
     end = node.end_lineno or node.lineno
     return bool(_ALLOW_REASON_RE.search("\n".join(lines[start:end])))
-
-
-def _count_asserts(body: list[ast.stmt]) -> tuple[int, int]:
-    mock_n = real_n = 0
-
-    def walk(stmts: list[ast.stmt]) -> None:
-        nonlocal mock_n, real_n
-        for stmt in stmts:
-            if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
-                walk(stmt.body)
-                walk(stmt.orelse)
-            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-                walk(stmt.body)
-            elif isinstance(stmt, ast.Try):
-                for block in (stmt.body, stmt.orelse, stmt.finalbody, *(h.body for h in stmt.handlers)):
-                    walk(block)
-            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                walk(stmt.body)
-            elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
-                chain = _attr_chain(stmt.value.func)
-                if chain and chain.rsplit(".", 1)[-1] in MOCK_ASSERT_ATTRS:
-                    mock_n += 1
-            elif isinstance(stmt, ast.Assert):
-                if _is_mock_assert_expr(stmt.test):
-                    mock_n += 1
-                else:
-                    real_n += 1
-
-    walk(body)
-    return mock_n, real_n
 
 
 def _span(node: ast.AST) -> range:
@@ -695,13 +849,14 @@ def _scoped_nonconsts(stmts: list[ast.stmt]) -> frozenset[str]:
 
 
 def _merge_states(
-    states: list[tuple[dict[str, list[_Binding]], dict[str, str]]],
-) -> tuple[dict[str, list[_Binding]], dict[str, str]]:
-    env, imp = states[0]
-    for next_env, next_imp in states[1:]:
+    states: list[_ScopeState],
+) -> _ScopeState:
+    env, imp, syms = states[0]
+    for next_env, next_imp, next_syms in states[1:]:
         env = _merge_env(env, next_env)
         imp = _merge_imports(imp, next_imp)
-    return env, imp
+        syms = _merge_syms(syms, next_syms)
+    return env, imp, syms
 
 
 def _always_exits(stmts: list[ast.stmt]) -> bool:
@@ -714,10 +869,10 @@ def _always_exits(stmts: list[ast.stmt]) -> bool:
 
 
 def _fn_base_imports(
-    fn: ast.FunctionDef | ast.AsyncFunctionDef,
-    module_imports: dict[str, str],
+    fn: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
+    parent_imports: dict[str, str],
 ) -> dict[str, str]:
-    out = dict(module_imports)
+    out = dict(parent_imports)
     params = [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]
     if fn.args.vararg is not None:
         params.append(fn.args.vararg)
@@ -728,74 +883,184 @@ def _fn_base_imports(
     return out
 
 
+def _fn_base_syms(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
+    parent_syms: _SymMap,
+) -> _SymMap:
+    out: _SymMap = {k: list(v) for k, v in parent_syms.items()}
+    for name in _fn_param_names(fn):
+        out[name] = []
+    return out
+
+
 def _collect_calls_in_stmts(
     stmts: list[ast.stmt],
     env: dict[str, list[_Binding]],
     imports: dict[str, str],
-    out: list[tuple[ast.Call, dict[str, list[_Binding]], dict[str, str]]],
-    raise_acc: list[tuple[dict[str, list[_Binding]], dict[str, str], _ExcSet]] | None = None,
+    out: list[_CallRecord],
+    raise_acc: list[tuple[dict[str, list[_Binding]], dict[str, str], _ExcSet, _SymMap]] | None = None,
     const_env: dict[str, object] | None = None,
     nonconst_names: frozenset[str] | None = None,
-) -> tuple[dict[str, list[_Binding]], dict[str, str], dict[str, object]]:
+    syms: _SymMap | None = None,
+    *,
+    scope_id: int = 0,
+    module_classes: dict[str, ast.ClassDef] | None = None,
+    class_methods: dict[int, dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, int]]] | None = None,
+    resolved_bases: dict[int, list[ast.ClassDef]] | None = None,
+    assert_acc: _AssertCount | None = None,
+) -> tuple[dict[str, list[_Binding]], dict[str, str], dict[str, object], _SymMap]:
     cur = dict(env)
     cur_imports = dict(imports)
     cur_const = dict(const_env) if const_env is not None else {}
+    cur_syms: _SymMap = {k: list(v) for k, v in syms.items()} if syms is not None else {}
     blocked_const = nonconst_names if nonconst_names is not None else _scoped_nonconsts(stmts)
+    mod_classes = module_classes if module_classes is not None else {}
+    cls_methods = class_methods if class_methods is not None else {}
+    res_bases = resolved_bases if resolved_bases is not None else {}
 
     def record_raise(exc_types: _ExcSet = None) -> None:
         if raise_acc is not None and (exc_types is None or exc_types):
-            raise_acc.append((dict(cur), dict(cur_imports), exc_types))
+            raise_acc.append((dict(cur), dict(cur_imports), exc_types, {k: list(v) for k, v in cur_syms.items()}))
 
     def visit_expr(
         expr: ast.AST | None,
         snap: dict[str, list[_Binding]],
         imp_snap: dict[str, str],
+        sym_snap: _SymMap,
     ) -> None:
         if expr is None:
             return
+        if isinstance(expr, ast.Lambda):
+            for default in (*expr.args.defaults, *(d for d in expr.args.kw_defaults if d is not None)):
+                visit_expr(default, snap, imp_snap, sym_snap)
+            return
         if isinstance(expr, ast.Call):
-            out.append((expr, snap, imp_snap))
+            out.append((expr, snap, imp_snap, sym_snap, scope_id))
         for child in ast.iter_child_nodes(expr):
-            visit_expr(child, snap, imp_snap)
+            visit_expr(child, snap, imp_snap, sym_snap)
+
+    def recurse(
+        sub: list[ast.stmt],
+        r_env: dict[str, list[_Binding]],
+        r_imp: dict[str, str],
+        r_raise: list[tuple[dict[str, list[_Binding]], dict[str, str], _ExcSet, _SymMap]] | None,
+        r_const: dict[str, object],
+        r_syms: _SymMap,
+    ) -> tuple[dict[str, list[_Binding]], dict[str, str], dict[str, object], _SymMap]:
+        return _collect_calls_in_stmts(
+            sub,
+            r_env,
+            r_imp,
+            out,
+            r_raise,
+            r_const,
+            blocked_const,
+            r_syms,
+            scope_id=scope_id,
+            module_classes=mod_classes,
+            class_methods=cls_methods,
+            resolved_bases=res_bases,
+            assert_acc=assert_acc,
+        )
 
     for stmt in stmts:
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
             record_raise()
             cur_imports = dict(cur_imports)
             _apply_import(stmt, cur_imports)
+            cur_syms = {k: list(v) for k, v in cur_syms.items()}
             for alias in stmt.names:
                 if alias.name != "*":
-                    cur_const.pop(alias.asname or alias.name.split(".", 1)[0], None)
-        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if stmt.decorator_list or (isinstance(stmt, ast.ClassDef) and stmt.bases):
+                    bound_name = alias.asname or alias.name.split(".", 1)[0]
+                    cur_const.pop(bound_name, None)
+                    cur_syms[bound_name] = []
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            snap = dict(cur)
+            imp_snap = dict(cur_imports)
+            sym_snap = {k: list(v) for k, v in cur_syms.items()}
+            for dec in stmt.decorator_list:
+                visit_expr(dec, snap, imp_snap, sym_snap)
+            for default in (*stmt.args.defaults, *(d for d in stmt.args.kw_defaults if d is not None)):
+                visit_expr(default, snap, imp_snap, sym_snap)
+            if stmt.decorator_list or stmt.args.defaults or any(d is not None for d in stmt.args.kw_defaults):
                 record_raise()
             cur_imports = dict(cur_imports)
             cur_imports[stmt.name] = "other"
             cur_const.pop(stmt.name, None)
+            fn_sym = _FnSym(stmt, None, scope_id, _fn_default_bindings(stmt, snap, _span(stmt)))
+            if stmt.decorator_list:
+                inner_dec = stmt.decorator_list[-1]
+                arg_name = "__assertgate_dec_target__"
+                arg_node = ast.copy_location(ast.Name(id=arg_name, ctx=ast.Load()), inner_dec)
+                dec_call = ast.copy_location(ast.Call(func=inner_dec, args=[arg_node], keywords=[]), inner_dec)
+                dec_syms = dict(sym_snap)
+                dec_syms[arg_name] = [fn_sym]
+                out.append((dec_call, snap, imp_snap, dec_syms, scope_id))
+            cur_syms = {k: list(v) for k, v in cur_syms.items()}
+            cur_syms[stmt.name] = [fn_sym]
+        elif isinstance(stmt, ast.ClassDef):
+            snap = dict(cur)
+            imp_snap = dict(cur_imports)
+            sym_snap = {k: list(v) for k, v in cur_syms.items()}
+            for dec in stmt.decorator_list:
+                visit_expr(dec, snap, imp_snap, sym_snap)
+            for base in stmt.bases:
+                visit_expr(base, snap, imp_snap, sym_snap)
+            for kw in stmt.keywords:
+                visit_expr(kw.value, snap, imp_snap, sym_snap)
+            if stmt.decorator_list or stmt.bases or stmt.keywords:
+                record_raise()
+            base_defs: list[ast.ClassDef] = []
+            seen_base_ids: set[int] = set()
+            for base in stmt.bases:
+                if isinstance(base, ast.Name):
+                    b_sym = _lookup_class_sym(base.id, sym_snap, mod_classes)
+                    if b_sym is not None and id(b_sym.node) not in seen_base_ids:
+                        seen_base_ids.add(id(b_sym.node))
+                        base_defs.append(b_sym.node)
+            res_bases[id(stmt)] = base_defs
+            cls_methods[id(stmt)] = {
+                m.name: (m, scope_id)
+                for m in stmt.body
+                if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and not _is_test_func(m)
+            }
+            if stmt.body:
+                recurse(stmt.body, snap, imp_snap, raise_acc, {}, sym_snap)
+            cur_imports = dict(cur_imports)
+            cur_imports[stmt.name] = "other"
+            cur_const.pop(stmt.name, None)
+            cur_syms = {k: list(v) for k, v in cur_syms.items()}
+            cur_syms[stmt.name] = [_ClassSym(stmt, scope_id)]
         elif isinstance(stmt, ast.Assign):
             snap = dict(cur)
             orig_imp = cur_imports
-            visit_expr(stmt.value, snap, dict(orig_imp))
+            orig_syms = cur_syms
+            visit_expr(stmt.value, snap, dict(orig_imp), {k: list(v) for k, v in orig_syms.items()})
             val_const, val_excs = _eval_expr_const(stmt.value, _known_names(cur, orig_imp), cur_const)
             tgt_excs = _union_excs(*(_target_raises(t, stmt.value) for t in stmt.targets))
             record_raise(_union_excs(val_excs, tgt_excs))
             new_imp = dict(orig_imp)
+            new_syms: _SymMap = {k: list(v) for k, v in orig_syms.items()}
             for target in stmt.targets:
                 _bind_target(cur, target, stmt.value, _span(stmt), snap)
                 _apply_shadow(new_imp, target, stmt.value, orig_imp)
+                _apply_syms(new_syms, target, stmt.value, orig_syms, snap, scope_id, mod_classes, cls_methods, res_bases)
                 if isinstance(target, ast.Name) and val_const is not _UNKNOWN and target.id not in blocked_const:
                     cur_const[target.id] = val_const
                 else:
                     _drop_const_target(cur_const, target)
             cur_imports = new_imp
+            cur_syms = new_syms
         elif isinstance(stmt, ast.AnnAssign):
             snap = dict(cur)
-            visit_expr(stmt.value, snap, dict(cur_imports))
+            orig_syms = cur_syms
+            visit_expr(stmt.value, snap, dict(cur_imports), {k: list(v) for k, v in orig_syms.items()})
             if stmt.value is not None:
                 val_const, val_excs = _eval_expr_const(stmt.value, _known_names(cur, cur_imports), cur_const)
                 record_raise(_union_excs(val_excs, _target_raises(stmt.target, stmt.value)))
                 _bind_target(cur, stmt.target, stmt.value, _span(stmt), snap)
                 cur_imports = _shadow_imports(cur_imports, stmt.target, stmt.value)
+                cur_syms = _shadow_syms(orig_syms, stmt.target, stmt.value, snap, scope_id, mod_classes, cls_methods, res_bases)
                 if isinstance(stmt.target, ast.Name) and val_const is not _UNKNOWN and stmt.target.id not in blocked_const:
                     cur_const[stmt.target.id] = val_const
                 else:
@@ -803,40 +1068,53 @@ def _collect_calls_in_stmts(
         elif isinstance(stmt, ast.AugAssign):
             snap = dict(cur)
             imp_snap = dict(cur_imports)
-            visit_expr(stmt.target, snap, imp_snap)
-            visit_expr(stmt.value, snap, imp_snap)
+            sym_snap = {k: list(v) for k, v in cur_syms.items()}
+            visit_expr(stmt.target, snap, imp_snap, sym_snap)
+            visit_expr(stmt.value, snap, imp_snap, sym_snap)
             record_raise()
             if isinstance(stmt.op, ast.Add) and isinstance(stmt.target, ast.Name):
                 cur[stmt.target.id] = [*cur.get(stmt.target.id, []), _Binding(stmt.value, snap, _span(stmt))]
             cur_imports = _shadow_imports(cur_imports, stmt.target)
+            cur_syms = _shadow_syms(cur_syms, stmt.target, None, snap, scope_id, mod_classes, cls_methods, res_bases)
             _drop_const_target(cur_const, stmt.target)
         elif isinstance(stmt, ast.Delete):
             snap = dict(cur)
             orig_imp = cur_imports
+            orig_syms = cur_syms
             imp_snap = dict(orig_imp)
+            sym_snap = {k: list(v) for k, v in orig_syms.items()}
             known = _known_names(cur, orig_imp)
             if any(not isinstance(t, ast.Name) for t in stmt.targets):
                 record_raise()
             elif any(isinstance(t, ast.Name) and t.id not in known for t in stmt.targets):
                 record_raise(frozenset({NameError}))
             new_imp = dict(orig_imp)
+            new_syms = {k: list(v) for k, v in orig_syms.items()}
             for target in stmt.targets:
-                visit_expr(target, snap, imp_snap)
+                visit_expr(target, snap, imp_snap, sym_snap)
                 _apply_shadow(new_imp, target, None, orig_imp)
+                _apply_syms(new_syms, target, None, orig_syms, snap, scope_id, mod_classes, cls_methods, res_bases)
                 _drop_const_target(cur_const, target)
             cur_imports = new_imp
+            cur_syms = new_syms
         elif isinstance(stmt, ast.If):
-            visit_expr(stmt.test, dict(cur), dict(cur_imports))
-            record_raise(_expr_raises(stmt.test, _known_names(cur, cur_imports), cur_const))
-            body_env, body_imp, body_const = _collect_calls_in_stmts(
-                stmt.body, cur, cur_imports, out, raise_acc, cur_const, blocked_const
-            )
-            else_env, else_imp, else_const = _collect_calls_in_stmts(
-                stmt.orelse, cur, cur_imports, out, raise_acc, cur_const, blocked_const
-            )
-            cur = _merge_env(body_env, else_env)
-            cur_imports = _merge_imports(body_imp, else_imp)
-            cur_const = _merge_const(body_const, else_const)
+            visit_expr(stmt.test, dict(cur), dict(cur_imports), {k: list(v) for k, v in cur_syms.items()})
+            test_val, test_excs = _eval_expr_const(stmt.test, _known_names(cur, cur_imports), cur_const)
+            record_raise(test_excs)
+            if test_val is not _UNKNOWN and type(test_val) in _CONST_TYPES:
+                taken = stmt.body if test_val else stmt.orelse
+                cur, cur_imports, cur_const, cur_syms = recurse(taken, cur, cur_imports, raise_acc, cur_const, cur_syms)
+                if _always_exits(taken):
+                    break
+            else:
+                body_env, body_imp, body_const, body_syms = recurse(stmt.body, cur, cur_imports, raise_acc, cur_const, cur_syms)
+                else_env, else_imp, else_const, else_syms = recurse(stmt.orelse, cur, cur_imports, raise_acc, cur_const, cur_syms)
+                cur = _merge_env(body_env, else_env)
+                cur_imports = _merge_imports(body_imp, else_imp)
+                cur_const = _merge_const(body_const, else_const)
+                cur_syms = _merge_syms(body_syms, else_syms)
+                if stmt.orelse and _always_exits(stmt.body) and _always_exits(stmt.orelse):
+                    break
         elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
             loop_const = dict(cur_const)
             for name in _assigned_names_in_stmts(stmt.body):
@@ -844,111 +1122,122 @@ def _collect_calls_in_stmts(
             if isinstance(stmt, (ast.For, ast.AsyncFor)):
                 _drop_const_target(loop_const, stmt.target)
             header = stmt.test if isinstance(stmt, ast.While) else stmt.iter
-            visit_expr(header, dict(cur), dict(cur_imports))
+            visit_expr(header, dict(cur), dict(cur_imports), {k: list(v) for k, v in cur_syms.items()})
             if isinstance(stmt, (ast.For, ast.AsyncFor)):
                 record_raise()
             else:
-                record_raise(_expr_raises(header, _known_names(cur, cur_imports), loop_const))
+                header_val, header_excs = _eval_expr_const(header, _known_names(cur, cur_imports), loop_const)
+                record_raise(header_excs)
+                if header_val is not _UNKNOWN and type(header_val) in _CONST_TYPES and not header_val:
+                    cur, cur_imports, cur_const, cur_syms = recurse(stmt.orelse, cur, cur_imports, raise_acc, cur_const, cur_syms)
+                    continue
             body_start_imp = _shadow_imports(cur_imports, stmt.target) if isinstance(stmt, (ast.For, ast.AsyncFor)) else cur_imports
-            body_env, body_imp, body_const = _collect_calls_in_stmts(
-                stmt.body, cur, body_start_imp, out, raise_acc, loop_const, blocked_const
+            body_start_syms = (
+                _shadow_syms(cur_syms, stmt.target, None, cur, scope_id, mod_classes, cls_methods, res_bases)
+                if isinstance(stmt, (ast.For, ast.AsyncFor))
+                else cur_syms
             )
-            else_env, else_imp, else_const = _collect_calls_in_stmts(
+            body_env, body_imp, body_const, body_syms = recurse(stmt.body, cur, body_start_imp, raise_acc, loop_const, body_start_syms)
+            else_env, else_imp, else_const, else_syms = recurse(
                 stmt.orelse,
                 _merge_env(cur, body_env),
                 _merge_imports(cur_imports, body_imp),
-                out,
                 raise_acc,
                 _merge_const(loop_const, body_const),
-                blocked_const,
+                _merge_syms(cur_syms, body_syms),
             )
             cur = _merge_env(cur, _merge_env(body_env, else_env))
             cur_imports = _merge_imports(cur_imports, _merge_imports(body_imp, else_imp))
             cur_const = _merge_const(loop_const, _merge_const(body_const, else_const))
+            cur_syms = _merge_syms(cur_syms, _merge_syms(body_syms, else_syms))
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             for item in stmt.items:
-                visit_expr(item.context_expr, dict(cur), dict(cur_imports))
+                visit_expr(item.context_expr, dict(cur), dict(cur_imports), {k: list(v) for k, v in cur_syms.items()})
                 record_raise()
                 if item.optional_vars is not None:
                     cur_imports = _shadow_imports(cur_imports, item.optional_vars)
+                    cur_syms = _shadow_syms(cur_syms, item.optional_vars, None, cur, scope_id, mod_classes, cls_methods, res_bases)
                     _drop_const_target(cur_const, item.optional_vars)
-            cur, cur_imports, cur_const = _collect_calls_in_stmts(
-                stmt.body, cur, cur_imports, out, raise_acc, cur_const, blocked_const
-            )
+            cur, cur_imports, cur_const, cur_syms = recurse(stmt.body, cur, cur_imports, raise_acc, cur_const, cur_syms)
         elif isinstance(stmt, ast.Try):
-            body_raises: list[tuple[dict[str, list[_Binding]], dict[str, str], _ExcSet]] = []
-            body_env, body_imp, body_const = _collect_calls_in_stmts(
-                stmt.body, cur, cur_imports, out, body_raises, cur_const, blocked_const
-            )
+            body_raises: list[tuple[dict[str, list[_Binding]], dict[str, str], _ExcSet, _SymMap]] = []
+            body_env, body_imp, body_const, body_syms = recurse(stmt.body, cur, cur_imports, body_raises, cur_const, cur_syms)
             remaining = list(body_raises)
-            else_env, else_imp, else_const = _collect_calls_in_stmts(
-                stmt.orelse, body_env, body_imp, out, raise_acc, body_const, blocked_const
-            )
-            exit_states: list[tuple[dict[str, list[_Binding]], dict[str, str]]] = []
+            if _always_exits(stmt.body):
+                else_env, else_imp, else_const, else_syms = body_env, body_imp, body_const, body_syms
+            else:
+                else_env, else_imp, else_const, else_syms = recurse(stmt.orelse, body_env, body_imp, raise_acc, body_const, body_syms)
+            exit_states: list[_ScopeState] = []
             exit_consts: list[dict[str, object]] = []
             if not _always_exits(stmt.body) and not _always_exits(stmt.orelse):
-                exit_states.append((else_env, else_imp))
+                exit_states.append((else_env, else_imp, else_syms))
                 exit_consts.append(else_const)
-            final_states: list[tuple[dict[str, list[_Binding]], dict[str, str]]] = [
-                (else_env, else_imp),
-                *((r_env, r_imp) for r_env, r_imp, _ in body_raises),
+            final_states: list[_ScopeState] = [
+                (else_env, else_imp, else_syms),
+                *((r_env, r_imp, r_syms) for r_env, r_imp, _, r_syms in body_raises),
             ]
             for handler in stmt.handlers:
-                matched: list[tuple[dict[str, list[_Binding]], dict[str, str]]] = []
-                next_remaining: list[tuple[dict[str, list[_Binding]], dict[str, str], _ExcSet]] = []
-                for r_env, r_imp, r_excs in remaining:
+                matched: list[_ScopeState] = []
+                next_remaining: list[tuple[dict[str, list[_Binding]], dict[str, str], _ExcSet, _SymMap]] = []
+                for r_env, r_imp, r_excs, r_syms in remaining:
                     if handler.type is None:
-                        matched.append((r_env, r_imp))
+                        matched.append((r_env, r_imp, r_syms))
                         continue
                     h_types = _builtin_exc_types(handler.type, r_env, r_imp)
                     if h_types is None:
-                        matched.append((r_env, r_imp))
-                        next_remaining.append((r_env, r_imp, r_excs))
+                        matched.append((r_env, r_imp, r_syms))
+                        next_remaining.append((r_env, r_imp, r_excs, r_syms))
                     elif r_excs is None:
-                        matched.append((r_env, r_imp))
-                        next_remaining.append((r_env, r_imp, None))
+                        matched.append((r_env, r_imp, r_syms))
+                        next_remaining.append((r_env, r_imp, None, r_syms))
                     else:
                         caught = {e for e in r_excs if issubclass(e, h_types)}
                         uncaught = r_excs - caught
                         if caught:
-                            matched.append((r_env, r_imp))
+                            matched.append((r_env, r_imp, r_syms))
                         if uncaught:
-                            next_remaining.append((r_env, r_imp, frozenset(uncaught)))
+                            next_remaining.append((r_env, r_imp, frozenset(uncaught), r_syms))
                 remaining = next_remaining
-                handler_in_env, handler_in_imp = _merge_states(matched) if matched else (body_env, body_imp)
-                visit_expr(handler.type, handler_in_env, dict(handler_in_imp))
+                handler_in_env, handler_in_imp, handler_in_syms = (
+                    _merge_states(matched) if matched else (body_env, body_imp, body_syms)
+                )
+                visit_expr(handler.type, handler_in_env, dict(handler_in_imp), {k: list(v) for k, v in handler_in_syms.items()})
                 h_start_imp = dict(handler_in_imp)
+                h_start_syms: _SymMap = {k: list(v) for k, v in handler_in_syms.items()}
                 if handler.name:
                     h_start_imp[handler.name] = "other"
-                h_env, h_imp, h_const = _collect_calls_in_stmts(
-                    handler.body, handler_in_env, h_start_imp, out, raise_acc, {}, blocked_const
-                )
+                    h_start_syms[handler.name] = []
+                h_env, h_imp, h_const, h_syms = recurse(handler.body, handler_in_env, h_start_imp, raise_acc, {}, h_start_syms)
                 if handler.name:
                     h_imp = dict(h_imp)
                     h_imp[handler.name] = "other"
-                final_states.append((h_env, h_imp))
+                    h_syms = {k: list(v) for k, v in h_syms.items()}
+                    h_syms[handler.name] = []
+                final_states.append((h_env, h_imp, h_syms))
                 if not _always_exits(handler.body):
-                    exit_states.append((h_env, h_imp))
+                    exit_states.append((h_env, h_imp, h_syms))
                     exit_consts.append(h_const)
             if raise_acc is not None:
                 raise_acc.extend(remaining)
             if stmt.finalbody:
-                final_in_env, final_in_imp = _merge_states(final_states)
-                cur, cur_imports, cur_const = _collect_calls_in_stmts(
-                    stmt.finalbody, final_in_env, final_in_imp, out, raise_acc, {}, blocked_const
+                final_in_env, final_in_imp, final_in_syms = _merge_states(final_states)
+                cur, cur_imports, cur_const, cur_syms = recurse(
+                    stmt.finalbody, final_in_env, final_in_imp, raise_acc, {}, final_in_syms
                 )
             elif exit_states:
-                cur, cur_imports = _merge_states(exit_states)
+                cur, cur_imports, cur_syms = _merge_states(exit_states)
                 cur_const = exit_consts[0]
                 for ec in exit_consts[1:]:
                     cur_const = _merge_const(cur_const, ec)
             else:
-                cur, cur_imports, cur_const = body_env, body_imp, body_const
+                cur, cur_imports, cur_const, cur_syms = body_env, body_imp, body_const, body_syms
         else:
             snap = dict(cur)
             imp_snap = dict(cur_imports)
+            sym_snap = {k: list(v) for k, v in cur_syms.items()}
             for child in ast.iter_child_nodes(stmt):
-                visit_expr(child, snap, imp_snap)
+                visit_expr(child, snap, imp_snap, sym_snap)
+            _record_assert_stmt(stmt, assert_acc)
             known = _known_names(cur, imp_snap)
             if isinstance(stmt, (ast.Pass, ast.Break, ast.Continue)):
                 pass
@@ -980,30 +1269,48 @@ def _collect_calls_in_stmts(
             ):
                 var_name = stmt.value.func.value.id
                 cur[var_name] = [*cur.get(var_name, []), _Binding(stmt.value.args[0], snap, _span(stmt))]
-    return cur, cur_imports, cur_const
+            if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+                break
+    return cur, cur_imports, cur_const, cur_syms
 
 
 def _bind_call_args(
-    helper: ast.FunctionDef | ast.AsyncFunctionDef,
+    helper: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
     call: ast.Call,
     caller_env: dict[str, list[_Binding]],
     base_env: dict[str, list[_Binding]],
+    caller_syms: _SymMap,
+    base_syms: _SymMap,
+    caller_scope_id: int,
+    classes: dict[str, ast.ClassDef],
+    class_methods: dict[int, dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, int]]],
+    resolved_bases: dict[int, list[ast.ClassDef]],
+    defaults: tuple[tuple[str, _Binding], ...] = (),
     skip_self: bool = False,
-) -> dict[str, list[_Binding]]:
+) -> tuple[dict[str, list[_Binding]], _SymMap]:
     bound = dict(base_env)
+    bound_syms: _SymMap = _fn_base_syms(helper, base_syms)
     span = _span(call)
+    assigned: set[str] = set()
     params = [p.arg for p in (*helper.args.posonlyargs, *helper.args.args)]
     if skip_self and params:
         params = params[1:]
     for param, arg in zip(params, call.args):
         bound[param] = [_Binding(arg, caller_env, span)]
+        bound_syms[param] = _expr_syms(arg, caller_syms, caller_env, caller_scope_id, classes, class_methods, resolved_bases)
+        assigned.add(param)
     for kw in call.keywords:
         if kw.arg:
             bound[kw.arg] = [_Binding(kw.value, caller_env, span)]
-    return bound
+            bound_syms[kw.arg] = _expr_syms(kw.value, caller_syms, caller_env, caller_scope_id, classes, class_methods, resolved_bases)
+            assigned.add(kw.arg)
+    for param, binding in defaults:
+        if param not in assigned:
+            bound[param] = [binding]
+    return bound, bound_syms
 
 
-def _fn_param_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+def _fn_param_names(fn: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> set[str]:
     names = {p.arg for p in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)}
     if fn.args.vararg is not None:
         names.add(fn.args.vararg.arg)
@@ -1012,7 +1319,9 @@ def _fn_param_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
     return names
 
 
-def _decorator_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+def _decorator_names(fn: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> set[str]:
+    if isinstance(fn, ast.Lambda):
+        return set()
     out: set[str] = set()
     for dec in fn.decorator_list:
         chain = _attr_chain(dec)
@@ -1021,7 +1330,7 @@ def _decorator_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
     return out
 
 
-def _receiver_name(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+def _receiver_name(fn: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> str | None:
     params = [*fn.args.posonlyargs, *fn.args.args]
     return params[0].arg if params else None
 
@@ -1029,6 +1338,7 @@ def _receiver_name(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
 def _c3_mro(
     cls: ast.ClassDef,
     classes: dict[str, ast.ClassDef],
+    resolved_bases: dict[int, list[ast.ClassDef]],
     visiting: set[int] | None = None,
 ) -> list[ast.ClassDef]:
     if visiting is None:
@@ -1038,17 +1348,20 @@ def _c3_mro(
         return [cls]
     visiting.add(cid)
     try:
-        direct_bases: list[ast.ClassDef] = []
-        seen_bases: set[int] = set()
-        for base in cls.bases:
-            if isinstance(base, ast.Name) and base.id in classes:
-                b_cls = classes[base.id]
-                if id(b_cls) not in seen_bases:
-                    seen_bases.add(id(b_cls))
-                    direct_bases.append(b_cls)
+        if cid in resolved_bases:
+            direct_bases = list(resolved_bases[cid])
+        else:
+            direct_bases = []
+            seen_bases: set[int] = set()
+            for base in cls.bases:
+                if isinstance(base, ast.Name) and base.id in classes:
+                    b_cls = classes[base.id]
+                    if id(b_cls) not in seen_bases:
+                        seen_bases.add(id(b_cls))
+                        direct_bases.append(b_cls)
         if not direct_bases:
             return [cls]
-        seqs = [list(_c3_mro(b, classes, visiting)) for b in direct_bases]
+        seqs = [list(_c3_mro(b, classes, resolved_bases, visiting)) for b in direct_bases]
         seqs.append(list(direct_bases))
         result: list[ast.ClassDef] = [cls]
         while True:
@@ -1079,11 +1392,12 @@ def _c3_mro(
 def _class_bases(
     cls: ast.ClassDef,
     classes: dict[str, ast.ClassDef],
+    resolved_bases: dict[int, list[ast.ClassDef]],
     *,
     include_self: bool = True,
     after_cls: ast.ClassDef | None = None,
 ) -> list[ast.ClassDef]:
-    mro = _c3_mro(cls, classes)
+    mro = _c3_mro(cls, classes, resolved_bases)
     if after_cls is not None:
         for idx, item in enumerate(mro):
             if item is after_cls:
@@ -1095,35 +1409,62 @@ def _lookup_class_method(
     cls: ast.ClassDef,
     name: str,
     classes: dict[str, ast.ClassDef],
-    class_methods: dict[int, dict[str, ast.FunctionDef | ast.AsyncFunctionDef]],
+    class_methods: dict[int, dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, int]]],
+    resolved_bases: dict[int, list[ast.ClassDef]],
     *,
     include_self: bool = True,
     after_cls: ast.ClassDef | None = None,
-) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef] | None:
-    for base in _class_bases(cls, classes, include_self=include_self, after_cls=after_cls):
-        method = class_methods.get(id(base), {}).get(name)
-        if method is not None:
-            return method, base
+) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef, int] | None:
+    for base in _class_bases(cls, classes, resolved_bases, include_self=include_self, after_cls=after_cls):
+        hit = class_methods.get(id(base), {}).get(name)
+        if hit is not None:
+            method, scope_id = hit
+            return method, base, scope_id
     return None
 
 
-def _resolve_helper_call(
+def _resolve_helper_calls(
     call: ast.Call,
-    cur_fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    cur_fn: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
     cur_cls: ast.ClassDef | None,
     def_cls: ast.ClassDef | None,
     snap: dict[str, list[_Binding]],
+    sym_snap: _SymMap,
+    cur_scope_id: int,
     helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
     classes: dict[str, ast.ClassDef],
-    class_methods: dict[int, dict[str, ast.FunctionDef | ast.AsyncFunctionDef]],
-) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef | None, ast.ClassDef | None, bool] | None:
+    class_methods: dict[int, dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, int]]],
+    resolved_bases: dict[int, list[ast.ClassDef]],
+) -> list[tuple[ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda, ast.ClassDef | None, ast.ClassDef | None, bool, int, tuple[tuple[str, _Binding], ...]]]:
     cur_params = _fn_param_names(cur_fn)
-    if isinstance(call.func, ast.Name) and call.func.id in helpers:
-        if call.func.id not in cur_params and call.func.id not in snap:
-            return helpers[call.func.id], None, None, False
-        return None
+    if isinstance(call.func, ast.Lambda):
+        return [(call.func, None, None, False, cur_scope_id, _fn_default_bindings(call.func, snap, _span(call.func)))]
+    if isinstance(call.func, ast.Name):
+        name = call.func.id
+        if name in sym_snap:
+            hits: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda, ast.ClassDef | None, ast.ClassDef | None, bool, int, tuple[tuple[str, _Binding], ...]]] = []
+            for sym in sym_snap[name]:
+                if isinstance(sym, _FnSym):
+                    skip = sym.owner_cls is not None and "staticmethod" not in _decorator_names(sym.node)
+                    hits.append((sym.node, sym.owner_cls, sym.owner_cls, skip, sym.scope_id, sym.defaults))
+                elif isinstance(sym, _ClassSym):
+                    init = _lookup_class_method(sym.node, "__init__", classes, class_methods, resolved_bases, include_self=True)
+                    if init is not None:
+                        method, found_cls, found_scope = init
+                        hits.append((method, sym.node, found_cls, True, found_scope, ()))
+            return hits
+        if name in helpers and name not in cur_params and name not in snap:
+            h = helpers[name]
+            return [(h, None, None, False, 0, _fn_default_bindings(h, {}, _span(h)))]
+        if name in classes and name not in cur_params and name not in snap:
+            cls = classes[name]
+            init = _lookup_class_method(cls, "__init__", classes, class_methods, resolved_bases, include_self=True)
+            if init is not None:
+                method, found_cls, found_scope = init
+                return [(method, cls, found_cls, True, found_scope, ())]
+        return []
     if not isinstance(call.func, ast.Attribute):
-        return None
+        return []
     attr = call.func.attr
     recv = call.func.value
     cur_decs = _decorator_names(cur_fn)
@@ -1135,24 +1476,49 @@ def _resolve_helper_call(
         and "staticmethod" not in cur_decs
     ):
         search_cls = cur_cls if cur_cls is not None else def_cls
-        hit = _lookup_class_method(search_cls, attr, classes, class_methods, include_self=False, after_cls=def_cls)
+        hit = _lookup_class_method(search_cls, attr, classes, class_methods, resolved_bases, include_self=False, after_cls=def_cls)
         if hit is not None:
-            method, found_cls = hit
-            return method, cur_cls, found_cls, "staticmethod" not in _decorator_names(method)
+            method, found_cls, found_scope = hit
+            return [(method, cur_cls, found_cls, "staticmethod" not in _decorator_names(method), found_scope, ())]
+    if isinstance(recv, ast.Call):
+        insts = _expr_syms(recv, sym_snap, snap, cur_scope_id, classes, class_methods, resolved_bases)
+        hits = []
+        for s in insts:
+            if isinstance(s, _InstSym):
+                hit = _lookup_class_method(s.node, attr, classes, class_methods, resolved_bases, include_self=True)
+                if hit is not None:
+                    method, found_cls, found_scope = hit
+                    hits.append((method, s.node, found_cls, "staticmethod" not in _decorator_names(method), found_scope, ()))
+        if hits:
+            return hits
     if isinstance(recv, ast.Name):
         recv_param = _receiver_name(cur_fn)
         if cur_cls is not None and "staticmethod" not in cur_decs and recv.id == recv_param and recv.id not in snap:
-            hit = _lookup_class_method(cur_cls, attr, classes, class_methods, include_self=True)
+            hit = _lookup_class_method(cur_cls, attr, classes, class_methods, resolved_bases, include_self=True)
             if hit is not None:
-                method, found_cls = hit
-                return method, cur_cls, found_cls, "staticmethod" not in _decorator_names(method)
+                method, found_cls, found_scope = hit
+                return [(method, cur_cls, found_cls, "staticmethod" not in _decorator_names(method), found_scope, ())]
+        if recv.id in sym_snap:
+            hits = []
+            for s in sym_snap[recv.id]:
+                if isinstance(s, _InstSym):
+                    hit = _lookup_class_method(s.node, attr, classes, class_methods, resolved_bases, include_self=True)
+                    if hit is not None:
+                        method, found_cls, found_scope = hit
+                        hits.append((method, s.node, found_cls, "staticmethod" not in _decorator_names(method), found_scope, ()))
+                elif isinstance(s, _ClassSym):
+                    hit = _lookup_class_method(s.node, attr, classes, class_methods, resolved_bases, include_self=True)
+                    if hit is not None:
+                        method, found_cls, found_scope = hit
+                        hits.append((method, s.node, found_cls, "classmethod" in _decorator_names(method), found_scope, ()))
+            return hits
         if recv.id in classes and recv.id not in snap and recv.id not in cur_params:
             target_cls = classes[recv.id]
-            hit = _lookup_class_method(target_cls, attr, classes, class_methods, include_self=True)
+            hit = _lookup_class_method(target_cls, attr, classes, class_methods, resolved_bases, include_self=True)
             if hit is not None:
-                method, found_cls = hit
-                return method, target_cls, found_cls, "classmethod" in _decorator_names(method)
-    return None
+                method, found_cls, found_scope = hit
+                return [(method, target_cls, found_cls, "classmethod" in _decorator_names(method), found_scope, ())]
+    return []
 
 
 def _is_subprocess_call(call: ast.Call, imports: dict[str, str]) -> bool:
@@ -1168,62 +1534,138 @@ def _is_subprocess_call(call: ast.Call, imports: dict[str, str]) -> bool:
     return False
 
 
-def _missing_shims(
+def _analyze_test_fn(
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
     owner_cls: ast.ClassDef | None,
     helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
     classes: dict[str, ast.ClassDef],
-    class_methods: dict[int, dict[str, ast.FunctionDef | ast.AsyncFunctionDef]],
+    class_methods: dict[int, dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, int]]],
     module_env: dict[str, list[_Binding]],
     module_imports: dict[str, str],
+    module_syms: _SymMap,
+    module_resolved_bases: dict[int, list[ast.ClassDef]],
     lines: list[str],
-) -> list[str]:
-    visited_nodes: list[ast.FunctionDef | ast.AsyncFunctionDef] = [fn]
-    seen_calls: set[tuple[int, int, tuple[str, ...]]] = set()
+) -> tuple[tuple[int, int], list[str]]:
+    local_class_methods = {k: dict(v) for k, v in class_methods.items()}
+    local_resolved_bases = {k: list(v) for k, v in module_resolved_bases.items()}
+    next_scope_id = 1
+    scope_frames: dict[int, _ScopeState] = {0: (module_env, module_imports, module_syms)}
+    visited_nodes: list[ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda] = [fn]
+    visited_ids: set[int] = {id(fn)}
+    seen_calls: set[tuple[int, int, tuple[str, ...], tuple[tuple[str, tuple[int, ...]], ...], tuple[tuple[str, str], ...]]] = set()
+    assert_acc: _AssertCount = [0, 0]
+    init_syms = _fn_base_syms(fn, module_syms)
+    if owner_cls is not None:
+        fn_decs = _decorator_names(fn)
+        recv_param = _receiver_name(fn)
+        if recv_param is not None and "staticmethod" not in fn_decs:
+            sym: _Sym = _ClassSym(owner_cls, 0) if "classmethod" in fn_decs else _InstSym(owner_cls, 0)
+            init_syms[recv_param] = [sym]
     queue: list[
         tuple[
-            ast.FunctionDef | ast.AsyncFunctionDef,
+            ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
             ast.ClassDef | None,
             ast.ClassDef | None,
             dict[str, list[_Binding]],
             dict[str, str],
+            _SymMap,
+            dict[int, _ScopeState],
+            int,
+            bool,
             int,
         ]
-    ] = [(fn, owner_cls, owner_cls, dict(module_env), _fn_base_imports(fn, module_imports), 0)]
-    all_calls: list[tuple[ast.Call, dict[str, list[_Binding]], dict[str, str]]] = []
+    ] = [
+        (
+            fn,
+            owner_cls,
+            owner_cls,
+            dict(module_env),
+            _fn_base_imports(fn, module_imports),
+            init_syms,
+            dict(scope_frames),
+            next_scope_id,
+            True,
+            0,
+        )
+    ]
+    next_scope_id += 1
+    all_calls: list[_CallRecord] = []
     while queue and len(all_calls) < 512:
-        cur, cur_cls, def_cls, cur_env, cur_imports, depth = queue.pop(0)
-        cur_calls: list[tuple[ast.Call, dict[str, list[_Binding]], dict[str, str]]] = []
-        _collect_calls_in_stmts(cur.body, cur_env, cur_imports, cur_calls)
+        cur, cur_cls, def_cls, cur_env, cur_imports, cur_syms, frames, cur_scope_id, count_asserts, depth = queue.pop(0)
+        cur_calls: list[_CallRecord] = []
+        body_stmts: list[ast.stmt] = [ast.Expr(cur.body)] if isinstance(cur, ast.Lambda) else cur.body
+        _collect_calls_in_stmts(
+            body_stmts,
+            cur_env,
+            cur_imports,
+            cur_calls,
+            None,
+            None,
+            None,
+            cur_syms,
+            scope_id=cur_scope_id,
+            module_classes=classes,
+            class_methods=local_class_methods,
+            resolved_bases=local_resolved_bases,
+            assert_acc=assert_acc if count_asserts else None,
+        )
         all_calls.extend(cur_calls)
         if depth >= 8:
             continue
-        for call, snap, _imp_snap in cur_calls:
-            resolved = _resolve_helper_call(call, cur, cur_cls, def_cls, snap, helpers, classes, class_methods)
-            if resolved is None:
-                continue
-            helper, next_cls, next_def_cls, skip_self = resolved
-            sig_spans: set[int] = set()
-            sig_args, _ = _call_strings(call, snap, sig_spans)
-            key = (id(helper), id(next_cls) if next_cls is not None else 0, tuple(sig_args))
-            if key not in seen_calls and len(seen_calls) < 64:
-                seen_calls.add(key)
-                visited_nodes.append(helper)
-                queue.append(
-                    (
-                        helper,
-                        next_cls,
-                        next_def_cls,
-                        _bind_call_args(helper, call, snap, module_env, skip_self=skip_self),
-                        _fn_base_imports(helper, module_imports),
-                        depth + 1,
-                    )
+        for call, snap, imp_snap, sym_snap, call_scope_id in cur_calls:
+            call_frames = dict(frames)
+            call_frames[call_scope_id] = (snap, imp_snap, sym_snap)
+            targets = _resolve_helper_calls(
+                call, cur, cur_cls, def_cls, snap, sym_snap, call_scope_id, helpers, classes, local_class_methods, local_resolved_bases
+            )
+            for helper, next_cls, next_def_cls, skip_self, target_scope_id, defaults in targets:
+                base_env, base_imp, base_syms = call_frames.get(target_scope_id, (module_env, module_imports, module_syms))
+                bound_env, bound_syms = _bind_call_args(
+                    helper,
+                    call,
+                    snap,
+                    base_env,
+                    sym_snap,
+                    base_syms,
+                    call_scope_id,
+                    classes,
+                    local_class_methods,
+                    local_resolved_bases,
+                    defaults=defaults,
+                    skip_self=skip_self,
                 )
+                bound_imp = _fn_base_imports(helper, base_imp)
+                sig_spans: set[int] = set()
+                sig_args, _ = _call_strings(call, snap, sig_spans)
+                env_sig = tuple(sorted((k, tuple(id(b.expr) for b in v)) for k, v in bound_env.items()))
+                imp_sig = tuple(sorted((k, v) for k, v in bound_imp.items() if v in {"module", "func"}))
+                key = (id(helper), id(next_cls) if next_cls is not None else 0, tuple(sig_args), env_sig, imp_sig)
+                if key not in seen_calls and len(seen_calls) < 64:
+                    seen_calls.add(key)
+                    if id(helper) not in visited_ids:
+                        visited_ids.add(id(helper))
+                        visited_nodes.append(helper)
+                    new_scope_id = next_scope_id
+                    next_scope_id += 1
+                    queue.append(
+                        (
+                            helper,
+                            next_cls,
+                            next_def_cls,
+                            bound_env,
+                            bound_imp,
+                            bound_syms,
+                            call_frames,
+                            new_scope_id,
+                            target_scope_id > 0,
+                            depth + 1,
+                        )
+                    )
 
     used_spans: set[int] = set()
     sub_call_spans: set[int] = set()
     matched_bins: set[str] = set()
-    for call, snap, imp_snap in all_calls:
+    for call, snap, imp_snap, _sym_snap, _sc in all_calls:
         if not _is_subprocess_call(call, imp_snap):
             continue
         sub_call_spans.update(_span(call))
@@ -1235,8 +1677,28 @@ def _missing_shims(
                 matched_bins.add(binary)
 
     if not matched_bins:
-        return []
-    node_lines = sorted({ln for n in visited_nodes for ln in range(n.lineno, (n.end_lineno or n.lineno) + 1)})
+        return (assert_acc[0], assert_acc[1]), []
+    unvisited_lines: set[int] = set()
+    for n in visited_nodes:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for child in ast.walk(n):
+                if child is n:
+                    continue
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and id(child) not in visited_ids:
+                    start = child.body[0].lineno if child.body else child.lineno
+                    end = child.end_lineno or start
+                    unvisited_lines.update(range(start, end + 1))
+                elif isinstance(child, ast.Lambda) and id(child) not in visited_ids:
+                    unvisited_lines.update(_span(child))
+    node_lines = sorted(
+        {
+            ln
+            for n in visited_nodes
+            if not isinstance(n, ast.Lambda)
+            for ln in _span(n)
+            if ln not in unvisited_lines
+        }
+    )
     non_sub = "\n".join(
         lines[ln - 1]
         for ln in node_lines
@@ -1250,7 +1712,7 @@ def _missing_shims(
         named = any(tok in non_sub for tok in (f'"{binary}"', f"'{binary}'", f"/{binary}"))
         if not (named and any(tok in non_sub for tok in _SHIM_TOKENS)):
             missing.add(binary)
-    return sorted(missing)
+    return (assert_acc[0], assert_acc[1]), sorted(missing)
 
 
 def analyze_source(source: str, path: str = "<string>") -> list[Finding]:
@@ -1261,14 +1723,33 @@ def analyze_source(source: str, path: str = "<string>") -> list[Finding]:
 
     lines = source.splitlines()
     module_env = _module_bindings(tree)
-    module_imports = _collect_calls_in_stmts(tree.body, {}, {}, [])[1]
-    helpers = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and not _is_test_func(n)}
     classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
-    class_methods = {
-        id(cls): {
-            m.name: m for m in cls.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and not _is_test_func(m)
-        }
-        for cls in classes.values()
+    class_methods: dict[int, dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, int]]] = {}
+    resolved_bases: dict[int, list[ast.ClassDef]] = {}
+    _, module_imports, _, raw_module_syms = _collect_calls_in_stmts(
+        tree.body,
+        {},
+        {},
+        [],
+        module_classes=classes,
+        class_methods=class_methods,
+        resolved_bases=resolved_bases,
+    )
+    helpers = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and not _is_test_func(n)}
+    for cls in classes.values():
+        class_methods.setdefault(
+            id(cls),
+            {
+                m.name: (m, 0)
+                for m in cls.body
+                if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and not _is_test_func(m)
+            },
+        )
+    test_names = {n.name for n in tree.body if _is_test_func(n)}
+    module_syms: _SymMap = {
+        k: [s for s in v if not (isinstance(s, _FnSym) and _is_test_func(s.node))]
+        for k, v in raw_module_syms.items()
+        if k not in test_names or not any(isinstance(s, _FnSym) and s.node.name == k for s in v)
     }
     findings: list[Finding] = []
     targets: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef | None]] = []
@@ -1284,10 +1765,20 @@ def analyze_source(source: str, path: str = "<string>") -> list[Finding]:
     for fn, owner_cls in targets:
         if _has_reasoned_allow(fn, lines):
             continue
-        mock_n, real_n = _count_asserts(fn.body)
+        (mock_n, real_n), missing = _analyze_test_fn(
+            fn,
+            owner_cls,
+            helpers,
+            classes,
+            class_methods,
+            module_env,
+            module_imports,
+            module_syms,
+            resolved_bases,
+            lines,
+        )
         if mock_n > 0 and real_n == 0:
             findings.append(Finding("class_A_mock_only", path, fn.name, fn.lineno, f"mock_asserts={mock_n} real_asserts=0"))
-        missing = _missing_shims(fn, owner_cls, helpers, classes, class_methods, module_env, module_imports, lines)
         if missing:
             findings.append(Finding("class_C_destructive_unshimmed", path, fn.name, fn.lineno, f"missing_shims={missing}"))
     return findings
