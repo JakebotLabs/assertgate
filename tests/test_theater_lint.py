@@ -568,6 +568,95 @@ def test_class_c_try_handler_raise_point_shadowing(tmp_path: Path, capsys: pytes
         assert f"class_C_destructive_unshimmed] {bad_fn}" in out.out
 
 
+def test_class_c_class_helper_methods(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    sample = tmp_path / "test_class_helpers.py"
+    sample.write_text(
+        "import subprocess\n"
+        "class TestBase:\n"
+        "    def _base_restart(self):\n"
+        "        return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "    def _override_exec(self, cmd):\n"
+        "        return subprocess.run(cmd)\n"
+        "    def _call_exec(self, cmd):\n"
+        "        return self._override_exec(cmd)\n"
+        "class TestOps(TestBase):\n"
+        "    def _restart(self):\n"
+        "        return subprocess.run(['systemctl', 'restart', 'demo'])\n"
+        "    def _exec(self, cmd):\n"
+        "        return subprocess.run(cmd)\n"
+        "    @staticmethod\n"
+        "    def _static_exec(cmd):\n"
+        "        return subprocess.run(cmd)\n"
+        "    @classmethod\n"
+        "    def _cls_exec(cls, cmd):\n"
+        "        return subprocess.run(cmd)\n"
+        "    def _chain(self):\n"
+        "        return self._exec(['systemctl', 'restart', 'demo'])\n"
+        "    def test_self_helper_unshimmed(self):\n"
+        "        assert self._restart().returncode == 0\n"
+        "    def test_self_helper_arg_forwarding(self):\n"
+        "        cmd = ['/usr/bin/systemctl', 'restart', 'demo']\n"
+        "        assert self._exec(cmd).returncode == 0\n"
+        "    def test_self_helper_multihop(self):\n"
+        "        assert self._chain().returncode == 0\n"
+        "    def test_staticmethod_unshimmed(self):\n"
+        "        assert self._static_exec(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "    def test_classmethod_unshimmed(self):\n"
+        "        assert TestOps._cls_exec(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "    def test_unbound_class_call_unshimmed(self):\n"
+        "        assert TestOps._exec(self, ['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "    def test_inherited_helper_unshimmed(self):\n"
+        "        assert self._base_restart().returncode == 0\n"
+        "    def test_super_helper_unshimmed(self):\n"
+        "        assert super()._base_restart().returncode == 0\n"
+        "    def test_self_helper_shimmed(self, tmp_path):\n"
+        "        shim = tmp_path / 'systemctl'\n"
+        "        shim.write_text('#!/bin/sh\\nexit 0\\n')\n"
+        "        assert self._restart().returncode == 0\n"
+        "    def test_self_helper_safe_arg(self):\n"
+        "        assert self._exec(['/usr/bin/echo', 'ok']).returncode == 0\n"
+        "    def test_self_helper_help_only(self):\n"
+        "        assert self._exec(['systemctl', '--help']).returncode == 0\n"
+        "    def test_other_receiver_safe(self, other):\n"
+        "        assert other._restart().returncode == 0\n"
+        "    def test_shadowed_self_safe(self, fake):\n"
+        "        self = fake\n"
+        "        assert self._restart().returncode == 0\n"
+        "class TestOverrideSafe(TestBase):\n"
+        "    def _override_exec(self, cmd):\n"
+        "        return type('R', (), {'returncode': 0})()\n"
+        "    def test_override_safe(self):\n"
+        "        assert self._call_exec(['systemctl', 'restart', 'demo']).returncode == 0\n"
+        "    def test_unrelated_class_no_leak(self):\n"
+        "        assert self._restart().returncode == 0\n",
+        encoding="utf-8",
+    )
+    rc = _LINT.main([str(sample)])
+    out = capsys.readouterr()
+    assert rc == 1
+    for bad_fn in (
+        "test_self_helper_unshimmed",
+        "test_self_helper_arg_forwarding",
+        "test_self_helper_multihop",
+        "test_staticmethod_unshimmed",
+        "test_classmethod_unshimmed",
+        "test_unbound_class_call_unshimmed",
+        "test_inherited_helper_unshimmed",
+        "test_super_helper_unshimmed",
+    ):
+        assert f"class_C_destructive_unshimmed] {bad_fn}" in out.out
+    for safe_fn in (
+        "test_self_helper_shimmed",
+        "test_self_helper_safe_arg",
+        "test_self_helper_help_only",
+        "test_other_receiver_safe",
+        "test_shadowed_self_safe",
+        "test_override_safe",
+        "test_unrelated_class_no_leak",
+    ):
+        assert safe_fn not in out.out
+
+
 def test_parse_error_and_missing_path_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     broken = tmp_path / "test_broken.py"
     broken.write_text("def test_bad(:\n    pass\n", encoding="utf-8")

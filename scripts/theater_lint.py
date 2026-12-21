@@ -564,16 +564,129 @@ def _bind_call_args(
     call: ast.Call,
     caller_env: dict[str, list[_Binding]],
     base_env: dict[str, list[_Binding]],
+    skip_self: bool = False,
 ) -> dict[str, list[_Binding]]:
     bound = dict(base_env)
     span = _span(call)
     params = [p.arg for p in (*helper.args.posonlyargs, *helper.args.args)]
+    if skip_self and params:
+        params = params[1:]
     for param, arg in zip(params, call.args):
         bound[param] = [_Binding(arg, caller_env, span)]
     for kw in call.keywords:
         if kw.arg:
             bound[kw.arg] = [_Binding(kw.value, caller_env, span)]
     return bound
+
+
+def _fn_param_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    names = {p.arg for p in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)}
+    if fn.args.vararg is not None:
+        names.add(fn.args.vararg.arg)
+    if fn.args.kwarg is not None:
+        names.add(fn.args.kwarg.arg)
+    return names
+
+
+def _decorator_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    out: set[str] = set()
+    for dec in fn.decorator_list:
+        chain = _attr_chain(dec)
+        if chain:
+            out.add(chain.rsplit(".", 1)[-1])
+    return out
+
+
+def _receiver_name(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+    params = [*fn.args.posonlyargs, *fn.args.args]
+    return params[0].arg if params else None
+
+
+def _class_bases(
+    cls: ast.ClassDef,
+    classes: dict[str, ast.ClassDef],
+    *,
+    include_self: bool = True,
+) -> list[ast.ClassDef]:
+    out: list[ast.ClassDef] = []
+    seen: set[int] = set()
+    queue = (
+        [cls]
+        if include_self
+        else [classes[b.id] for b in cls.bases if isinstance(b, ast.Name) and b.id in classes]
+    )
+    while queue:
+        cur = queue.pop(0)
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        out.append(cur)
+        for base in cur.bases:
+            if isinstance(base, ast.Name) and base.id in classes:
+                queue.append(classes[base.id])
+    return out
+
+
+def _lookup_class_method(
+    cls: ast.ClassDef,
+    name: str,
+    classes: dict[str, ast.ClassDef],
+    class_methods: dict[int, dict[str, ast.FunctionDef | ast.AsyncFunctionDef]],
+    *,
+    include_self: bool = True,
+) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef] | None:
+    for base in _class_bases(cls, classes, include_self=include_self):
+        method = class_methods.get(id(base), {}).get(name)
+        if method is not None:
+            return method, base
+    return None
+
+
+def _resolve_helper_call(
+    call: ast.Call,
+    cur_fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    cur_cls: ast.ClassDef | None,
+    def_cls: ast.ClassDef | None,
+    snap: dict[str, list[_Binding]],
+    helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    classes: dict[str, ast.ClassDef],
+    class_methods: dict[int, dict[str, ast.FunctionDef | ast.AsyncFunctionDef]],
+) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef | None, ast.ClassDef | None, bool] | None:
+    cur_params = _fn_param_names(cur_fn)
+    if isinstance(call.func, ast.Name) and call.func.id in helpers:
+        if call.func.id not in cur_params and call.func.id not in snap:
+            return helpers[call.func.id], None, None, False
+        return None
+    if not isinstance(call.func, ast.Attribute):
+        return None
+    attr = call.func.attr
+    recv = call.func.value
+    cur_decs = _decorator_names(cur_fn)
+    if (
+        isinstance(recv, ast.Call)
+        and isinstance(recv.func, ast.Name)
+        and recv.func.id == "super"
+        and def_cls is not None
+        and "staticmethod" not in cur_decs
+    ):
+        hit = _lookup_class_method(def_cls, attr, classes, class_methods, include_self=False)
+        if hit is not None:
+            method, found_cls = hit
+            return method, cur_cls, found_cls, "staticmethod" not in _decorator_names(method)
+    if isinstance(recv, ast.Name):
+        recv_param = _receiver_name(cur_fn)
+        if cur_cls is not None and "staticmethod" not in cur_decs and recv.id == recv_param and recv.id not in snap:
+            hit = _lookup_class_method(cur_cls, attr, classes, class_methods, include_self=True)
+            if hit is not None:
+                method, found_cls = hit
+                return method, cur_cls, found_cls, "staticmethod" not in _decorator_names(method)
+        if recv.id in classes and recv.id not in snap and recv.id not in cur_params:
+            target_cls = classes[recv.id]
+            hit = _lookup_class_method(target_cls, attr, classes, class_methods, include_self=True)
+            if hit is not None:
+                method, found_cls = hit
+                return method, target_cls, found_cls, "classmethod" in _decorator_names(method)
+    return None
 
 
 def _is_subprocess_call(call: ast.Call, imports: dict[str, str]) -> bool:
@@ -591,41 +704,55 @@ def _is_subprocess_call(call: ast.Call, imports: dict[str, str]) -> bool:
 
 def _missing_shims(
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    owner_cls: ast.ClassDef | None,
     helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    classes: dict[str, ast.ClassDef],
+    class_methods: dict[int, dict[str, ast.FunctionDef | ast.AsyncFunctionDef]],
     module_env: dict[str, list[_Binding]],
     module_imports: dict[str, str],
     lines: list[str],
 ) -> list[str]:
     visited_nodes: list[ast.FunctionDef | ast.AsyncFunctionDef] = [fn]
-    seen_calls: set[tuple[str, tuple[str, ...]]] = set()
-    queue: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, dict[str, list[_Binding]], dict[str, str], int]] = [
-        (fn, dict(module_env), _fn_base_imports(fn, module_imports), 0)
-    ]
+    seen_calls: set[tuple[int, int, tuple[str, ...]]] = set()
+    queue: list[
+        tuple[
+            ast.FunctionDef | ast.AsyncFunctionDef,
+            ast.ClassDef | None,
+            ast.ClassDef | None,
+            dict[str, list[_Binding]],
+            dict[str, str],
+            int,
+        ]
+    ] = [(fn, owner_cls, owner_cls, dict(module_env), _fn_base_imports(fn, module_imports), 0)]
     all_calls: list[tuple[ast.Call, dict[str, list[_Binding]], dict[str, str]]] = []
     while queue and len(all_calls) < 512:
-        cur, cur_env, cur_imports, depth = queue.pop(0)
+        cur, cur_cls, def_cls, cur_env, cur_imports, depth = queue.pop(0)
         cur_calls: list[tuple[ast.Call, dict[str, list[_Binding]], dict[str, str]]] = []
         _collect_calls_in_stmts(cur.body, cur_env, cur_imports, cur_calls)
         all_calls.extend(cur_calls)
         if depth >= 8:
             continue
         for call, snap, _imp_snap in cur_calls:
-            if isinstance(call.func, ast.Name) and call.func.id in helpers:
-                helper = helpers[call.func.id]
-                sig_spans: set[int] = set()
-                sig_args, _ = _call_strings(call, snap, sig_spans)
-                key = (helper.name, tuple(sig_args))
-                if key not in seen_calls and len(seen_calls) < 64:
-                    seen_calls.add(key)
-                    visited_nodes.append(helper)
-                    queue.append(
-                        (
-                            helper,
-                            _bind_call_args(helper, call, snap, module_env),
-                            _fn_base_imports(helper, module_imports),
-                            depth + 1,
-                        )
+            resolved = _resolve_helper_call(call, cur, cur_cls, def_cls, snap, helpers, classes, class_methods)
+            if resolved is None:
+                continue
+            helper, next_cls, next_def_cls, skip_self = resolved
+            sig_spans: set[int] = set()
+            sig_args, _ = _call_strings(call, snap, sig_spans)
+            key = (id(helper), id(next_cls) if next_cls is not None else 0, tuple(sig_args))
+            if key not in seen_calls and len(seen_calls) < 64:
+                seen_calls.add(key)
+                visited_nodes.append(helper)
+                queue.append(
+                    (
+                        helper,
+                        next_cls,
+                        next_def_cls,
+                        _bind_call_args(helper, call, snap, module_env, skip_self=skip_self),
+                        _fn_base_imports(helper, module_imports),
+                        depth + 1,
                     )
+                )
 
     used_spans: set[int] = set()
     sub_call_spans: set[int] = set()
@@ -670,16 +797,31 @@ def analyze_source(source: str, path: str = "<string>") -> list[Finding]:
     module_env = _module_bindings(tree)
     module_imports = _collect_calls_in_stmts(tree.body, {}, {}, [])[1]
     helpers = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and not _is_test_func(n)}
+    classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+    class_methods = {
+        id(cls): {
+            m.name: m for m in cls.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and not _is_test_func(m)
+        }
+        for cls in classes.values()
+    }
     findings: list[Finding] = []
-    targets = [fn for node in tree.body for fn in (node.body if isinstance(node, ast.ClassDef) else [node]) if _is_test_func(fn)]
-    for fn in targets:
-        assert isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+    targets: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef | None]] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            for member in node.body:
+                if _is_test_func(member):
+                    assert isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    targets.append((member, node))
+        elif _is_test_func(node):
+            assert isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            targets.append((node, None))
+    for fn, owner_cls in targets:
         if _has_reasoned_allow(fn, lines):
             continue
         mock_n, real_n = _count_asserts(fn.body)
         if mock_n > 0 and real_n == 0:
             findings.append(Finding("class_A_mock_only", path, fn.name, fn.lineno, f"mock_asserts={mock_n} real_asserts=0"))
-        missing = _missing_shims(fn, helpers, module_env, module_imports, lines)
+        missing = _missing_shims(fn, owner_cls, helpers, classes, class_methods, module_env, module_imports, lines)
         if missing:
             findings.append(Finding("class_C_destructive_unshimmed", path, fn.name, fn.lineno, f"missing_shims={missing}"))
     return findings
