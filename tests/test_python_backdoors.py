@@ -62,19 +62,20 @@ def test_scope_resolution_class_shadows_and_late_imports() -> None:
         "import os\nclass C:\n    os = object()\n    Exception = ValueError\n    def m_env(self): return os.getenv('PYTEST_CURRENT_TEST')\n"
         "    def m_exc(self):\n        try: missing()\n        except Exception: pass\n    fn = lambda self: os.getenv('PYTEST_CURRENT_TEST')\n"
         "    xs = [os.getenv('PYTEST_CURRENT_TEST') for _ in (1,)]\n    class Inner:\n        def deep(self): return os.getenv('PYTEST_CURRENT_TEST')\n"
-        "    body_ok = os.getenv('PYTEST_CURRENT_TEST')\n    def default_ok(self, x=os.getenv('PYTEST_CURRENT_TEST')): return x\n"
+        "        body_p = os.getenv('PYTEST_CURRENT_TEST')\n        def def_p(self, x=os.getenv('PYTEST_CURRENT_TEST')): return x\n        try: missing()\n        except Exception: pass\n    body_ok = os.getenv('PYTEST_CURRENT_TEST')\n    def default_ok(self, x=os.getenv('PYTEST_CURRENT_TEST')): return x\n"
     )
     cls_hits = scan_python_src_backdoors("src/cls.py", "", cls_bad)
-    assert len(cls_hits) == 5 and _syms(cls_hits) == {(RuleId.SRC_TEST_BACKDOOR, s) for s in ("<module>.C.m_env", "<module>.C.m_exc", "<module>.C", "<module>.C.Inner.deep")}
+    assert len(cls_hits) == 8 and _syms(cls_hits) == {(RuleId.SRC_TEST_BACKDOOR, s) for s in ("<module>.C.m_env", "<module>.C.m_exc", "<module>.C", "<module>.C.Inner", "<module>.C.Inner.deep")}
     late_bad = (
         "import builtins\nos = object()\nException = ValueError\ndef f_env(): return os.getenv('PYTEST_CURRENT_TEST')\n"
         "def f_exc():\n    try: missing()\n    except Exception: pass\ndef outer():\n    os = object()\n    def inner():\n        global os\n        return os.getenv('PYTEST_CURRENT_TEST')\n    return inner()\n"
         "def nested_late():\n    os = object()\n    def inner(): return os.getenv('PYTEST_CURRENT_TEST')\n    import os\n    return inner()\n"
         "def local_shadow_ok():\n    def inner(): return os.getenv('PYTEST_CURRENT_TEST')\n    os = object()\n    return inner()\nimport os\nException = builtins.Exception\n"
     )
-    assert _syms(scan_python_src_backdoors("src/late.py", "", late_bad)) == {(RuleId.SRC_TEST_BACKDOOR, s) for s in ("<module>.f_env", "<module>.f_exc", "<module>.outer.inner", "<module>.nested_late.inner")}
-    assert _syms(scan_python_src_backdoors("src/del_exc.py", "", "Exception = ValueError\ndef g():\n    try: missing()\n    except Exception: pass\ndel Exception\n")) == {(RuleId.SRC_TEST_BACKDOOR, "<module>.g")}
-    assert _syms(scan_python_src_backdoors("src/after.py", "", "import os\ndef f(): return os.getenv('PYTEST_CURRENT_TEST')\nf()\nos = object()\n")) == {(RuleId.SRC_TEST_BACKDOOR, "<module>.f")}
+    assert _syms(scan_python_src_backdoors("src/late.py", "", late_bad)) == {(RuleId.SRC_TEST_BACKDOOR, s) for s in ("<module>.f_env", "<module>.f_exc", "<module>.outer.inner", "<module>.nested_late.inner")} and scan_python_src_backdoors("src/ni.py", "", "class O:\n    import os\n    class I:\n        x = os.getenv('PYTEST_CURRENT_TEST')\n") == []
+    assert _syms(scan_python_src_backdoors("src/del_exc.py", "", "Exception = ValueError\ndef g():\n    try: missing()\n    except Exception: pass\ndel Exception\n")) == {(RuleId.SRC_TEST_BACKDOOR, "<module>.g")} and _syms(scan_python_src_backdoors("src/after.py", "", "import os\ndef f(): return os.getenv('PYTEST_CURRENT_TEST')\nf()\nos = object()\n")) == {(RuleId.SRC_TEST_BACKDOOR, "<module>.f")}
+    bd = "import os\nException = ValueError\nif flag: del Exception\ntry: missing()\nexcept Exception: pass\ndef branch_hit(flag):\n    import os\n    if flag: os = object()\n    return os.getenv('PYTEST_CURRENT_TEST')\ndef g_del_exc():\n    global Exception\n    del Exception\n    try: missing()\n    except Exception: pass\ndef loc_del_os():\n    os = object()\n    del os\n    return os.getenv('PYTEST_CURRENT_TEST')\ndef loc_del_exc():\n    Exception = ValueError\n    del Exception\n    try: missing()\n    except Exception: pass\n"
+    assert _syms(scan_python_src_backdoors("src/bd.py", "Exception = ValueError\n", bd)) == {(RuleId.SRC_TEST_BACKDOOR, s) for s in ("<module>", "<module>.branch_hit", "<module>.g_del_exc")}
 
 def test_recursive_function_and_method_renames() -> None:
     rec_old = "import os\ndef old_n(n): return os.getenv('PYTEST_CURRENT_TEST') if n <= 0 else old_n(n - 1)\nclass C:\n    def m_old(self, n): return os.getenv('PYTEST_CURRENT_TEST') if n <= 0 else self.m_old(n - 1)\n"
