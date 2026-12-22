@@ -12,6 +12,7 @@ _TRACKED_ALIASES, _FN_NODES, _Hit, _Key, _Map = _ENV_MAP_ROOTS | _ENV_GET_CALLS 
 _arg_names = lambda args: {x.arg for x in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg) if x is not None}
 _is_noop_body, _bind_args = (lambda stmts: bool(stmts) and all(isinstance(s, ast.Pass) or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)) for s in stmts)), (lambda args, a, c: [_shadow(arg, a, c) for arg in _arg_names(args)])
 def _const_str(node: ast.AST, c: _Map) -> str | None:
+    if isinstance(node, ast.NamedExpr): return _const_str(node.value, c)
     if isinstance(node, ast.Constant): return node.value if isinstance(node.value, str) else (node.value.decode("utf-8", "ignore") if isinstance(node.value, bytes) else None)
     if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load): return c.get(node.id)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
@@ -34,7 +35,6 @@ def _is_env_map(node: ast.AST, a: _Map, c: _Map, allow_keys: bool = False) -> tu
         if isinstance(node.func, ast.Attribute) and not node.args and not node.keywords:
             if node.func.attr == "copy": return (_is_env_map(node.func.value, a, c)[0], True)
             if allow_keys and node.func.attr == "keys": return _is_env_map(node.func.value, a, c)
-        return False, False
     res = _resolve(node, a, c); return (True, False) if res in _ENV_MAP_ROOTS else ((True, True) if res and res.endswith("#copy") else (False, False))
 def _broad_exc_name(node: ast.expr | None, a: _Map, c: _Map) -> str | None:
     if node is None: return "bare"
@@ -97,8 +97,8 @@ def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, t
     def check_env_call(node: ast.Call, scope: str, c: _Map) -> None:
         key_node = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "key"), None)
         if key_node is not None and (var := _const_str(key_node, c)) in _TEST_ENV_VARS: add(scope, "env", var, node, f"test-environment probe '{var}' added in src")
-    def scan_expr(node: ast.AST, scope: str, a: _Map, c: _Map, stmt_expr: bool = False, pend: list | None = None, cls_encl: tuple | None = None, defer: bool = True) -> None:
-        se = lambda ch, ca=a, cc=c, st=False, p=pend, ce=cls_encl, d=defer: scan_expr(ch, scope, ca, cc, st, p, ce, d)
+    def scan_expr(node: ast.AST, scope: str, a: _Map, c: _Map, stmt_expr: bool = False, pend: list | None = None, cls_encl: tuple | None = None, defer: bool = True, wt: tuple[tuple[_Map, _Map], ...] = (), fp: bool = True) -> None:
+        se = lambda ch, ca=a, cc=c, st=False, p=pend, ce=cls_encl, d=defer, w=wt, f=fp: scan_expr(ch, scope, ca, cc, st, p, ce, d, w, f)
         if isinstance(node, ast.Call):
             if _resolve(node.func, a, c) in _ENV_GET_CALLS: check_env_call(node, scope, c)
             elif isinstance(node.func, ast.Attribute) and node.func.attr in {"get", "pop"}:
@@ -116,14 +116,27 @@ def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, t
             [se(d) for d in (*node.args.defaults, *(x for x in node.args.kw_defaults if x is not None))]
             if defer and (cls_encl is not None or pend is not None):
                 tgt, da, dc = cls_encl if cls_encl is not None else (pend, dict(a), dict(c)); add_pend(tgt, node, scope, da, dc); return
-            la, lc = dict(a), dict(c); _bind_args(node.args, la, lc); return se(node.body, la, lc, d=False)
+            la, lc = dict(a), dict(c); _bind_args(node.args, la, lc); return se(node.body, la, lc, d=False, w=())
         elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-            ca, cc = (dict(cls_encl[1]), dict(cls_encl[2])) if cls_encl is not None else (dict(a), dict(c))
-            for i, gen in enumerate(node.generators):
-                se(gen.iter) if i == 0 else se(gen.iter, ca, cc, p=None, ce=None, d=False); _bind_target(gen.target, ca, cc)
-                [se(cond, ca, cc, p=None, ce=None, d=False) for cond in gen.ifs]
-            [se(ch, ca, cc, p=None, ce=None, d=False) for ch in ((node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,))]; return
-        elif isinstance(node, ast.NamedExpr): se(node.value); return _bind_target(node.target, a, c, node.value)
+            nw = () if cls_encl is not None else (*wt, (a, c)); se(node.generators[0].iter, w=nw)
+            ba, bc = (dict(cls_encl[1]), dict(cls_encl[2])) if cls_encl is not None else (dict(a), dict(c)); ha, hc, seen = dict(ba), dict(bc), set()
+            while len(seen) < 16 and (sk := (tuple(sorted(ha.items())), tuple(sorted(hc.items())))) not in seen:
+                seen.add(sk); ca, cc, nf = dict(ha), dict(hc), fp and len(seen) == 1
+                for i, gen in enumerate(node.generators):
+                    (se(gen.iter, ca, cc, p=None, ce=None, d=False, w=nw, f=nf) if i else None); _bind_target(gen.target, ca, cc)
+                    [se(cond, ca, cc, p=None, ce=None, d=False, w=nw, f=nf) for cond in gen.ifs]
+                [se(ch, ca, cc, p=None, ce=None, d=False, w=nw, f=nf) for ch in ((node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,))]
+                ha, hc = _merge_maps(ba, [ba, ca], keep_imports=True), {**bc, **{k: v for k, v in cc.items() if k not in bc or v in _TEST_ENV_VARS}}
+            return
+        elif isinstance(node, ast.NamedExpr):
+            se(node.value)
+            if wt and isinstance(node.target, ast.Name):
+                nm, val, cv = node.target.id, _val_alias(node.value, a, c), _const_str(node.value, c)
+                for ta, tc in wt:
+                    if val: ta[nm] = "os.environ" if (val == "os.environ#copy" and ta.get(nm) == "os.environ") else val; tc.pop(nm, None)
+                    elif nm not in ta and nm not in _BUILTINS: ta[nm] = ""
+                    if cv is not None and (fp or nm not in tc or cv in _TEST_ENV_VARS): tc[nm] = cv
+            return _bind_target(node.target, a, c, node.value)
         [se(ch) for ch in ast.iter_child_nodes(node)]
     def flush(pend: list, end_a: _Map, end_c: _Map) -> None:
         for node, qname, da, _dc in pend:
