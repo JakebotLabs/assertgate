@@ -14,7 +14,7 @@ _MULTI_OPS = (
 _SINGLE_PUNC, _BLOCK_COND_KW = frozenset("()[]{},;:."), frozenset({"if", "while", "for", "with"})
 _REGEX_KW = frozenset({"return", "throw", "case", "in", "instanceof", "typeof", "void", "delete", "new", "yield", "await", "else", "do", "default", "extends", "break", "continue", "debugger"})
 _EXPR_PREFIX_KW, _NON_LHS_KW = (_REGEX_KW - {"else", "do", "default", "break", "continue", "debugger"}) | {"as", "satisfies", "keyof"}, _REGEX_KW | {"const", "let", "var", "using"}
-_TEST_EXT_RE, _SRC_EXT_RE = re.compile(r"\.(?:test|spec)\.[cm]?[jt]sx?$"), re.compile(r"\.[cm]?[jt]sx?$")
+_TEST_EXT_RE, _SRC_EXT_RE, _TS_EXT_RE = re.compile(r"\.(?:test|spec)\.[cm]?[jt]sx?$"), re.compile(r"\.[cm]?[jt]sx?$"), re.compile(r"\.[cm]?tsx?$", re.I)
 _SKIP_DIR_SEGS, _NOISE_STEM_RE = frozenset({"__tests__", "tests", "test", "src"}), re.compile(r"[-_]")
 _OPEN_CLOSE, _CLOSERS, _TYPE_SEP_OPS = {"(": ")", "[": "]", "{": "}"}, frozenset(")]}"), frozenset({"&", "|", "?", "=>"})
 Tok, Comment = NamedTuple("Tok", [("kind", str), ("val", str), ("line", int)]), NamedTuple("Comment", [("line", int), ("end_line", int), ("text", str), ("line_only", bool)])
@@ -159,16 +159,16 @@ def match_delims(toks: list[Tok]) -> dict[int, int]:
         elif t.kind == "punc" and t.val in _CLOSERS and stack and _OPEN_CLOSE[toks[stack[-1]].val] == t.val: out[stack.pop()] = idx
     return out
 
-def split_args(toks: list[Tok], open_p: int, close_p: int, m: dict[int, int]) -> list[list[Tok]]:
-    """Split a balanced call/list slice on top-level commas."""
+def split_args(toks: list[Tok], open_p: int, close_p: int, m: dict[int, int], is_ts: bool = False) -> list[list[Tok]]:
+    """Split a balanced call/list slice on top-level commas (JS-safe unless `is_ts=True`)."""
     args, cur, i = [], [], open_p + 1
     while i < close_p:
         t = toks[i]
         if t.kind == "punc" and t.val in _OPEN_CLOSE and i in m: cur.extend(toks[i : m[i] + 1]); i = m[i] + 1; continue
-        if t.kind == "op" and t.val == "<" and i < (j := skip_generic(toks, i)) < close_p: cur.extend(toks[i:j]); i = j; continue
+        if is_ts and t.kind == "op" and t.val == "<" and i < (j := skip_generic(toks, i)) < close_p: cur.extend(toks[i:j]); i = j; continue
         if t.kind == "punc" and t.val == ",": args.append(cur); cur = []; i += 1; continue
         cur.append(t); i += 1
-    return [*args, cur] if (cur or args) else args
+    return [*args, cur] if cur else args
 
 def skip_generic(toks: list[Tok], i: int) -> int:
     """Advance past a balanced TS `<...>` type argument list immediately before `(`."""
@@ -191,6 +191,7 @@ def skip_generic(toks: list[Tok], i: int) -> int:
     if depth != 0 or j >= len(toks) or toks[j].val != "(": return i
     return j if (j + 1 < len(toks) and toks[j + 1].val == ")") or (getattr(toks[i], "tight", True) and getattr(toks[j], "tight", True)) else i
 
+def is_ts_path(path: str) -> bool: return bool(_TS_EXT_RE.search(path))
 def unquote_str(tok: Tok) -> str | None:
     """Return unquoted text for static `str` tokens (excludes interpolated `tpl`)."""
     return tok.val[1:-1] if tok.kind == "str" and len(tok.val) >= 2 and tok.val[0] in "'\"`" and tok.val[-1] == tok.val[0] else None

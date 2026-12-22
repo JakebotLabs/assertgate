@@ -1,6 +1,6 @@
 """Tests for TS/JS stdlib lexer and structural helpers."""
 from assertgate.models import RuleId
-from assertgate.rules.ts_js_lexer import match_delims, norm_mod_stem, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str
+from assertgate.rules.ts_js_lexer import is_ts_path, match_delims, norm_mod_stem, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str
 
 def test_tokenize_strings_templates_regex_and_division() -> None:
     src = r"""
@@ -28,7 +28,7 @@ def test_delims_args_generics_and_stems() -> None:
     idx = skip_generic(toks, 1)
     assert toks[idx].val == "("
     m = match_delims(toks)
-    args = split_args(toks, idx, m[idx], m)
+    args = split_args(toks, idx, m[idx], m, is_ts=True)
     assert len(args) == 3 and [t.val for t in args[2]] == ["'ok'"]
     assert skip_generic(tokenize_ts("a < b && c > (d)")[0], 1) == 1 and skip_generic(tokenize_ts("a < b; c > (d)")[0], 1) == 1
     assert norm_mod_stem("./auth.ts") == "auth" and norm_mod_stem("../src/billing-service.ts") == "billingservice" and norm_mod_stem("@/lib/db") == "db"
@@ -73,7 +73,7 @@ def test_expr_brace_division_and_generic_split_args() -> None:
         ("const f = () => {}\n/r6/.test(x); lbl: { break lbl; } /r7/.test(x); const z = class extends { a: 1 }.constructor {} / 2; value as { value: number } / 2 / 3; value satisfies { value: number } / 2 / 3; value as keyof { value: number } / 2; { v: 6 } satisfies { a: { b: number } } / 2; value as { a: number } | { b: number } / 2; obj.as / 2 + obj?.satisfies / 2 + as / 2 + satisfies / 2; if (value as { v: number }) /r8/.test(x); export { a as b }\n/r9/.test(x);", [f"/r{i}/" for i in range(6, 10)], ["/"] * 12),
     )
     assert [([t.val for t in tokenize_ts(s)[0] if t.kind == "regex"], [t.val for t in tokenize_ts(s)[0] if t.kind == "op" and t.val == "/"]) for s, _, _ in exprs] == [(r, d) for _, r, d in exprs]
-    def _args(s: str) -> list[list[str]]: toks, _ = tokenize_ts(s); m = match_delims(toks); op = next(k for k, t in enumerate(toks) if t.val == "("); return [[t.val for t in a] for a in split_args(toks, op, m[op], m)]
-    assert _args("fn(g<A, B>(), c)") == [["g", "<", "A", ",", "B", ">", "(", ")"], ["c"]] and _args("fn(g<A, B>(x), c)") == [["g", "<", "A", ",", "B", ">", "(", "x", ")"], ["c"]] and _args("fn(g<1, -2>(x), c)") == [["g", "<", "1", ",", "-", "2", ">", "(", "x", ")"], ["c"]] and _args("fn(a < b, c > d)") == [["a", "<", "b"], ["c", ">", "d"]] and _args("fn(a < b, c > (d), e)") == [["a", "<", "b"], ["c", ">", "(", "d", ")"], ["e"]]
-    assert [len(_args(s)) for s in ("fn(g<Record<string, [A, () => B]>, Map<string, number>>(h<C, D>()), c)", "fn(g<A extends B ? C : D>(x), c)", "fn(g<A, B> (), c)", "fn(a < b, c > (d), e)", "fn(a < b, c >(d), e)", "fn(a<b, c> (d), e)", "fn(a<b + 1, c>(d), e)", "fn(a<b - 1, c>(d), e)", "fn(a<, b>(), c)", "fn(a<b, c |>(), d)", "fn(a < b && c > (d), e)")] == [2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 2]
+    def _args(s: str, is_ts: bool = False) -> list[list[str]]: toks, _ = tokenize_ts(s); m = match_delims(toks); op = next(k for k, t in enumerate(toks) if t.val == "("); return [[t.val for t in a] for a in split_args(toks, op, m[op], m, is_ts=is_ts)]
+    assert _args("fn(a<b,c>(d),e)") == [["a", "<", "b"], ["c", ">", "(", "d", ")"], ["e"]] and _args("fn(a<b,c>(d),e)", is_ts_path("a.js")) == [["a", "<", "b"], ["c", ">", "(", "d", ")"], ["e"]] and _args("fn(a<b,c>(d),e)", is_ts_path("a.ts")) == [["a", "<", "b", ",", "c", ">", "(", "d", ")"], ["e"]] and [is_ts_path(p) for p in ("a.ts", "a.tsx", "a.mts", "a.cts", "a.d.ts", "A.TSX", "a.js", "a.jsx", "a.mjs", "a.cjs", "a.ts.js", "src/ts")] == [True] * 6 + [False] * 6 and _args("fn(a,)") == [["a"]] and _args("fn(a, b,)") == [["a"], ["b"]] and _args("fn()") == [] and _args("fn(a, /* c */)") == [["a"]] and _args("fn(a, b, // c\n)") == [["a"], ["b"]] and _args("fn((a, b),)") == [["(", "a", ",", "b", ")"]] and _args("fn(a, , b)") == [["a"], [], ["b"]] and _args("fn(,)") == [[]] and _args("fn(g<A, B>(x),)", True) == [["g", "<", "A", ",", "B", ">", "(", "x", ")"]]
+    assert _args("fn(g<A, B>(), c)", True) == [["g", "<", "A", ",", "B", ">", "(", ")"], ["c"]] and _args("fn(g<A, B>(x), c)", True) == [["g", "<", "A", ",", "B", ">", "(", "x", ")"], ["c"]] and _args("fn(g<1, -2>(x), c)", True) == [["g", "<", "1", ",", "-", "2", ">", "(", "x", ")"], ["c"]] and _args("fn(a < b, c > d)", True) == [["a", "<", "b"], ["c", ">", "d"]] and _args("fn(a < b, c > (d), e)", True) == [["a", "<", "b"], ["c", ">", "(", "d", ")"], ["e"]] and _args("fn(g<A, B>(x), c)") == [["g", "<", "A"], ["B", ">", "(", "x", ")"], ["c"]] and _args("fn(g<A, B>(), c)") == [["g", "<", "A"], ["B", ">", "(", ")"], ["c"]] and [len(_args(s, True)) for s in ("fn(g<Record<string, [A, () => B]>, Map<string, number>>(h<C, D>()), c)", "fn(g<A extends B ? C : D>(x), c)", "fn(g<A, B> (), c)", "fn(a < b, c > (d), e)", "fn(a < b, c >(d), e)", "fn(a<b, c> (d), e)", "fn(a<b + 1, c>(d), e)", "fn(a<b - 1, c>(d), e)", "fn(a<, b>(), c)", "fn(a<b, c |>(), d)", "fn(a < b && c > (d), e)")] == [2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 2]
     assert scan_ts_allows("src/a.test.ts", tokenize_ts("const x = value as { value: number } / 2 / 3; // assertgate: allow valid reason")[1])[1] == {1} and scan_ts_allows("src/a.test.ts", tokenize_ts("const x = value satisfies { value: number } / 2 / 3; // assertgate: allow valid reason")[1])[1] == {1} and skip_generic(tokenize_ts("a<b |>()")[0], 1) == 1 and skip_generic(tokenize_ts("a < b, c > (d)")[0], 1) == 1
