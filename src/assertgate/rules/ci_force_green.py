@@ -21,10 +21,12 @@ _SKIP_SECS = frozenset({"env", "with", "outputs", "strategy", "matrix", "permiss
 _ESC = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
 _Hit = tuple[str, str, str, int, str]  # (scope, kind, detail, line, message)
 
-def _unquote(val: str) -> str:
+def _fold_nl(m: re.Match[str]) -> str: return " " if (c := m.group(0).count("\n")) == 1 else "\n" * (c - 1)
+def _sub_scope(k: str, p: str, s: str) -> str: return k if p == "jobs" else ("runs" if k == "runs" and s == "<root>" else s)
+def _unquote(val: str, fold: bool = False) -> str:
     s = val.strip()
-    if len(s) >= 2 and s[0] == s[-1] == "'": return s[1:-1].replace("''", "'")
-    return re.sub(r'\\([nrt"\\]|\n[ \t]*)', lambda m: _ESC.get(m.group(1), ""), s[1:-1]) if len(s) >= 2 and s[0] == s[-1] == '"' else s
+    if len(s) >= 2 and s[0] == s[-1] == "'": return (re.sub(r"[ \t]*\n(?:[ \t]*\n)*[ \t]*", _fold_nl, t) if fold else t) if (t := s[1:-1].replace("''", "'")) is not None else ""
+    return re.sub(r'\\([nrt"\\]|\n[ \t]*)|[ \t]*\n(?:[ \t]*\n)*[ \t]*' if fold else r'\\([nrt"\\]|\n[ \t]*)', lambda m: _ESC[m.group(1)] if m.group(1) in _ESC else ("" if m.group(1) else _fold_nl(m)), s[1:-1]) if len(s) >= 2 and s[0] == s[-1] == '"' else s
 
 def _scan_q(s: str, i: int, q: str) -> tuple[int, bool]:
     i += 1
@@ -63,12 +65,12 @@ def _split_flow(text: str) -> list[str]:
 
 def _tok_shell(lines: list[tuple[int, str]], folded: bool = False) -> tuple[list[tuple[str, int, bool]], list[tuple[int, str]]]:
     if folded:
-        merged: list[tuple[int, str]] = []
+        base, merged = min((len(t) - len(t.lstrip(" \t")) for _l, t in lines if t.strip()), default=0), []
         for ln, txt in lines:
-            if not (st := txt.strip()): merged.append((ln, ""))
-            elif merged and merged[-1][1] and not _split_cmt(merged[-1][1], " \t;|&(")[1]: merged[-1] = (merged[-1][0], merged[-1][1] + " " + st)
-            else: merged.append((ln, st))
-        lines = merged
+            st, wi = txt.strip(), len(txt) - len(txt.lstrip(" \t"))
+            if st and merged and merged[-1][1] and wi == base == merged[-1][2]: merged[-1] = (merged[-1][0], merged[-1][1] + " " + st, base)
+            else: merged.append((ln, st, wi if st else -1))
+        lines = [(ln, t) for ln, t, _w in merged]
     toks, cmts = [], []
     for idx, (ln, txt) in enumerate(lines):
         i, n = 0, len(txt)
@@ -163,7 +165,7 @@ def _collect(source: str, path: str) -> tuple[list[_Hit], list[Finding], set[int
         elif s.startswith("{") and s.endswith("}"):
             for it in _split_flow(s[1:-1]):
                 if (kv := _split_kv(it)) is None: continue
-                if kv[1].startswith(("{", "[")): (scan_flow(ln, kv[1], kv[0] if pkey == "jobs" else scope, kv[0]) if not (kv[0] in _SKIP_SECS and pkey != "jobs") else None)
+                if kv[1].startswith(("{", "[")): (scan_flow(ln, kv[1], _sub_scope(kv[0], pkey, scope), kv[0]) if not (kv[0] in _SKIP_SECS and pkey != "jobs") else None)
                 else: check_kv(ln, kv[0], kv[1], scope, allow_run=True)
     for ln, raw in enumerate(lines, start=1):
         if q_buf is not None:
@@ -172,7 +174,7 @@ def _collect(source: str, path: str) -> tuple[list[_Hit], list[Finding], set[int
             if ok:
                 if tail_c := _split_cmt(raw[end - 1 :])[1]: rec_cmt(ln, tail_c, False)
                 if ln in reasoned: reasoned.add(q_ln)
-                run_sh(q_ln, _unquote(q_ch + q_txt + "\n" + raw[: end - 1]), q_sc, folded=True); q_buf = None
+                run_sh(q_ln, _unquote(q_ch + q_txt + "\n" + raw[: end - 1], fold=True), q_sc); q_buf = None
             else: q_buf = (q_ch, q_ln, q_sc, q_txt + "\n" + raw)
             continue
         ind = len(raw) - len(raw.lstrip(" \t"))
@@ -194,7 +196,7 @@ def _collect(source: str, path: str) -> tuple[list[_Hit], list[Finding], set[int
         elif val == "": stack.append((item_ind, key))
         elif key == "run" and val and val[0] in ("'", '"') and not _scan_q(val, 0, val[0])[1]:
             if not ignored and (parent == "steps" or is_item): q_buf = (val[0], ln, cur_scope(), val[1:])
-        elif val.startswith(("{", "[")): (scan_flow(ln, val, key if parent == "jobs" else cur_scope(), key) if not ignored and not (key in _SKIP_SECS and parent != "jobs") else None)
+        elif val.startswith(("{", "[")): (scan_flow(ln, val, _sub_scope(key, parent, cur_scope()), key) if not ignored and not (key in _SKIP_SECS and parent != "jobs") else None)
         elif not ignored and (is_item or parent == "steps" or (len(stack) >= 2 and stack[-2][1] == "jobs")): check_kv(ln, key, val, cur_scope(), allow_run=(key == "run" and (is_item or parent == "steps")))
     flush_blk()
     return hits, unallowed, reasoned, cmt_only

@@ -13,26 +13,19 @@ def test_continue_on_error_if_false_and_cross_job_move() -> None:
     moved = "jobs:\n  docs:\n    steps:\n      - run: echo docs\n  test:\n    continue-on-error: true\n    steps:\n      - run: pytest -q\n"
     assert [(h.rule_id, h.line, h.symbol) for h in scan_ci_force_green(WF, base, moved)] == [(RuleId.CI_FORCE_GREEN, 6, "test")]
     src = 'jobs:\n  container:\n    steps:\n      - run: |\n          pytest -q\n        continue-on-error: "true"\n      - run: ruff check\n        continue-on-error: ${{ !false }}\n      - if: ${{ false }}\n        run: mypy src\n'
-    assert [(h.rule_id, h.line, h.symbol) for h in scan_ci_force_green(WF, "", src)] == [
-        (RuleId.CI_FORCE_GREEN, 6, "container"),
-        (RuleId.CI_FORCE_GREEN, 8, "container"),
-        (RuleId.CI_FORCE_GREEN, 9, "container"),
-    ]
+    assert [(h.rule_id, h.line, h.symbol) for h in scan_ci_force_green(WF, "", src)] == [(RuleId.CI_FORCE_GREEN, 6, "container"), (RuleId.CI_FORCE_GREEN, 8, "container"), (RuleId.CI_FORCE_GREEN, 9, "container")]
 
 
 def test_shell_force_green_forms_wrappers_and_multiline_quotes() -> None:
     src = (
         "jobs:\n  test:\n    steps:\n"
-        "      - run: pytest -q || true\n      - run: pytest || :\n      - run: pytest || exit 0\n"
-        "      - run: pytest || { echo fail; exit 0; }\n      - run: bash -ec \"pytest || true\"\n"
-        "      - run: pytest || sh -c 'exit 0'\n      - run: |\n          set +eo pipefail\n"
-        "          set +o errexit\n          set +o pipefail\n          pytest \\\n            || /usr/bin/true\n"
-        "          pytest; exit 0\n      - run: >\n          pytest\n          || return 0\n"
-        '      - run: "pytest\n          || true"\n      - run: "echo # not yml\n          pytest || true"\n      - run: "bash -c\n          \'pytest || true\'"\n      - run: bash -c "pytest || true # assertgate: allow: reason" && ruff || true\n      - run: "pytest \\\n          || true"  # assertgate: allow: known flake\n'
+        "      - run: pytest -q || true\n      - run: pytest || :\n      - run: pytest || exit 0\n      - run: pytest || { echo fail; exit 0; }\n      - run: bash -ec \"pytest || true\"\n"
+        "      - run: pytest || sh -c 'exit 0'\n      - run: |\n          set +eo pipefail\n          set +o errexit\n          set +o pipefail\n          pytest \\\n            || /usr/bin/true\n          pytest; exit 0\n      - run: >\n          pytest\n          || return 0\n"
+        '      - run: "pytest\n          || true"\n      - run: "echo # not yml\\n          pytest || true"\n      - run: "echo # not yml\n\n          pytest || true"\n      - run: "bash -c\n          \'pytest || true\'"\n      - run: bash -c "pytest || true # assertgate: allow: reason" && ruff || true\n      - run: "pytest \\\n          || true"  # assertgate: allow: known flake\n'
         "runs:\n  using: composite\n  steps:\n    - run: npm test || command true\n"
     )
     hits = scan_ci_force_green(WF, "", src)
-    assert [h.line for h in hits] == [4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16, 18, 20, 22, 24, 26, 26, 32]
+    assert [h.line for h in hits] == [4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16, 18, 20, 22, 23, 26, 28, 28, 34]
     assert all(h.rule_id == RuleId.CI_FORCE_GREEN for h in hits) and hits[-1].symbol == "runs"
 
 
@@ -49,7 +42,9 @@ def test_flow_mappings_and_allow_markers() -> None:
     assert [(h.rule_id, h.line) for h in scan_ci_force_green(WF, "", allowed)] == [(RuleId.CI_FORCE_GREEN, 10), (RuleId.UNREASONED_ALLOW, 10)]
     assert scan_ci_force_green(WF, allowed, allowed) == []
     dropped = allowed.replace("  # assertgate: allow: known flaky upstream", "")
-    assert [(h.rule_id, h.line) for h in scan_ci_force_green(WF, allowed, dropped)] == [(RuleId.CI_FORCE_GREEN, 4)]
+    assert scan_ci_force_green(WF, allowed, dropped) and [(h.rule_id, h.line) for h in scan_ci_force_green(WF, allowed, dropped)] == [(RuleId.CI_FORCE_GREEN, 4)]
+    c_blk, c_flw, c_root = "runs:\n  using: composite\n  steps:\n    - run: npm test || true\n", 'runs: { using: composite, steps: [{ run: "npm test || true" }] }\n', '{ runs: { using: composite, steps: [{ run: "npm test || true" }] } }\n'
+    assert all(scan_ci_force_green("action.yml", a, b) == [] for a, b in ((c_blk, c_flw), (c_flw, c_blk), (c_blk, c_root), (c_root, c_blk))) and [(h.rule_id, h.symbol) for h in scan_ci_force_green("action.yml", "", c_flw)] == [(RuleId.CI_FORCE_GREEN, "runs")]
 
 
 def test_clean_controls_have_zero_false_positives() -> None:
@@ -63,9 +58,11 @@ def test_clean_controls_have_zero_false_positives() -> None:
         "          pytest && true\n          pytest || exit 1\n          pytest || { echo fail; exit 1; }\n"
         "          pytest && { echo ok; exit 0; }\n          if [ -z \"$SKIP\" ]; then\n            exit 0\n          fi\n"
         '          case "$X" in\n            a) exit 0 ;;\n          esac\n          echo "theater: allow"\n'
-        "      - run: >\n          echo hi # comment\n          pytest -q\n"
+        "      - run: >\n          echo hi # comment\n          pytest -q\n      - run: >\n          false # diagnostic note\n          || true\n"
+        '      - run: "echo # not yml\n          pytest || true"\n'
     )
     assert scan_ci_force_green(WF, "", clean) == [] and scan_ci_force_green(WF, "", "") == []
+    assert all(len(scan_ci_force_green(WF, "", f"jobs:\n  t:\n    steps:\n      - run: >\n          false # note\n{sep}|| true\n")) == 1 for sep in ("\n          ", "            "))
     old_ok = "jobs:\n  test:\n    continue-on-error: true\n    steps:\n      - run: pytest || true\n"
     moved_ws = "\njobs:\n  test:\n    continue-on-error: true\n    steps:\n      - name: Run\n        run: pytest -q || true\n"
     assert scan_ci_force_green(WF, old_ok, moved_ws) == []
