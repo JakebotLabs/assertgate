@@ -42,32 +42,21 @@ def test_scan_ts_allows_single_and_block_comments() -> None:
     assert [(f.rule_id, f.line) for f in findings] == [(RuleId.UNREASONED_ALLOW, 1), (RuleId.UNREASONED_ALLOW, 5)] and reasoned == {2, 3, 8, 9} and only_reasoned == {2, 8}
 
 def test_regex_vs_div_postfix_and_for_await() -> None:
-    s = (
-        "const y = value! / 2; // assertgate: allow valid reason\n"
-        "const z = fn(a)! / 2 + arr[0]! / 2 + value!! / 2 + await (x) / 2 + obj.return / 2 + value! /* c */ / 2; // theater: allow\n"
-        "const ok = !/foo/.test(y) && !!/bar/.test(y) && `${/tpl/.test(y)}`;\n"
-        "if (ok) !/baz/.test(y); for await (const x of xs) /needle/.test(x);\n"
-    )
+    s = ("const y = value! / 2; // assertgate: allow valid reason\nconst z = fn(a)! / 2 + arr[0]! / 2 + value!! / 2 + await (x) / 2 + obj.return / 2 + value! /* c */ / 2; // theater: allow\n"
+         "const ok = !/foo/.test(y) && !!/bar/.test(y) && `${/tpl/.test(y)}`;\nif (ok) !/baz/.test(y); for await (const x of xs) /needle/.test(x);\n")
     toks, cms = tokenize_ts(s)
     f, reasoned, only = scan_ts_allows("src/a.test.ts", cms)
     assert [(x.rule_id, x.line) for x in f] == [(RuleId.UNREASONED_ALLOW, 2)] and reasoned == {1} and only == set()
-    assert [t.line for t in toks if t.kind == "op" and t.val == "/"] == [1, 2, 2, 2, 2, 2, 2]
-    assert [t.val for t in toks if t.kind == "regex"] == ["/foo/", "/bar/", "/tpl/", "/baz/", "/needle/"]
+    assert [t.line for t in toks if t.kind == "op" and t.val == "/"] == [1, 2, 2, 2, 2, 2, 2] and [t.val for t in toks if t.kind == "regex"] == ["/foo/", "/bar/", "/tpl/", "/baz/", "/needle/"]
 
 def test_contextual_of_vs_for_of() -> None:
-    s = (
-        "const of = 4; const y = of / 2; // assertgate: allow valid reason\n"
-        "for (const of = 4; of / 2 > 1; ) { break; } for (const x = 1; of / 2 > 1; ) { break; }\n"
-        "for (const x of [of / 2]) {} for (const x of [1].filter(of => of / 2)) {}\n"
-        "for (const { a = of / 2 } of /r1/) {} for (const [a = of / 2] of /r2/) {}\n"
-        "for (const of of /r3/) {} for await (const x of /r4/) {} for (obj.return of /r5/) {}\n"
-        "for (const x of of / 2) {} for (obj.of of /r6/) {} for (const x of /r7/) { const q = of / 2; }\n"
-    )
+    s = ("const of = 4; const y = of / 2; // assertgate: allow valid reason\nfor (const of = 4; of / 2 > 1; ) { break; } for (const x = 1; of / 2 > 1; ) { break; }\n"
+         "for (const x of [of / 2]) {} for (const x of [1].filter(of => of / 2)) {}\nfor (const { a = of / 2 } of /r1/) {} for (const [a = of / 2] of /r2/) {}\n"
+         "for (const of of /r3/) {} for await (const x of /r4/) {} for (obj.return of /r5/) {}\nfor (const x of of / 2) {} for (obj.of of /r6/) {} for (const x of /r7/) { const q = of / 2; }\n")
     toks, cms = tokenize_ts(s)
     f, reasoned, only = scan_ts_allows("src/a.test.ts", cms)
     assert f == [] and reasoned == {1} and only == set()
-    assert [t.line for t in toks if t.kind == "op" and t.val == "/"] == [1, 2, 2, 3, 3, 4, 4, 6, 6]
-    assert [t.val for t in toks if t.kind == "regex"] == [f"/r{i}/" for i in range(1, 8)]
+    assert [t.line for t in toks if t.kind == "op" and t.val == "/"] == [1, 2, 2, 3, 3, 4, 4, 6, 6] and [t.val for t in toks if t.kind == "regex"] == [f"/r{i}/" for i in range(1, 8)]
 
 def test_export_default_and_reserved_kw_regex() -> None:
     src = "export default /describe\\.skip\\(/; // assertgate: allow valid reason\nconst y = obj.default / 2 + obj?.default / 2 + obj.break / 2 + obj.extends / 2; // theater: allow\n"
@@ -76,3 +65,18 @@ def test_export_default_and_reserved_kw_regex() -> None:
     assert [(x.rule_id, x.line) for x in f] == [(RuleId.UNREASONED_ALLOW, 2)] and reasoned == {1} and only == set()
     assert [t.val for t in toks if t.kind == "regex"] == [r"/describe\.skip\(/"] and not {t.val for t in toks if t.kind == "id"} & {"describe", "skip"} and [t.line for t in toks if t.kind == "op" and t.val == "/"] == [2, 2, 2, 2]
     assert [([t.val for t in tokenize_ts(m)[0] if t.kind == "regex"], [t.val for t in tokenize_ts(m)[0] if t.kind == "op" and t.val == "/"]) for m in ("export default /* c */ /r1/;", "export default\n/r2/;", "const x = 4; export default x / 2;", "class C extends /r3/.constructor {} while (ok) { break\n/r4/.test(y); continue\n/r5/.test(y); } debugger\n/r6/.test(y); for (obj.default of /r7/) {}")] == [(["/r1/"], []), (["/r2/"], []), ([], ["/"]), ([f"/r{i}/" for i in range(3, 8)], [])]
+
+def test_expr_brace_division_and_generic_split_args() -> None:
+    exprs = (
+        ("const ratio = { value: 6 } / 2 / 3; const t = true ? { a: 1 } / 2 : { b: 2 } / 3; export default { value: 6 } / 2;", [], ["/", "/", "/", "/", "/"]),
+        ("const r = class {} / 2 + class C extends B {} / 3 + function() {} / 4 + async function*() {} / 5;", [], ["/", "/", "/", "/"]),
+        ("const o = { a: { b: 6 } / 2, c: `${{ d: 8 } / 2}` } / 3; function f() { return { a: 6 } / 2; } /r1/.test(x);", ["/r1/"], ["/", "/", "/", "/"]),
+        ("class C extends (class {}) {} /r2/.test(x); export default function() {} /r3/.test(x); switch (k) { case 1: { break; } /r4/.test(x); default: { break; } /r5/.test(x); }", ["/r2/", "/r3/", "/r4/", "/r5/"], []),
+        ("const f = () => {}\n/r6/.test(x); lbl: { break lbl; } /r7/.test(x); const z = class extends { a: 1 }.constructor {} / 2;", ["/r6/", "/r7/"], ["/"]),
+    )
+    assert [([t.val for t in tokenize_ts(s)[0] if t.kind == "regex"], [t.val for t in tokenize_ts(s)[0] if t.kind == "op" and t.val == "/"]) for s, _, _ in exprs] == [(r, d) for _, r, d in exprs]
+    def _args(s: str) -> list[list[str]]:
+        toks, _ = tokenize_ts(s); m = match_delims(toks); op = next(k for k, t in enumerate(toks) if t.val == "(")
+        return [[t.val for t in a] for a in split_args(toks, op, m[op], m)]
+    assert _args("fn(g<A, B>(), c)") == [["g", "<", "A", ",", "B", ">", "(", ")"], ["c"]] and len(_args("fn(g<Record<string, [A, () => B]>, Map<string, number>>(h<C, D>()), c)")) == 2
+    assert _args("fn(a < b, c > d)") == [["a", "<", "b"], ["c", ">", "d"]] and _args("fn(a < b && c > (d), e)") == [["a", "<", "b", "&&", "c", ">", "(", "d", ")"], ["e"]]
