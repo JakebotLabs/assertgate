@@ -1,7 +1,8 @@
 """Deterministic TS/JS/JSX/TSX rules for mock theater, hollow asserts, and SUT mocks."""
 from __future__ import annotations
+import posixpath
 from assertgate.models import Finding, RuleId, Severity
-from assertgate.rules.ts_js_lexer import Tok, is_ts_path, match_delims, norm_mod_stem, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str
+from assertgate.rules.ts_js_lexer import Tok, _SRC_EXT_RE, is_ts_path, match_delims, norm_mod_stem, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str
 _TEST_ROOTS, _SUITE_ROOTS = frozenset({"it", "test"}), frozenset({"describe", "suite"})
 _TEST_MODS = frozenset({"only", "skip", "concurrent", "sequential", "fails", "each", "for", "runIf", "skipIf", "todo"})
 _SUITE_MODS, _CALL_MODS = _TEST_MODS | {"parallel", "serial"}, frozenset({"each", "for", "runIf", "skipIf"})
@@ -126,22 +127,27 @@ def _spec_from_import(toks: list[Tok], i: int, m: dict[int, int]) -> tuple[str |
         if toks[j].val == "{" and j in m: items = [x for x in split_args(toks, j, m[j], m) if x]; only_types, j = bool(items) and all(it[0].kind == "id" and it[0].val == "type" and len(it) > 1 for it in items), m[j] + 1; continue
         has_val, j = has_val or toks[j].kind == "id" or toks[j].val == "*", j + 1
     return None, j
-def _collect_imports_and_mocks(toks: list[Tok], m: dict[int, int], is_ts: bool) -> tuple[set[str], list[tuple[int, str, str]]]:
+def _mod_key(spec: str, base_dir: str) -> str:
+    s = _SRC_EXT_RE.sub("", spec.replace("\\", "/").split("?", 1)[0].rstrip("/"))
+    if s.endswith("/index") and s[:-6] not in ("", "@", "~"): s = s[:-6]
+    if not s: return ""
+    return (s[:2] + posixpath.normpath(s[2:])) if s.startswith(("@/", "~/")) else posixpath.normpath(posixpath.join(base_dir, s) if s.startswith(".") else s)
+def _collect_imports_and_mocks(toks: list[Tok], m: dict[int, int], is_ts: bool, base_dir: str) -> tuple[set[str], list[tuple[int, str, str, str]]]:
     local_imports, mocked, i = set(), [], 0
     while i < len(toks):
         t = toks[i]
         if t.kind == "id" and t.val == "import" and _is_bare(toks, i):
             spec, i = _spec_from_import(toks, i, m)
-            if spec and spec.startswith(_LOCAL_PREF) and (stem := norm_mod_stem(spec)): local_imports.add(stem)
+            if spec and spec.startswith(_LOCAL_PREF) and (key := _mod_key(spec, base_dir)): local_imports.add(key)
         elif t.kind == "id" and t.val == "require" and _is_bare(toks, i) and i + 1 < len(toks) and toks[i + 1].val == "(" and i + 1 in m:
             args = split_args(toks, i + 1, m[i + 1], m, is_ts=is_ts)
-            if args and len(args[0]) == 1 and (spec := unquote_str(args[0][0])) and spec.startswith(_LOCAL_PREF) and (stem := norm_mod_stem(spec)): local_imports.add(stem)
+            if args and len(args[0]) == 1 and (spec := unquote_str(args[0][0])) and spec.startswith(_LOCAL_PREF) and (key := _mod_key(spec, base_dir)): local_imports.add(key)
             i = m[i + 1] + 1
         elif t.kind == "id" and t.val in _MOCK_ROOTS and _is_bare(toks, i) and i + 3 < len(toks) and toks[i + 1].val == "." and toks[i + 2].val in _MOCK_METHODS and toks[i + 3].val == "(" and i + 3 in m:
             a0 = args[0] if (args := split_args(toks, i + 3, m[i + 3], m, is_ts=is_ts)) else []
             spec = unquote_str(a0[0]) if len(a0) == 1 else (unquote_str(a0[2]) if len(a0) == 4 and a0[0].val == "import" and a0[1].val == "(" and a0[3].val == ")" else None)
-            if spec: mocked.append((t.line, spec, norm_mod_stem(spec)))
-            i += 4
+            if spec: mocked.append((t.line, spec, _mod_key(spec, base_dir), norm_mod_stem(spec)))
+            i = m[i + 3] + 1
         else: i += 1
     return local_imports, mocked
 def _is_allowed(ln: int, reasoned: set[int], only_reasoned: set[int]) -> bool: return ln in reasoned or (ln - 1) in only_reasoned
@@ -206,14 +212,14 @@ def scan_ts_theater(path: str, source: str) -> list[Finding]:
     toks, comments = tokenize_ts(source)
     m, is_ts, sut_stem = match_delims(toks), is_ts_path(path), norm_mod_stem(path)
     findings, reasoned, only_reasoned = scan_ts_allows(path, comments)
-    local_imports, mocked = _collect_imports_and_mocks(toks, m, is_ts)
-    mocked_local, emitted_sut = {stem for _, spec, stem in mocked if spec.startswith(_LOCAL_PREF) and stem}, set()
-    for ln, spec, stem in mocked:
+    local_imports, mocked = _collect_imports_and_mocks(toks, m, is_ts, posixpath.dirname(path.replace("\\", "/")))
+    mocked_local, emitted_sut = {key for _, spec, key, _ in mocked if spec.startswith(_LOCAL_PREF) and key}, set()
+    for ln, spec, key, stem in mocked:
         if spec.startswith(_LOCAL_PREF) and len(sut_stem) >= 3 and stem == sut_stem:
-            emitted_sut.add(stem)
+            emitted_sut.add(key)
             if not _is_allowed(ln, reasoned, only_reasoned): findings.append(Finding(RuleId.SUT_MOCKING, Severity.ERROR, path, ln, f"mocks test target '{spec}'", "<module>"))
     if local_imports and local_imports <= mocked_local and local_imports != emitted_sut:
-        last_ln = max(ln for ln, spec, stem in mocked if spec.startswith(_LOCAL_PREF) and stem in local_imports)
+        last_ln = max(ln for ln, spec, key, _ in mocked if spec.startswith(_LOCAL_PREF) and key in local_imports)
         if not _is_allowed(last_ln, reasoned, only_reasoned): findings.append(Finding(RuleId.SUT_MOCKING, Severity.ERROR, path, last_ln, f"all local imports mocked ({len(local_imports)}/{len(local_imports)})", "<module>"))
     def walk_range(s: int, e: int, prefix: tuple[str, ...], allowed: bool) -> None:
         idx = s

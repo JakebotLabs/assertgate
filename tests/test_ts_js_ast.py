@@ -37,6 +37,10 @@ def test_sut_and_all_collaborators_mocking() -> None:
     assert _rules(scan_ts_theater("tests/order.test.ts", only_type)) == {RuleId.SUT_MOCKING}
     assert _rules(scan_ts_theater("tests/a.test.ts", short_stem)) == {RuleId.SUT_MOCKING}
     assert scan_ts_theater("tests/redis.test.ts", bare_pkg) == []
+    assert scan_ts_theater("tests/order.test.ts", "vi.mock(import('./db'));\n") == []
+    assert scan_ts_theater("tests/order.test.ts", "import { a } from './foo/db';\nimport { b } from './bar/db';\nvi.mock('./foo/db');\n") == []
+    assert "2/2" in scan_ts_theater("tests/order.test.ts", "import { a } from './foo/db';\nimport { b } from './bar/db';\nvi.mock('./foo/db');\nvi.mock('./bar/db');\n")[0].message
+    assert "1/1" in scan_ts_theater("tests/order.test.ts", "import { a } from './foo/db';\nvi.mock('./foo/db.js');\n")[0].message
 def test_nested_helpers_classes_node_test_sinon_each_and_tsx() -> None:
     dead = "test('dead', () => { function unused() { expect(1 + 1).toBe(2); } expect(m).toHaveBeenCalled(); });\n"
     dead_arrow = "test('da', () => {\n  const helper = () => expect(1 + 1).toBe(2)\n  expect(m).toHaveBeenCalled()\n});\n"
