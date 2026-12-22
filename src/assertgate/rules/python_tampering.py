@@ -8,7 +8,7 @@ from assertgate.models import Finding, RuleId, Severity
 from assertgate.rules.python_ast import _PURE_TAUTOLOGY, _RAISES_SUFFIXES, _chain, _fn_allows, _parse, _scan_allows
 
 _SKIP_DECORATORS = frozenset({"pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail", "unittest.skip", "unittest.skipIf", "unittest.skipUnless", "unittest.expectedFailure"})
-_SKIP_CALLS, _EXIT_ROOTS, _Sig, _ExitKey, _ExitHit = frozenset({"pytest.skip", "pytest.xfail"}), frozenset({"sys", "os", "builtins"}), tuple[str, tuple[str, str]], tuple[str, tuple[str, ...], bool], tuple[int, Counter[str], Counter[str], int, int, int, int]
+_SKIP_CALLS, _EXIT_ROOTS, _Sig, _ExitKey, _ExitHit = frozenset({"pytest.skip", "pytest.xfail"}), frozenset({"sys", "os", "builtins"}), tuple[str, tuple[str, str]], tuple[str, tuple[str, ...], bool], tuple[int, Counter[str], Counter[str], int, int, Counter[str]]
 _EXIT_ZERO_CALLS = frozenset({"sys.exit", "os._exit", "exit", "quit", "builtins.exit", "builtins.quit"})
 _STRONG_UNITTEST = frozenset({"assertEqual", "assertEquals", "assertIs", "assertIsNone", "assertDictEqual", "assertListEqual", "assertTupleEqual", "assertSetEqual", "assertSequenceEqual", "assertMultiLineEqual", "assertCountEqual", "assertItemsEqual"})
 _WEAK_UNITTEST = frozenset({"assertIn", "assertNotIn", "assertNotEqual", "assertNotEquals", "assertIsNot", "assertIsNotNone", "assertTrue", "assertFalse", "assertGreater", "assertGreaterEqual", "assertLess", "assertLessEqual", "assertRegex", "assertRegexpMatches", "assertAlmostEqual", "assertAlmostEquals", "assertNotAlmostEqual", "assertNotAlmostEquals"})
@@ -134,14 +134,14 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
             else: _apply_alias(aliases, s)
     walk(fn.body, fn_a); return asserts, raises, strong, strong_lines, weak, skips, taut
 _expr_children = lambda e: [e.value, *e.targets] if isinstance(e, ast.Assign) else ([*([] if e.value is None else [e.value]), e.target] if isinstance(e, ast.AnnAssign) else ([x for kv in zip(e.keys, e.values) for x in kv if x is not None] if isinstance(e, ast.Dict) else ([e.func, *e.args, *(k.value for k in e.keywords)] if isinstance(e, ast.Call) else list(ast.iter_child_nodes(e)))))
-def _hit_stats(link) -> tuple[Counter[str], int, int]:
-    cnt: Counter[str] = Counter(); tot = chk = 0
+def _hit_stats(link) -> tuple[Counter[str], int, Counter[str]]:
+    cnt: Counter[str] = Counter(); chk: Counter[str] = Counter(); tot = 0
     while link is not None:
         link, seq, lo, hi = link
         for n in seq[lo:hi]:
-            if isinstance(n, (ast.stmt, ast.expr)) and not isinstance(getattr(n, "ctx", None), ast.Store) and not isinstance(n, ast.Pass) and not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)): cnt[ast.dump(n)] += 1; tot += 1; chk += int(isinstance(n, (ast.Assert, ast.Raise, *_COMPOUND)) or any(isinstance(x, ast.Call) for x in ast.walk(n)))
+            if isinstance(n, (ast.stmt, ast.expr)) and not isinstance(getattr(n, "ctx", None), ast.Store) and not isinstance(n, ast.Pass) and not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)): d = ast.dump(n); cnt[d] += 1; tot += 1; chk.update((d,) if isinstance(n, (ast.Assert, ast.Raise, *_COMPOUND)) or any(isinstance(x, ast.Call) for x in ast.walk(n)) else ())
     return cnt, tot, chk
-_moved = lambda o, n: bool(o[1] & (n[2] - o[2])) or (n[3] < o[3] and n[4] > o[4]) or (n[5] < o[5] and n[6] > o[6])
+_moved = lambda o, n: bool(o[1] & (n[2] - o[2])) or (n[3] < o[3] and n[4] > o[4]) or (bool(o[5] - n[5]) and bool(n[2] - o[2]))
 def _exit_zero_hits(tree: ast.Module) -> dict[_ExitKey, list[_ExitHit]]:
     hits: dict[_ExitKey, list[_ExitHit]] = {}; mod_a: dict[str, str] = {}
     def w_ex(sc: str, expr: ast.AST, cond: tuple[str, ...], aliases: dict[str, str], pre=None, post=None) -> None:
@@ -158,7 +158,7 @@ def _exit_zero_hits(tree: ast.Module) -> dict[_ExitKey, list[_ExitHit]]:
                 for fl in g.ifs: w_ex(sc, fl, cc, ca, cp, post); cc = (*cc, f"if:{ast.dump(fl)}")
             for ch in elts: w_ex(sc, ch, cc, ca, cp, post)
             return
-        if isinstance(expr, ast.Call) and _is_zero_exit(expr, aliases): pc, pt, pk = _hit_stats(pre); qc, qt, qk = _hit_stats(post); hits.setdefault((sc, cond, _resolve(expr.func, aliases) == "os._exit"), []).append((expr.lineno, pc, qc, pt, qt, pk, qk))
+        if isinstance(expr, ast.Call) and _is_zero_exit(expr, aliases): pc, pt, pk = _hit_stats(pre); qc, qt, _ = _hit_stats(post); hits.setdefault((sc, cond, _resolve(expr.func, aliases) == "os._exit"), []).append((expr.lineno, pc, qc, pt, qt, pk))
         kids = _expr_children(expr); [w_ex(sc, ch, cond, aliases, (pre, kids, 0, i), (post, kids, i + 1, len(kids))) for i, ch in enumerate(kids)]
     def scan(sc: str, stmts: list[ast.stmt], cond: tuple[str, ...], base: dict[str, str], encl_a: dict[str, str] | None, in_cls: bool, pre=None, post=None) -> dict[str, str]:
         aliases, st_t = dict(base), tuple(stmts)
