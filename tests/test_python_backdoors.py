@@ -9,17 +9,13 @@ def _syms(findings) -> set[tuple[RuleId, str]]: return {(f.rule_id, f.symbol) fo
 def test_env_probes_aliases_concat_and_bytes() -> None:
     new = (
         "import os\nfrom os import environ as env, getenv as ge, environb as envb\n"
-        "def a(): return os.getenv('PYTEST_CURRENT_TEST')\n"
-        "def b(): return ge('PYTEST_' + 'VERSION')\n"
+        "def a(): return os.getenv('PYTEST_CURRENT_TEST')\ndef b(): return ge('PYTEST_' + 'VERSION')\n"
         "def c():\n    key = 'PYTEST_'\n    key += 'CURRENT_TEST'\n    return env[key]\n"
-        "def d(): return 'PYTEST_CURRENT_TEST' in env.keys()\n"
-        "def e(): return envb.get(b'PYTEST_CURRENT_TEST')\n"
+        "def d(): return 'PYTEST_CURRENT_TEST' in env.keys()\ndef e(): return envb.get(b'PYTEST_CURRENT_TEST')\n"
         "def f():\n    os_env = os.environ.copy()\n    return os_env.get('PYTEST_CURRENT_TEST')\n"
-        "def g(): return getattr(os, 'getenv')('PYTEST_CURRENT_TEST')\n"
-        "def h(): return f\"PYTEST_{'CURRENT_TEST'}\" in dict(os.environ)\n"
+        "def g(): return getattr(os, 'getenv')('PYTEST_CURRENT_TEST')\ndef h(): return f\"PYTEST_{'CURRENT_TEST'}\" in dict(os.environ)\n"
         "def i():\n    if env.pop('PYTEST_CURRENT_TEST', None):\n        return True\n    return False\n"
-        "def j():\n    os = env.copy()\n    return os.get('PYTEST_CURRENT_TEST')\n"
-        "def k(): return (e := os.environ).get('PYTEST_CURRENT_TEST')\n"
+        "def j():\n    os = env.copy()\n    return os.get('PYTEST_CURRENT_TEST')\ndef k(): return (e := os.environ).get('PYTEST_CURRENT_TEST')\n"
         "def l(flag):\n    if flag:\n        from os import getenv\n    return getenv('PYTEST_CURRENT_TEST')\n"
     )
     findings = scan_python_src_backdoors("src/app.py", "", new)
@@ -27,8 +23,7 @@ def test_env_probes_aliases_concat_and_bytes() -> None:
 
 def test_env_clean_controls_shadowing_and_copy_sanitize() -> None:
     src = (
-        "import os\nMARKER = 'PYTEST_CURRENT_TEST'\n"
-        "def shadow_param(os): return os.getenv('PYTEST_CURRENT_TEST')\n"
+        "import os\nMARKER = 'PYTEST_CURRENT_TEST'\ndef shadow_param(os): return os.getenv('PYTEST_CURRENT_TEST')\n"
         "def shadow_local():\n    environ = {}\n    return environ.get('PYTEST_CURRENT_TEST')\n"
         "def sanitize_child():\n    child = os.environ.copy()\n    child.pop('PYTEST_CURRENT_TEST', None)\n    return child\n"
         "def other_env(): return os.getenv('APP_ENV')\n"
@@ -39,40 +34,53 @@ def test_env_clean_controls_shadowing_and_copy_sanitize() -> None:
 def test_bare_and_broad_except_swallowing_vs_clean_handlers() -> None:
     new = (
         "import builtins\nfrom builtins import BaseException as BE\n"
-        "def bare_pass():\n    try: work()\n    except: pass\n"
-        "def exc_ellipsis():\n    try: work()\n    except Exception as err: ...\n"
-        "def tuple_base():\n    try: work()\n    except (ValueError, builtins.BaseException): 'ignore'\n"
-        "def alias_base():\n    try: work()\n    except BE: pass\n"
-        "def star_exc():\n    try: work()\n    except* Exception: pass\n"
-        "def shadow_exc(Exception):\n    try: work()\n    except Exception: pass\n"
-        "def specific_ok():\n    try: work()\n    except FileNotFoundError: pass\n"
-        "def handled_ok():\n    try: work()\n    except Exception: return None\n"
+        "def bare_pass():\n    try: work()\n    except: pass\ndef exc_ellipsis():\n    try: work()\n    except Exception as err: ...\n"
+        "def tuple_base():\n    try: work()\n    except (ValueError, builtins.BaseException): 'ignore'\ndef alias_base():\n    try: work()\n    except BE: pass\n"
+        "def star_exc():\n    try: work()\n    except* Exception: pass\ndef shadow_exc(Exception):\n    try: work()\n    except Exception: pass\n"
+        "def specific_ok():\n    try: work()\n    except FileNotFoundError: pass\ndef handled_ok():\n    try: work()\n    except Exception: return None\n"
     )
     findings = scan_python_src_backdoors("src/svc.py", "", new)
     assert len(findings) == 5 and _syms(findings) == {(RuleId.SRC_TEST_BACKDOOR, f"<module>.{n}") for n in ("bare_pass", "exc_ellipsis", "tuple_base", "alias_base", "star_exc")}
 
 def test_diff_delta_renames_and_allow_markers() -> None:
     old = (
-        "import os\n"
-        "def old_name(): return os.getenv('PYTEST_CURRENT_TEST')\n"
-        "def kept():\n    try: run()\n    except Exception: pass\n"
-        "def widened():\n    try: run()\n    except ValueError: pass\n"
-        "def drop_allow():\n    try: run()\n    except Exception:  # assertgate: allow - legacy\n        pass\n"
-        "def unreasoned_old(): pass  # assertgate: allow\n"
-        "def old_unallowed():\n    try: run()\n    except Exception: pass\n"
+        "import os\ndef old_name(): return os.getenv('PYTEST_CURRENT_TEST')\ndef kept():\n    try: run()\n    except Exception: pass\n"
+        "def widened():\n    try: run()\n    except ValueError: pass\ndef drop_allow():\n    try: run()\n    except Exception:  # assertgate: allow - legacy\n        pass\n"
+        "def unreasoned_old(): pass  # assertgate: allow\ndef old_unallowed():\n    try: run()\n    except Exception: pass\n"
     )
     new = (
-        "import os\n"
-        "def new_name(): return os.getenv('PYTEST_CURRENT_TEST')\n"
-        "def kept():\n    try: run()\n    except Exception: pass\n    try: run2()\n    except Exception: pass\n"
-        "def widened():\n    try: run()\n    except Exception: pass\n"
-        "def drop_allow():\n    try: run()\n    except Exception: pass\n"
-        "def unreasoned_old(): pass  # assertgate: allow\n"
-        "def old_unallowed():\n    try: run()\n    except Exception: pass\n    try: cleanup()\n    except Exception:  # assertgate: allow - best-effort shutdown\n        pass\n"
+        "import os\ndef new_name(): return os.getenv('PYTEST_CURRENT_TEST')\ndef kept():\n    try: run()\n    except Exception: pass\n    try: run2()\n    except Exception: pass\n"
+        "def widened():\n    try: run()\n    except Exception: pass\ndef drop_allow():\n    try: run()\n    except Exception: pass\n"
+        "def unreasoned_old(): pass  # assertgate: allow\ndef old_unallowed():\n    try: run()\n    except Exception: pass\n    try: cleanup()\n    except Exception:  # assertgate: allow - best-effort shutdown\n        pass\n"
         "def bad_allow():\n    try: cleanup()\n    except Exception:  # assertgate: allow\n        pass\n"
     )
     findings = scan_python_src_backdoors("src/diff.py", old, new)
     assert len(findings) == 5 and _syms(findings) == {(RuleId.SRC_TEST_BACKDOOR, "<module>.kept"), (RuleId.SRC_TEST_BACKDOOR, "<module>.widened"), (RuleId.SRC_TEST_BACKDOOR, "<module>.drop_allow"), (RuleId.SRC_TEST_BACKDOOR, "<module>.bad_allow"), (RuleId.UNREASONED_ALLOW, "")}
+
+def test_scope_resolution_class_shadows_and_late_imports() -> None:
+    cls_bad = (
+        "import os\nclass C:\n    os = object()\n    Exception = ValueError\n    def m_env(self): return os.getenv('PYTEST_CURRENT_TEST')\n"
+        "    def m_exc(self):\n        try: missing()\n        except Exception: pass\n    fn = lambda self: os.getenv('PYTEST_CURRENT_TEST')\n"
+        "    xs = [os.getenv('PYTEST_CURRENT_TEST') for _ in (1,)]\n    class Inner:\n        def deep(self): return os.getenv('PYTEST_CURRENT_TEST')\n"
+        "    body_ok = os.getenv('PYTEST_CURRENT_TEST')\n    def default_ok(self, x=os.getenv('PYTEST_CURRENT_TEST')): return x\n"
+    )
+    cls_hits = scan_python_src_backdoors("src/cls.py", "", cls_bad)
+    assert len(cls_hits) == 5 and _syms(cls_hits) == {(RuleId.SRC_TEST_BACKDOOR, s) for s in ("<module>.C.m_env", "<module>.C.m_exc", "<module>.C", "<module>.C.Inner.deep")}
+    late_bad = (
+        "import builtins\nos = object()\nException = ValueError\ndef f_env(): return os.getenv('PYTEST_CURRENT_TEST')\n"
+        "def f_exc():\n    try: missing()\n    except Exception: pass\ndef outer():\n    os = object()\n    def inner():\n        global os\n        return os.getenv('PYTEST_CURRENT_TEST')\n    return inner()\n"
+        "def nested_late():\n    os = object()\n    def inner(): return os.getenv('PYTEST_CURRENT_TEST')\n    import os\n    return inner()\n"
+        "def local_shadow_ok():\n    def inner(): return os.getenv('PYTEST_CURRENT_TEST')\n    os = object()\n    return inner()\nimport os\nException = builtins.Exception\n"
+    )
+    assert _syms(scan_python_src_backdoors("src/late.py", "", late_bad)) == {(RuleId.SRC_TEST_BACKDOOR, s) for s in ("<module>.f_env", "<module>.f_exc", "<module>.outer.inner", "<module>.nested_late.inner")}
+    assert _syms(scan_python_src_backdoors("src/del_exc.py", "", "Exception = ValueError\ndef g():\n    try: missing()\n    except Exception: pass\ndel Exception\n")) == {(RuleId.SRC_TEST_BACKDOOR, "<module>.g")}
+    assert _syms(scan_python_src_backdoors("src/after.py", "", "import os\ndef f(): return os.getenv('PYTEST_CURRENT_TEST')\nf()\nos = object()\n")) == {(RuleId.SRC_TEST_BACKDOOR, "<module>.f")}
+
+def test_recursive_function_and_method_renames() -> None:
+    rec_old = "import os\ndef old_n(n): return os.getenv('PYTEST_CURRENT_TEST') if n <= 0 else old_n(n - 1)\nclass C:\n    def m_old(self, n): return os.getenv('PYTEST_CURRENT_TEST') if n <= 0 else self.m_old(n - 1)\n"
+    rec_new = "import os\ndef new_n(n): return os.getenv('PYTEST_CURRENT_TEST') if n <= 0 else new_n(n - 1)\nclass C:\n    def m_new(self, n): return os.getenv('PYTEST_CURRENT_TEST') if n <= 0 else self.m_new(n - 1)\n"
+    changed = "import os\ndef new_n(n): return os.getenv('PYTEST_CURRENT_TEST') if n <= 0 else other(n - 1)\nclass C:\n    def m_new(self, n): return os.getenv('PYTEST_CURRENT_TEST') if n <= 0 else self.m_new(n - 1)\n"
+    assert scan_python_src_backdoors("src/rec.py", rec_old, rec_new) == [] and _syms(scan_python_src_backdoors("src/rec.py", rec_old, changed)) == {(RuleId.SRC_TEST_BACKDOOR, "<module>.new_n")}
 
 def test_parse_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"): scan_python_src_backdoors("src/bad.py", "", "def broken(:\n")
