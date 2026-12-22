@@ -8,7 +8,7 @@ from assertgate.models import Finding, RuleId, Severity
 from assertgate.rules.python_ast import _PURE_TAUTOLOGY, _RAISES_SUFFIXES, _chain, _fn_allows, _parse, _scan_allows
 
 _SKIP_DECORATORS = frozenset({"pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail", "unittest.skip", "unittest.skipIf", "unittest.skipUnless", "unittest.expectedFailure"})
-_SKIP_CALLS, _EXIT_ROOTS, _Sig, _ExitKey = frozenset({"pytest.skip", "pytest.xfail"}), frozenset({"sys", "os", "builtins"}), tuple[str, tuple[str, str]], tuple[str, tuple[str, ...]]
+_SKIP_CALLS, _EXIT_ROOTS, _Sig, _ExitKey, _ExitHit = frozenset({"pytest.skip", "pytest.xfail"}), frozenset({"sys", "os", "builtins"}), tuple[str, tuple[str, str]], tuple[str, tuple[str, ...], bool], tuple[int, Counter[str], Counter[str], int, int, int, int]
 _EXIT_ZERO_CALLS = frozenset({"sys.exit", "os._exit", "exit", "quit", "builtins.exit", "builtins.quit"})
 _STRONG_UNITTEST = frozenset({"assertEqual", "assertEquals", "assertIs", "assertIsNone", "assertDictEqual", "assertListEqual", "assertTupleEqual", "assertSetEqual", "assertSequenceEqual", "assertMultiLineEqual", "assertCountEqual", "assertItemsEqual"})
 _WEAK_UNITTEST = frozenset({"assertIn", "assertNotIn", "assertNotEqual", "assertNotEquals", "assertIsNot", "assertIsNotNone", "assertTrue", "assertFalse", "assertGreater", "assertGreaterEqual", "assertLess", "assertLessEqual", "assertRegex", "assertRegexpMatches", "assertAlmostEqual", "assertAlmostEquals", "assertNotAlmostEqual", "assertNotAlmostEquals"})
@@ -61,12 +61,10 @@ def _is_zero_exit(call: ast.Call, aliases: dict[str, str]) -> bool:
     if call.keywords or _resolve(call.func, aliases) not in _EXIT_ZERO_CALLS: return False
     v = None if not call.args else (call.args[0].value if len(call.args) == 1 and isinstance(call.args[0], ast.Constant) else 1)
     return v is None or v is False or (isinstance(v, int) and not isinstance(v, bool) and v == 0)
-def _merge_ex(dst: dict[str, str], *srcs: dict[str, str]) -> None:
-    for br in srcs: dst.update({k: v for k, v in br.items() if (v in _EXIT_ZERO_CALLS or v in _EXIT_ROOTS) and not dst.get(k)})
+_merge_ex = lambda dst, *srcs: [dst.update({k: v for k, v in br.items() if (v in _EXIT_ZERO_CALLS or v in _EXIT_ROOTS) and not dst.get(k)}) for br in srcs]
 _skip_hits = lambda expr, aliases: sum(1 for n in ast.walk(expr) if not isinstance(n, ast.Call) and isinstance(n, (ast.Attribute, ast.Name)) and _resolve(n, aliases) in _SKIP_DECORATORS)
 def _cls_skip_hits(cls_node: ast.ClassDef | None, mod_a: dict[str, str], reasoned: set[int]) -> int:
-    if not cls_node or not cls_node.decorator_list or any((cls_node.decorator_list[-1].end_lineno or cls_node.decorator_list[-1].lineno) < ln <= cls_node.lineno for ln in reasoned): return 0
-    return sum(_skip_hits(d, mod_a) for d in cls_node.decorator_list if not any(d.lineno <= ln <= (d.end_lineno or d.lineno) for ln in reasoned))
+    return 0 if (not cls_node or not cls_node.decorator_list or any((cls_node.decorator_list[-1].end_lineno or cls_node.decorator_list[-1].lineno) < ln <= cls_node.lineno for ln in reasoned)) else sum(_skip_hits(d, mod_a) for d in cls_node.decorator_list if not any(d.lineno <= ln <= (d.end_lineno or d.lineno) for ln in reasoned))
 def _iter_tests(tree: ast.Module) -> dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef | None]]:
     out: dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef | None]] = {}; tc: set[str] = set(); aliases: dict[str, str] = {}
     for n in tree.body:
@@ -77,8 +75,7 @@ def _iter_tests(tree: ast.Module) -> dict[str, tuple[ast.FunctionDef | ast.Async
         _apply_alias(aliases, n)
     return out
 def _is_callable_raises(call: ast.Call, aliases: dict[str, str]) -> bool | None:
-    if not (res := _resolve_or_self(call.func, aliases)[1]) or (leaf := res.rsplit(".", 1)[-1]) not in _RAISES_SUFFIXES: return None
-    idx = 2 if leaf.endswith("Regex") else 1; return len(call.args) > idx and not (isinstance(call.args[idx], ast.Constant) and call.args[idx].value is None)
+    return None if not (res := _resolve_or_self(call.func, aliases)[1]) or (leaf := res.rsplit(".", 1)[-1]) not in _RAISES_SUFFIXES else (len(call.args) > (idx := 2 if leaf.endswith("Regex") else 1) and not (isinstance(call.args[idx], ast.Constant) and call.args[idx].value is None))
 def _fn_scope_info(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[set[str], set[str], set[str]]:
     globs: set[str] = set(); nonlocs: set[str] = set(); locs: set[str] = set()
     def rec(node: ast.AST) -> None:
@@ -97,8 +94,7 @@ def _fn_scope_info(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[set[str]
     return globs, nonlocs, locs - globs - nonlocs
 def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str], reasoned: set[int]):
     fn_a = dict(mod_a); _pop_fn_args(fn_a, fn); asserts = raises = taut = 0; strong: Counter[_Sig] = Counter(); strong_lines: dict[_Sig, int] = {}; weak: Counter[str] = Counter()
-    skips = sum(_skip_hits(d, mod_a) for d in fn.decorator_list) + _cls_skip_hits(cls_node, mod_a, reasoned)
-    def add_s(sig: _Sig, ln: int) -> None: strong[sig] += 1; strong_lines.setdefault(sig, ln)
+    skips = sum(_skip_hits(d, mod_a) for d in fn.decorator_list) + _cls_skip_hits(cls_node, mod_a, reasoned); add_s = lambda sig, ln: (strong.__setitem__(sig, strong[sig] + 1), strong_lines.setdefault(sig, ln))
     def walk(stmts: list[ast.stmt], base: dict[str, str]) -> None:
         nonlocal asserts, raises, skips, taut; aliases = dict(base)
         for s in stmts:
@@ -132,61 +128,60 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                 if isinstance(s.value, ast.Call) and _is_callable_raises(s.value, aliases): raises += 1
                 _apply_alias(aliases, s)
             elif isinstance(s, _COMPOUND):
-                for attr in ("body", "orelse", "finalbody"):
-                    if isinstance(sub := getattr(s, attr, None), list): walk(sub, aliases)
-                for h in getattr(s, "handlers", ()): walk(h.body, {**aliases, h.name: ""} if h.name else aliases)
-                for mc in getattr(s, "cases", ()): walk(mc.body, _case_aliases(aliases, mc.pattern))
+                [walk(sub, aliases) for attr in ("body", "orelse", "finalbody") if isinstance(sub := getattr(s, attr, None), list)]
+                [walk(h.body, {**aliases, h.name: ""} if h.name else aliases) for h in getattr(s, "handlers", ())]
+                [walk(mc.body, _case_aliases(aliases, mc.pattern)) for mc in getattr(s, "cases", ())]
             else: _apply_alias(aliases, s)
     walk(fn.body, fn_a); return asserts, raises, strong, strong_lines, weak, skips, taut
-def _exit_zero_hits(tree: ast.Module) -> dict[_ExitKey, list[int]]:
-    hits: dict[_ExitKey, list[int]] = {}; mod_a: dict[str, str] = {}
-    def w_ex(sc: str, expr: ast.AST, cond: tuple[str, ...], aliases: dict[str, str]) -> None:
-        if isinstance(expr, ast.IfExp): t = ast.dump(expr.test); w_ex(sc, expr.test, cond, aliases); w_ex(sc, expr.body, (*cond, f"ifexp:{t}"), aliases); w_ex(sc, expr.orelse, (*cond, f"ifexp_else:{t}"), aliases); return
+_expr_children = lambda e: [e.value, *e.targets] if isinstance(e, ast.Assign) else ([*([] if e.value is None else [e.value]), e.target] if isinstance(e, ast.AnnAssign) else ([x for kv in zip(e.keys, e.values) for x in kv if x is not None] if isinstance(e, ast.Dict) else ([e.func, *e.args, *(k.value for k in e.keywords)] if isinstance(e, ast.Call) else list(ast.iter_child_nodes(e)))))
+def _hit_stats(link) -> tuple[Counter[str], int, int]:
+    cnt: Counter[str] = Counter(); tot = chk = 0
+    while link is not None:
+        link, seq, lo, hi = link
+        for n in seq[lo:hi]:
+            if isinstance(n, (ast.stmt, ast.expr)) and not isinstance(getattr(n, "ctx", None), ast.Store) and not isinstance(n, ast.Pass) and not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)): cnt[ast.dump(n)] += 1; tot += 1; chk += int(isinstance(n, (ast.Assert, ast.Raise, *_COMPOUND)) or any(isinstance(x, ast.Call) for x in ast.walk(n)))
+    return cnt, tot, chk
+_moved = lambda o, n: bool(o[1] & (n[2] - o[2])) or (n[3] < o[3] and n[4] > o[4]) or (n[5] < o[5] and n[6] > o[6])
+def _exit_zero_hits(tree: ast.Module) -> dict[_ExitKey, list[_ExitHit]]:
+    hits: dict[_ExitKey, list[_ExitHit]] = {}; mod_a: dict[str, str] = {}
+    def w_ex(sc: str, expr: ast.AST, cond: tuple[str, ...], aliases: dict[str, str], pre=None, post=None) -> None:
+        if isinstance(expr, ast.IfExp): t = ast.dump(expr.test); w_ex(sc, expr.test, cond, aliases, pre, post); w_ex(sc, expr.body, (*cond, f"ifexp:{t}"), aliases, pre, post); w_ex(sc, expr.orelse, (*cond, f"ifexp_else:{t}"), aliases, pre, post); return
         if isinstance(expr, ast.BoolOp):
             bc, op = cond, type(expr.op).__name__
-            for v in expr.values: w_ex(sc, v, bc, aliases); bc = (*bc, f"{op}:{ast.dump(v)}")
+            for v in expr.values: w_ex(sc, v, bc, aliases, pre, post); bc = (*bc, f"{op}:{ast.dump(v)}")
             return
-        if isinstance(expr, ast.Lambda):
-            [w_ex(sc, d, cond, aliases) for d in (*expr.args.defaults, *(x for x in expr.args.kw_defaults if x))]; la = dict(aliases); _pop_fn_args(la, expr); w_ex(sc, expr.body, (*cond, "lambda"), la); return
+        if isinstance(expr, ast.Lambda): [w_ex(sc, d, cond, aliases, pre, post) for d in (*expr.args.defaults, *(x for x in expr.args.kw_defaults if x))]; la = dict(aliases); _pop_fn_args(la, expr); w_ex(sc, expr.body, (*cond, "lambda"), la); return
         if isinstance(expr, _COMPS):
-            ca, cc = dict(aliases), (*cond, "comp")
+            ca, cc, cp, elts = dict(aliases), (*cond, "comp"), pre, ((expr.key, expr.value) if isinstance(expr, ast.DictComp) else (expr.elt,))
             for g in expr.generators:
-                w_ex(sc, g.iter, cc, ca); ca = _bind(ca, g.target)
-                for fl in g.ifs: w_ex(sc, fl, cc, ca); cc = (*cc, f"if:{ast.dump(fl)}")
-            for ch in (expr.key, expr.value) if isinstance(expr, ast.DictComp) else (expr.elt,): w_ex(sc, ch, cc, ca)
+                w_ex(sc, g.iter, cc, ca, cp, (post, elts, 0, len(elts))); cp = (cp, (g.iter,), 0, 1); ca = _bind(ca, g.target)
+                for fl in g.ifs: w_ex(sc, fl, cc, ca, cp, post); cc = (*cc, f"if:{ast.dump(fl)}")
+            for ch in elts: w_ex(sc, ch, cc, ca, cp, post)
             return
-        if isinstance(expr, ast.Call) and _is_zero_exit(expr, aliases): hits.setdefault((sc, cond), []).append(expr.lineno)
-        for ch in ast.iter_child_nodes(expr): w_ex(sc, ch, cond, aliases)
-    def scan(sc: str, stmts: list[ast.stmt], cond: tuple[str, ...], base: dict[str, str], encl_a: dict[str, str] | None, in_cls: bool) -> dict[str, str]:
-        aliases = dict(base); go = lambda b, c, a: scan(sc, b, c, a, encl_a, in_cls)
-        for s in stmts:
+        if isinstance(expr, ast.Call) and _is_zero_exit(expr, aliases): pc, pt, pk = _hit_stats(pre); qc, qt, qk = _hit_stats(post); hits.setdefault((sc, cond, _resolve(expr.func, aliases) == "os._exit"), []).append((expr.lineno, pc, qc, pt, qt, pk, qk))
+        kids = _expr_children(expr); [w_ex(sc, ch, cond, aliases, (pre, kids, 0, i), (post, kids, i + 1, len(kids))) for i, ch in enumerate(kids)]
+    def scan(sc: str, stmts: list[ast.stmt], cond: tuple[str, ...], base: dict[str, str], encl_a: dict[str, str] | None, in_cls: bool, pre=None, post=None) -> dict[str, str]:
+        aliases, st_t = dict(base), tuple(stmts)
+        for i, s in enumerate(stmts):
+            pp, pq = (pre, st_t, 0, i), (post, st_t, i + 1, len(st_t)); go = lambda b, c, a: scan(sc, b, c, a, encl_a, in_cls, pp, pq)
             if isinstance(s, (*_FN, ast.ClassDef)):
-                _apply_alias(aliases, s)
-                for d in s.decorator_list: w_ex(sc, d, cond, aliases)
-                if isinstance(s, ast.ClassDef): [w_ex(sc, b, cond, aliases) for b in s.bases]; scan(f"{sc}.{s.name}", s.body, cond, dict(aliases), encl_a if in_cls else aliases, True)
+                _apply_alias(aliases, s); [w_ex(sc, d, cond, aliases, pp, pq) for d in s.decorator_list]
+                if isinstance(s, ast.ClassDef): [w_ex(sc, b, cond, aliases, pp, pq) for b in s.bases]; scan(f"{sc}.{s.name}", s.body, cond, dict(aliases), encl_a if in_cls else aliases, True)
                 else:
-                    [w_ex(sc, d, cond, aliases) for d in (*s.args.defaults, *(x for x in s.args.kw_defaults if x))]
-                    outer = encl_a if (in_cls and encl_a is not None) else aliases; globs, nonlocs, locs = _fn_scope_info(s); sub_a = dict(outer)
-                    sub_a.update({nm: mod_a.get(nm, nm) for nm in globs}); sub_a.update({nm: encl_a[nm] for nm in nonlocs if encl_a is not None and nm in encl_a})
-                    sub_a.update({nm: "" for nm in locs}); _pop_fn_args(sub_a, s); scan(f"{sc}.{s.name}", s.body, (), sub_a, outer if in_cls else aliases, False)
-            elif isinstance(s, (ast.If, ast.While)):
-                t, pfx = ast.dump(s.test), "if" if isinstance(s, ast.If) else "while"; w_ex(sc, s.test, cond, aliases)
-                _merge_ex(aliases, go(s.body, (*cond, f"{pfx}:{t}"), aliases), go(s.orelse, (*cond, f"{pfx}else:{t}"), aliases))
-            elif isinstance(s, (ast.For, ast.AsyncFor)):
-                it_d = ast.dump(s.iter); w_ex(sc, s.iter, cond, aliases); _merge_ex(aliases, go(s.body, (*cond, f"for:{ast.dump(s.target)}:{it_d}"), _bind(aliases, s.target)), go(s.orelse, (*cond, f"forelse:{it_d}"), aliases))
+                    [w_ex(sc, d, cond, aliases, pp, pq) for d in (*s.args.defaults, *(x for x in s.args.kw_defaults if x))]; outer = encl_a if (in_cls and encl_a is not None) else aliases; globs, nonlocs, locs = _fn_scope_info(s); sub_a = dict(outer)
+                    sub_a.update({nm: mod_a.get(nm, nm) for nm in globs}); sub_a.update({nm: encl_a[nm] for nm in nonlocs if encl_a is not None and nm in encl_a}); sub_a.update({nm: "" for nm in locs}); _pop_fn_args(sub_a, s); scan(f"{sc}.{s.name}", s.body, (), sub_a, outer if in_cls else aliases, False)
+            elif isinstance(s, (ast.If, ast.While)): t, pfx = ast.dump(s.test), "if" if isinstance(s, ast.If) else "while"; w_ex(sc, s.test, cond, aliases, pp, pq); _merge_ex(aliases, go(s.body, (*cond, f"{pfx}:{t}"), aliases), go(s.orelse, (*cond, f"{pfx}else:{t}"), aliases))
+            elif isinstance(s, (ast.For, ast.AsyncFor)): it_d = ast.dump(s.iter); w_ex(sc, s.iter, cond, aliases, pp, pq); _merge_ex(aliases, go(s.body, (*cond, f"for:{ast.dump(s.target)}:{it_d}"), _bind(aliases, s.target)), go(s.orelse, (*cond, f"forelse:{it_d}"), aliases))
             elif isinstance(s, (ast.With, ast.AsyncWith)):
                 wa, wc = aliases, cond
-                for it in s.items: w_ex(sc, it.context_expr, cond, wa); wc = (*wc, f"with:{ast.dump(it.context_expr)}"); wa = _bind(wa, it.optional_vars)
+                for it in s.items: w_ex(sc, it.context_expr, wc, wa, pp, pq); wc = (*wc, f"with:{ast.dump(it.context_expr)}"); wa = _bind(wa, it.optional_vars)
                 _merge_ex(aliases, go(s.body, wc, wa))
             elif isinstance(s, (ast.Try, ast.TryStar)): _merge_ex(aliases, go(s.body, (*cond, "try"), aliases), go(s.orelse, (*cond, "tryelse"), aliases), go(s.finalbody, (*cond, "finally"), aliases), *(go(h.body, (*cond, f"except:{ast.dump(h.type) if h.type else '*'}"), {**aliases, h.name: ""} if h.name else aliases) for h in s.handlers))
             elif isinstance(s, ast.Match):
-                sd = ast.dump(s.subject); w_ex(sc, s.subject, cond, aliases); outs = []
-                for mc in s.cases:
-                    ca, cc = _case_aliases(aliases, mc.pattern), (*cond, f"case:{sd}:{ast.dump(mc.pattern)}:{ast.dump(mc.guard) if mc.guard else ''}")
-                    if mc.guard is not None: w_ex(sc, mc.guard, cc, ca)
-                    outs.append(go(mc.body, cc, ca))
+                sd, outs = ast.dump(s.subject), []; w_ex(sc, s.subject, cond, aliases, pp, pq)
+                for mc in s.cases: ca, cc = _case_aliases(aliases, mc.pattern), (*cond, f"case:{sd}:{ast.dump(mc.pattern)}:{ast.dump(mc.guard) if mc.guard else ''}"); (w_ex(sc, mc.guard, cc, ca, pp, pq) if mc.guard is not None else None); outs.append(go(mc.body, cc, ca))
                 _merge_ex(aliases, *outs)
-            else: w_ex(sc, s, cond, aliases); _apply_alias(aliases, s)
+            else: w_ex(sc, s, cond, aliases, pp, pq); _apply_alias(aliases, s)
             if sc == "<module>": _apply_alias(mod_a, s) if isinstance(s, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign)) else _merge_ex(mod_a, aliases)
         return aliases
     scan("<module>", tree.body, (), {}, None, False); return hits
@@ -227,7 +222,8 @@ def scan_python_tampering(path: str, old_src: str, new_src: str) -> list[Finding
             elif na >= oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, "strong assertion removed or replaced", nq))
         if added_taut and not weak_hit: out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nfn.lineno, "tautological assertion added", nq))
     out.extend(Finding(RuleId.SKIP_ADDED, Severity.ERROR, path, nfn.lineno, "skip/xfail added on new test", nq) for nq, (nfn, ncls) in new_t.items() if nq not in matched_new and not _fn_allows(nfn, reasoned) and _fn_metrics(nfn, ncls, new_a, reasoned)[5] > 0)
-    old_e: Counter[_ExitKey] = Counter()
-    for (sc, cond), ls in _exit_zero_hits(old_tree).items(): old_e[(_remap_scope(sc, renames), cond)] += len(ls)
-    for (sc, cond), ls in _exit_zero_hits(new_tree).items(): out.extend(Finding(RuleId.EXIT_ZERO_IN_TEST, Severity.ERROR, path, ln, "exit(0) added or unguarded in test file", sc) for ln in ls[old_e[(sc, cond)]:])
+    old_e: dict[_ExitKey, list[_ExitHit]] = {}; [old_e.setdefault((_remap_scope(sc, renames), cond, hd), []).extend(hs) for (sc, cond, hd), hs in _exit_zero_hits(old_tree).items()]
+    for key, nhs in _exit_zero_hits(new_tree).items():
+        ohs = list(old_e.get(key, ())); rem = [nh for nh in nhs if (i := next((j for j, oh in enumerate(ohs) if oh[1] == nh[1] and oh[2] == nh[2]), None)) is None or ohs.pop(i) is None]
+        [out.append(Finding(RuleId.EXIT_ZERO_IN_TEST, Severity.ERROR, path, nh[0], "exit(0) added or moved in test file", key[0])) for nh in rem if (i := next((j for j, oh in enumerate(ohs) if not _moved(oh, nh)), None)) is None or ohs.pop(i) is None]
     return out
