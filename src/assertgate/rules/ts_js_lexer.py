@@ -14,7 +14,7 @@ _REGEX_KW = frozenset({"return", "throw", "case", "in", "instanceof", "typeof", 
 _EXPR_PREFIX_KW, _NON_LHS_KW = (_REGEX_KW - {"else", "do", "default", "break", "continue", "debugger"}) | {"as", "satisfies", "keyof"}, _REGEX_KW | {"const", "let", "var", "using"}
 _TEST_EXT_RE, _SRC_EXT_RE, _TS_EXT_RE = re.compile(r"\.(?:test|spec)\.[cm]?[jt]sx?$"), re.compile(r"\.[cm]?[jt]sx?$"), re.compile(r"\.[cm]?tsx?$", re.I)
 _JSX_NAME_RE, _JSX_TXT_RE, _SKIP_DIR_SEGS, _NOISE_STEM_RE = re.compile(r"[A-Za-z_$][\w$-]*(?::[A-Za-z_$][\w$-]*|(?:\.[A-Za-z_$][\w$-]*)*)"), re.compile(r"[^<{}>]+"), frozenset({"__tests__", "tests", "test", "src"}), re.compile(r"[-_]")
-_OPEN_CLOSE, _CLOSERS, _TYPE_SEP_OPS = {"(": ")", "[": "]", "{": "}"}, frozenset(")]}"), frozenset({"&", "|", "?", "=>"})
+_OPEN_CLOSE, _CLOSERS, _TYPE_SEP_OPS, _GEN_FOLLOW_PUNC, _GEN_FOLLOW_OPS, _GEN_FOLLOW_KW, _TYPE_CTX_KW = {"(": ")", "[": "]", "{": "}"}, frozenset(")]}"), frozenset({"&", "|", "?", "=>"}), frozenset(",)]};:."), frozenset({"?.", "&&", "||", "??", "===", "!==", "==", "!=", "|", "&", "=", "?"}), frozenset({"as", "satisfies", "extends", "implements", "instanceof", "in"}), frozenset({"as", "satisfies", "extends", "implements", ":"})
 Tok, Comment = NamedTuple("Tok", [("kind", str), ("val", str), ("line", int)]), NamedTuple("Comment", [("line", int), ("end_line", int), ("text", str), ("line_only", bool)])
 class _Tok(Tok):
     def __new__(cls, kind: str, val: str, line: int, tight: bool = False) -> _Tok: self = super().__new__(cls, kind, val, line); self.tight = tight; return self
@@ -206,7 +206,7 @@ def split_args(toks: list[Tok], open_p: int, close_p: int, m: dict[int, int], is
     while i < close_p:
         t = toks[i]
         if t.kind == "punc" and t.val in _OPEN_CLOSE and i in m: cur.extend(toks[i : m[i] + 1]); i = m[i] + 1; continue
-        if is_ts and t.kind == "op" and t.val == "<" and i < (j := skip_generic(toks, i)) < close_p: cur.extend(toks[i:j]); i = j; continue
+        if is_ts and t.kind == "op" and t.val == "<" and i < (j := skip_generic(toks, i)) <= close_p: cur.extend(toks[i:j]); i = j; continue
         if t.kind == "punc" and t.val == ",": args.append(cur); cur = []; i += 1; continue
         cur.append(t); i += 1
     return [*args, cur] if cur else args
@@ -216,9 +216,8 @@ def skip_generic(toks: list[Tok], i: int) -> int:
     while j < len(toks) and depth > 0:
         t = toks[j]; k, v = t.kind, t.val
         if k == "punc" and v in "{([": brace, empty = brace + 1, False
-        elif k == "punc" and v in "})]":
-            if brace == 0: return i
-            brace, empty = brace - 1, False
+        elif k == "punc" and v in "})]" and not brace: return i
+        elif k == "punc" and v in "})]": brace, empty = brace - 1, False
         elif brace == 0:
             if k == "op" and v == "<": depth, empty = depth + 1, True
             elif k == "op" and v in (">", ">>", ">>>") and not empty: depth, empty = depth - len(v), False
@@ -227,7 +226,13 @@ def skip_generic(toks: list[Tok], i: int) -> int:
             elif k in ("id", "num", "str", "tpl"): empty = False
             else: return i
         j += 1
-    return j if (depth == 0 and j < len(toks) and toks[j].val == "(" and ((j + 1 < len(toks) and toks[j + 1].val == ")") or (getattr(toks[i], "tight", True) and getattr(toks[j], "tight", True)))) else i
+    if depth != 0 or j >= len(toks): return j if depth == 0 else i
+    nxt, tight = toks[j], getattr(toks[i], "tight", True) and getattr(toks[j], "tight", True)
+    return j if ((nxt.val == "(" and ((j + 1 < len(toks) and toks[j + 1].val == ")") or tight)) or (nxt.kind == "punc" and nxt.val in _GEN_FOLLOW_PUNC) or (nxt.kind == "op" and nxt.val in _GEN_FOLLOW_OPS) or (nxt.kind == "id" and nxt.val in _GEN_FOLLOW_KW) or (nxt.val in ("{", "[") and _in_type_pos(toks, i)) or (tight and nxt.kind in ("str", "tpl") and nxt.val.startswith("`"))) else i
+def _in_type_pos(toks: list[Tok], i: int) -> bool:
+    p, gd, bd = i - 1, 0, 0
+    while p >= 0 and gd >= 0 and bd >= 0 and toks[p].val != ";" and (gd > 0 or bd > 0 or (toks[p].kind == "id" and toks[p].val not in _TYPE_CTX_KW) or toks[p].val in (".", "|", "&", ">", ">>", ">>>", "]")): v = toks[p].val; gd += (len(v) if toks[p].kind == "op" and v in (">", ">>", ">>>") else -1 if toks[p].kind == "op" and v == "<" else 0) if bd == 0 else 0; bd += (1 if toks[p].kind == "punc" and v == "]" else -1 if toks[p].kind == "punc" and v == "[" else 0) if gd == 0 else 0; p -= 1
+    return p >= 0 and gd == 0 and bd == 0 and toks[p].kind in ("id", "punc") and toks[p].val in _TYPE_CTX_KW
 def is_ts_path(path: str) -> bool: return bool(_TS_EXT_RE.search(path))
 def unquote_str(tok: Tok) -> str | None: return tok.val[1:-1] if tok.kind == "str" and len(tok.val) >= 2 and tok.val[0] in "'\"`" and tok.val[-1] == tok.val[0] else None
 def norm_mod_stem(spec: str) -> str:
