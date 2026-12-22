@@ -37,11 +37,11 @@ def _split_cmt(line: str, prev: str = " \t") -> tuple[str, str]:
         if line[i] == "#" and (i == 0 or line[i - 1] in prev): return line[:i], line[i:]
         i += 1
     return line, ""
-def _split_kv(text: str) -> tuple[str, str] | None:
+def _split_kv(text: str, flow: bool = False) -> tuple[str, str] | None:
     if not (s := text.strip()): return None
     if s[0] in ("'", '"'):
         end, ok = _scan_q(s, 0, s[0])
-        return (_unquote(s[:end]), s[end + 1 :].strip()) if ok and s[end:].startswith(":") and (len(s) == end + 1 or s[end + 1] in " \t\r\n") else None
+        return (_unquote(s[:end]), r[1:].strip()) if ok and (r := s[end:].lstrip(" \t")).startswith(":") and (flow or len(r) == 1 or r[1] in " \t\r\n") else None
     return next(((s[:i].strip(), s[i + 1 :].strip()) for i, ch in enumerate(s) if ch == ":" and (i + 1 == len(s) or s[i + 1] in " \t\r\n")), None)
 def _split_flow(text: str, base_ln: int = 1) -> list[tuple[int, str]]:
     parts, start, depth, i = [], 0, 0, 0
@@ -110,8 +110,8 @@ def _scan_shell(lines: list[tuple[int, str]], scope: str, folded: bool = False, 
             sep = tok
         else: cur.append((tok, ln, q))
     if cur: stmts.append((cur, sep))
-    if_d = case_d = 0; saw_cmd, grp = False, []
-    for raw, psep in stmts:
+    if_d = case_d = loop_d = 0; saw_cmd, grp = False, []
+    for si, (raw, psep) in enumerate(stmts):
         if len(raw) == 1 and not raw[0][2] and raw[0][0] in ("(", "{", ")", "}"):
             (grp.append((init_or or psep == "||" or (bool(grp) and grp[-1][0]), psep == "&&" or (bool(grp) and grp[-1][1]))) if raw[0][0] in ("(", "{") else (grp.pop() if grp else None)); continue
         in_or, in_and, idx = init_or or psep == "||" or (bool(grp) and grp[-1][0]), psep == "&&" or (bool(grp) and grp[-1][1]), 0
@@ -119,8 +119,8 @@ def _scan_shell(lines: list[tuple[int, str]], scope: str, folded: bool = False, 
         while idx < len(raw) and (raw[idx][0] in _WRAPPERS or _ENV_RE.match(raw[idx][0])): idx += 1
         if idx >= len(raw): continue
         cmd, cln, args = raw[idx][0], raw[idx][1], [t[0] for t in raw[idx + 1 :]]
-        if cmd in ("if", "case"): if_d, case_d, saw_cmd = if_d + (cmd == "if"), case_d + (cmd == "case"), True; continue
-        if cmd in ("fi", "esac"): if_d, case_d = max(0, if_d - (cmd == "fi")), max(0, case_d - (cmd == "esac")); continue
+        if cmd in ("if", "case", "for", "while", "until", "select"): if_d, case_d, loop_d, saw_cmd = if_d + (cmd == "if"), case_d + (cmd == "case"), loop_d + (cmd in ("for", "while", "until", "select")), True; continue
+        if cmd in ("fi", "esac", "done"): if_d, case_d, loop_d = max(0, if_d - (cmd == "fi")), max(0, case_d - (cmd == "esac")), max(0, loop_d - (cmd == "done")); continue
         if (base := cmd.rsplit("/", 1)[-1]) in _SHELLS:
             ai = 0
             while ai < len(args):
@@ -136,8 +136,8 @@ def _scan_shell(lines: list[tuple[int, str]], scope: str, folded: bool = False, 
                 elif a == "+o" and ai + 1 < len(args) and args[ai + 1] in ("errexit", "pipefail"): hits.append((scope, f"set-plus-{args[ai + 1]}", f"set +o {args[ai + 1]}", cln, f"CI command disables {args[ai + 1]} with set +o {args[ai + 1]}"))
         if in_or and (cmd in _TRUE_CMDS or cmd == ":"): lbl = "|| true" if cmd in _TRUE_CMDS else "|| :"; hits.append((scope, "or-true" if cmd in _TRUE_CMDS else "or-colon", lbl, cln, f"CI command masks failure with {lbl}"))
         elif in_or and cmd in ("exit", "return") and args and args[0] == "0": hits.append((scope, f"or-{cmd}-0", f"|| {cmd} 0", cln, f"CI command masks failure with || {cmd} 0"))
-        elif not in_or and if_d == 0 and case_d == 0 and saw_cmd and not in_and:
-            if cmd in _TRUE_CMDS or cmd == ":": hits.append((scope, "seq-true", f"trailing {cmd}", cln, f"CI step ends with force-green {cmd} after prior command"))
+        elif not in_or and if_d == case_d == loop_d == 0 and not grp and saw_cmd and not in_and:
+            if (cmd in _TRUE_CMDS or cmd == ":") and si == len(stmts) - 1: hits.append((scope, "seq-true", f"trailing {cmd}", cln, f"CI step ends with force-green {cmd} after prior command"))
             elif cmd == "exit" and args and args[0] == "0": hits.append((scope, "seq-exit-0", "exit 0", cln, "CI step masks prior command with exit 0"))
         saw_cmd = True
     return hits, cmts
@@ -161,7 +161,7 @@ def _collect(source: str, path: str) -> tuple[list[_Hit], list[Finding], set[int
         if (s := raw.strip()).startswith("[") and s.endswith("]"): [scan_flow(iln, it, scope, pkey) for iln, it in _split_flow(s[1:-1], ln)]
         elif s.startswith("{") and s.endswith("}"):
             for iln, it in _split_flow(s[1:-1], ln):
-                if (kv := _split_kv(it)) is None: continue
+                if (kv := _split_kv(it, True)) is None: continue
                 vln = iln + (it[: -len(kv[1])].count("\n") if kv[1] else 0)
                 if kv[1].startswith(("{", "[")): (scan_flow(vln, kv[1], _sub_scope(kv[0], pkey, scope), kv[0]) if not (kv[0] in _SKIP_SECS and pkey != "jobs") else None)
                 else: (reasoned.add(vln) if "\n" in kv[1] and kv[1][0] in ("'", '"') and (vln + kv[1].count("\n")) in reasoned else None); check_kv(vln, kv[0], kv[1], scope, allow_run=True, fold=True)
