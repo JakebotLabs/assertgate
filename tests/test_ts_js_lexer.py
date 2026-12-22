@@ -31,20 +31,15 @@ def test_delims_args_generics_and_stems() -> None:
     args = split_args(toks, idx, m[idx], m)
     assert len(args) == 3 and [t.val for t in args[2]] == ["'ok'"]
     assert skip_generic(tokenize_ts("a < b && c > (d)")[0], 1) == 1 and skip_generic(tokenize_ts("a < b; c > (d)")[0], 1) == 1
-    assert norm_mod_stem("./auth.ts") == "auth" and norm_mod_stem("../src/billing-service.ts") == "billingservice"
-    assert norm_mod_stem("src/auth/__tests__/index.test.tsx") == "auth" and norm_mod_stem("./src/index.ts") == ""
-    assert norm_mod_stem("@/lib/db") == "db" and norm_mod_stem("../") == ""
+    assert norm_mod_stem("./auth.ts") == "auth" and norm_mod_stem("../src/billing-service.ts") == "billingservice" and norm_mod_stem("@/lib/db") == "db"
+    assert norm_mod_stem("src/auth/__tests__/index.test.tsx") == "auth" and norm_mod_stem("./src/index.ts") == "" and norm_mod_stem("../") == ""
 
 def test_scan_ts_allows_single_and_block_comments() -> None:
-    src = (
-        "// theater: allow\n// assertgate: allow legacy contract check\nconst a = 1; /* theater: allow inline ok */\n"
-        "/* header\n * theater: allow\n * unrelated note\n */\n/* theater: allow block ok */\n/* theater: allow trailing code ok */ const b = 2;\n"
-    )
+    src = ("// theater: allow\n// assertgate: allow legacy contract check\nconst a = 1; /* theater: allow inline ok */\n"
+           "/* header\n * theater: allow\n * unrelated note\n */\n/* theater: allow block ok */\n/* theater: allow trailing code ok */ const b = 2;\n")
     _, comments = tokenize_ts(src)
     findings, reasoned, only_reasoned = scan_ts_allows("src/a.test.ts", comments)
-    assert [(f.rule_id, f.line) for f in findings] == [(RuleId.UNREASONED_ALLOW, 1), (RuleId.UNREASONED_ALLOW, 5)]
-    assert reasoned == {2, 3, 8, 9}
-    assert only_reasoned == {2, 8}
+    assert [(f.rule_id, f.line) for f in findings] == [(RuleId.UNREASONED_ALLOW, 1), (RuleId.UNREASONED_ALLOW, 5)] and reasoned == {2, 3, 8, 9} and only_reasoned == {2, 8}
 
 def test_regex_vs_div_postfix_and_for_await() -> None:
     s = (
@@ -73,3 +68,11 @@ def test_contextual_of_vs_for_of() -> None:
     assert f == [] and reasoned == {1} and only == set()
     assert [t.line for t in toks if t.kind == "op" and t.val == "/"] == [1, 2, 2, 3, 3, 4, 4, 6, 6]
     assert [t.val for t in toks if t.kind == "regex"] == [f"/r{i}/" for i in range(1, 8)]
+
+def test_export_default_and_reserved_kw_regex() -> None:
+    src = "export default /describe\\.skip\\(/; // assertgate: allow valid reason\nconst y = obj.default / 2 + obj?.default / 2 + obj.break / 2 + obj.extends / 2; // theater: allow\n"
+    toks, cms = tokenize_ts(src)
+    f, reasoned, only = scan_ts_allows("src/a.test.ts", cms)
+    assert [(x.rule_id, x.line) for x in f] == [(RuleId.UNREASONED_ALLOW, 2)] and reasoned == {1} and only == set()
+    assert [t.val for t in toks if t.kind == "regex"] == [r"/describe\.skip\(/"] and not {t.val for t in toks if t.kind == "id"} & {"describe", "skip"} and [t.line for t in toks if t.kind == "op" and t.val == "/"] == [2, 2, 2, 2]
+    assert [([t.val for t in tokenize_ts(m)[0] if t.kind == "regex"], [t.val for t in tokenize_ts(m)[0] if t.kind == "op" and t.val == "/"]) for m in ("export default /* c */ /r1/;", "export default\n/r2/;", "const x = 4; export default x / 2;", "class C extends /r3/.constructor {} while (ok) { break\n/r4/.test(y); continue\n/r5/.test(y); } debugger\n/r6/.test(y); for (obj.default of /r7/) {}")] == [(["/r1/"], []), (["/r2/"], []), ([], ["/"]), ([f"/r{i}/" for i in range(3, 8)], [])]

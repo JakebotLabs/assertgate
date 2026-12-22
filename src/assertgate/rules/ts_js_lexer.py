@@ -12,7 +12,7 @@ _MULTI_OPS = (
     "??", "?.", "...", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "**",
 )
 _SINGLE_PUNC = frozenset("()[]{},;:.")
-_REGEX_KW = frozenset({"return", "throw", "case", "in", "instanceof", "typeof", "void", "delete", "new", "yield", "await", "else", "do"})
+_REGEX_KW = frozenset({"return", "throw", "case", "in", "instanceof", "typeof", "void", "delete", "new", "yield", "await", "else", "do", "default", "extends", "break", "continue", "debugger"})
 _NON_LHS_KW = _REGEX_KW | {"const", "let", "var", "using"}
 _BLOCK_COND_KW = frozenset({"if", "while", "for", "with"})
 _TEST_EXT_RE = re.compile(r"\.(?:test|spec)\.[cm]?[jt]sx?$")
