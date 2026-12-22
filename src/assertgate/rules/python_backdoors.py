@@ -1,0 +1,223 @@
+"""Deterministic Python AST rules for src/ test-env backdoors and silent excepts."""
+from __future__ import annotations
+import ast
+from collections import Counter
+from assertgate.models import Finding, RuleId, Severity
+from assertgate.rules.python_ast import _chain, _parse, _scan_allows
+from assertgate.rules.python_tampering import _fn_scope_info, _remap_scope
+_TEST_ENV_VARS = frozenset({"PYTEST_CURRENT_TEST", "PYTEST_VERSION"})
+_BROAD_EXCEPTS = frozenset({"Exception", "BaseException", "builtins.Exception", "builtins.BaseException"})
+_ENV_GET_CALLS, _ENV_MAP_ROOTS, _BUILTINS = frozenset({"os.getenv", "os.getenvb"}), frozenset({"os.environ", "os.environb"}), frozenset({"Exception", "BaseException", "dict", "getattr"})
+_TRACKED_ALIASES, _FN_NODES, _Hit, _Key, _Map = _ENV_MAP_ROOTS | _ENV_GET_CALLS | _BROAD_EXCEPTS | {"os", "builtins"}, (ast.FunctionDef, ast.AsyncFunctionDef), tuple[int, int, str], tuple[str, str, str], dict[str, str]
+_arg_names = lambda args: {x.arg for x in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg) if x is not None}
+_is_noop_body, _bind_args = (lambda stmts: bool(stmts) and all(isinstance(s, ast.Pass) or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)) for s in stmts)), (lambda args, a, c: [_shadow(arg, a, c) for arg in _arg_names(args)])
+def _const_str(node: ast.AST, c: _Map) -> str | None:
+    if isinstance(node, ast.NamedExpr): return _const_str(node.value, c)
+    if isinstance(node, ast.Constant): return node.value if isinstance(node.value, str) else (node.value.decode("utf-8", "ignore") if isinstance(node.value, bytes) else None)
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load): return c.get(node.id)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _const_str(node.left, c), _const_str(node.right, c)
+        return (left + right) if left is not None and right is not None else None
+    if isinstance(node, ast.JoinedStr):
+        parts = [v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else (_const_str(v.value, c) if isinstance(v, ast.FormattedValue) and not v.format_spec and v.conversion == -1 else None) for v in node.values]
+        return "".join(parts) if all(p is not None for p in parts) else None
+    return None
+def _resolve(node: ast.AST, a: _Map, c: _Map) -> str | None:
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and a.get(node.func.id, node.func.id) in {"getattr", "builtins.getattr"}:
+        return f"{base}.{attr}" if len(node.args) in {2, 3} and (attr := _const_str(node.args[1], c)) and (base := _resolve(node.args[0], a, c)) else None
+    if isinstance(node, ast.Attribute): return f"{base}.{node.attr}" if (base := _resolve(node.value, a, c)) else None
+    if (ch := _chain(node)) is None: return None
+    head, *rest = ch.split("."); return None if (mapped := a.get(head, head if head in _BUILTINS else "")) == "" else ".".join([mapped, *rest])
+def _is_env_map(node: ast.AST, a: _Map, c: _Map, allow_keys: bool = False) -> tuple[bool, bool]:
+    if isinstance(node, ast.NamedExpr): return _is_env_map(node.value, a, c, allow_keys)
+    if isinstance(node, ast.Call):
+        if _resolve(node.func, a, c) in {"dict", "builtins.dict"} and len(node.args) == 1 and not node.keywords: return (_is_env_map(node.args[0], a, c)[0], True)
+        if isinstance(node.func, ast.Attribute) and not node.args and not node.keywords:
+            if node.func.attr == "copy": return (_is_env_map(node.func.value, a, c)[0], True)
+            if allow_keys and node.func.attr == "keys": return _is_env_map(node.func.value, a, c)
+    res = _resolve(node, a, c); return (True, False) if res in _ENV_MAP_ROOTS else ((True, True) if res and res.endswith("#copy") else (False, False))
+def _broad_exc_name(node: ast.expr | None, a: _Map, c: _Map) -> str | None:
+    if node is None: return "bare"
+    if isinstance(node, ast.Tuple): return next((found for elt in node.elts if (found := _broad_exc_name(elt, a, c)) is not None), None)
+    return res.rsplit(".", 1)[-1] if (res := _resolve(node, a, c)) in _BROAD_EXCEPTS else None
+def _norm_dump(node: ast.AST, sn: str | None, recv: str | None) -> str:
+    if not recv and isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id == sn: return "Name(\x00s)"
+    if recv and isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) and node.attr == sn and isinstance(node.value, ast.Name) and node.value.id == recv: return f"Attr({recv},\x00s)"
+    if isinstance(node, (ast.Lambda, *_FN_NODES)):
+        sh = _arg_names(node.args) | (set() if isinstance(node, ast.Lambda) else _fn_scope_info(node)[2])
+        ns, nr = (None if sn in sh else sn), (None if recv in sh else recv)
+        defs = ",".join(_norm_dump(d, sn, recv) for d in (*node.args.defaults, *(x for x in node.args.kw_defaults if x is not None)))
+        if isinstance(node, ast.Lambda): return f"Lambda({ast.dump(node.args)},{defs},{_norm_dump(node.body, ns, nr)})"
+        decs = ",".join(_norm_dump(d, sn, recv) for d in node.decorator_list)
+        return f"{type(node).__name__}({node.name},{decs},{ast.dump(node.args)},{defs},{ast.dump(node.returns) if node.returns else ''},{','.join(_norm_dump(s, ns, nr) for s in node.body)})"
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        ns, nr, parts = sn, recv, []
+        for g in node.generators:
+            it = _norm_dump(g.iter, ns, nr); bound = {n.id for n in ast.walk(g.target) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+            ns, nr = (None if ns in bound else ns), (None if nr in bound else nr); parts.append(f"G({ast.dump(g.target)},{it},{','.join(_norm_dump(c, ns, nr) for c in g.ifs)},{g.is_async})")
+        return f"{type(node).__name__}({','.join(parts)},{','.join(_norm_dump(e, ns, nr) for e in ((node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,)))})"
+    return f"{type(node).__name__}(" + ",".join(f"{k}=[{','.join(_norm_dump(x, sn, recv) if isinstance(x, ast.AST) else repr(x) for x in v)}]" if isinstance(v, list) else f"{k}={_norm_dump(v, sn, recv) if isinstance(v, ast.AST) else repr(v)}" for k, v in ast.iter_fields(node)) + ")"
+def _norm_fn_sig(fn: ast.FunctionDef | ast.AsyncFunctionDef, in_cls: bool) -> tuple[str, str, str, str]:
+    first = (fn.args.posonlyargs or fn.args.args or [None])[0]
+    recv = first.arg if in_cls and first is not None and not any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in fn.decorator_list) else None
+    sn = fn.name if (in_cls and recv) or (not in_cls and fn.name not in _arg_names(fn.args) and fn.name not in _fn_scope_info(fn)[2]) else None
+    return (type(fn).__name__, ast.dump(fn.args), ast.dump(fn.returns) if fn.returns else "", ",".join(_norm_dump(s, sn, recv) for s in fn.body))
+def _shadow(name: str, a: _Map, c: _Map, val: str = "") -> None: a[name] = val; c.pop(name, None)
+def _val_alias(value: ast.AST, a: _Map, c: _Map) -> str:
+    if (env_info := _is_env_map(value, a, c))[0]: return "os.environ#copy" if env_info[1] else "os.environ"
+    return res if (res := _resolve(value, a, c)) in _TRACKED_ALIASES else ""
+def _bind_target(target: ast.AST, a: _Map, c: _Map, value: ast.AST | None = None, aug_add: bool = False) -> None:
+    if isinstance(target, ast.Name):
+        # Evaluate RHS before clearing target so `os = os.environ` and `k += "TEST"` keep prior bindings.
+        val = _val_alias(value, a, c) if value is not None and not aug_add else ""
+        cv = (_const_str(ast.BinOp(ast.Name(target.id, ast.Load()), ast.Add(), value), c) if aug_add else _const_str(value, c)) if value is not None else None
+        _shadow(target.id, a, c, val); (c.__setitem__(target.id, cv) if cv is not None else None); return
+    [_shadow(n.id, a, c) for n in ast.walk(target) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)]
+def _del_name(nm: str, a: _Map, c: _Map, in_fn: bool, globs: frozenset[str], ce: tuple | None) -> None:
+    c.pop(nm, None)
+    if nm not in globs and in_fn: a[nm] = ""; return
+    if ce is not None and nm not in globs and nm in ce[1]: a[nm] = ce[1][nm]; return
+    a.pop(nm, None) if nm in _BUILTINS else a.__setitem__(nm, "")
+def _merge_maps(base: _Map, branches: list[_Map], keep_imports: bool = False) -> _Map:
+    out = dict(base)
+    for k in (set(base).union(*branches) if branches else set()):
+        if len(vals := {b.get(k) for b in branches}) == 1: out.pop(k, None) if (v := next(iter(vals))) is None else out.__setitem__(k, v)
+        elif keep_imports:
+            ne = {v for v in vals if v}; out[k] = next(iter(ne)) if len(ne) == 1 else ("os.environ" if "os.environ" in ne else (base[k] if base.get(k) in ne else ""))
+            if not ne and k in _BUILTINS: out.pop(k, None)
+        else: out.pop(k, None)
+    return out
+def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, tuple[str, str, str, str]]]:
+    hits: dict[_Key, dict[int, _Hit]] = {}; fns: dict[str, tuple[str, str, str, str]] = {}; mod_state: list[_Map] = [{}, {}]
+    def add(scope: str, kind: str, detail: str, node: ast.AST, msg: str, end_line: int | None = None) -> None:
+        ln = getattr(node, "lineno", 1); hits.setdefault((scope, kind, detail), {})[id(node)] = (ln, end_line or getattr(node, "end_lineno", ln) or ln, msg)
+    def add_pend(tgt: list, node: ast.AST, qname: str, da: _Map, dc: _Map) -> None:
+        if (i := next((j for j, p in enumerate(tgt) if p[0] is node), None)) is not None: tgt[i] = (node, qname, {**{k: v for k, v in tgt[i][2].items() if k in da or k not in _BUILTINS}, **{k: v for k, v in da.items() if v}}, tgt[i][3]); return
+        tgt.append((node, qname, da, dc))
+    def check_env_call(node: ast.Call, scope: str, c: _Map) -> None:
+        key_node = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "key"), None)
+        if key_node is not None and (var := _const_str(key_node, c)) in _TEST_ENV_VARS: add(scope, "env", var, node, f"test-environment probe '{var}' added in src")
+    def scan_expr(node: ast.AST, scope: str, a: _Map, c: _Map, stmt_expr: bool = False, pend: list | None = None, cls_encl: tuple | None = None, defer: bool = True, wt: tuple[tuple[_Map, _Map], ...] = (), fp: bool = True) -> None:
+        se = lambda ch, ca=a, cc=c, st=False, p=pend, ce=cls_encl, d=defer, w=wt, f=fp: scan_expr(ch, scope, ca, cc, st, p, ce, d, w, f)
+        if isinstance(node, ast.Call):
+            if _resolve(node.func, a, c) in _ENV_GET_CALLS: check_env_call(node, scope, c)
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in {"get", "pop"}:
+                is_env, is_copy = _is_env_map(node.func.value, a, c)
+                if is_env and not (stmt_expr and is_copy and node.func.attr == "pop"): check_env_call(node, scope, c)
+        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+            if _is_env_map(node.value, a, c)[0] and (var := _const_str(node.slice, c)) in _TEST_ENV_VARS: add(scope, "env", var, node, f"test-environment probe '{var}' added in src")
+        elif isinstance(node, ast.Compare):
+            se(node.left); left = node.left
+            for op, comp in zip(node.ops, node.comparators):
+                if isinstance(op, (ast.In, ast.NotIn)) and _is_env_map(comp, a, c, allow_keys=True)[0] and (var := _const_str(left, c)) in _TEST_ENV_VARS: add(scope, "env", var, node, f"test-environment probe '{var}' added in src")
+                se(comp); left = comp
+            return
+        elif isinstance(node, ast.Lambda):
+            [se(d) for d in (*node.args.defaults, *(x for x in node.args.kw_defaults if x is not None))]
+            if defer and (cls_encl is not None or pend is not None):
+                tgt, da, dc = cls_encl if cls_encl is not None else (pend, dict(a), dict(c)); add_pend(tgt, node, scope, da, dc); return
+            la, lc = dict(a), dict(c); _bind_args(node.args, la, lc); return se(node.body, la, lc, d=False, w=())
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            nw = () if cls_encl is not None else (*wt, (a, c)); se(node.generators[0].iter, w=nw)
+            ba, bc = (dict(cls_encl[1]), dict(cls_encl[2])) if cls_encl is not None else (dict(a), dict(c)); ha, hc, seen = dict(ba), dict(bc), set()
+            while len(seen) < 16 and (sk := (tuple(sorted(ha.items())), tuple(sorted(hc.items())))) not in seen:
+                seen.add(sk); ca, cc, nf = dict(ha), dict(hc), fp and len(seen) == 1
+                for i, gen in enumerate(node.generators):
+                    (se(gen.iter, ca, cc, p=None, ce=None, d=False, w=nw, f=nf) if i else None); _bind_target(gen.target, ca, cc)
+                    [se(cond, ca, cc, p=None, ce=None, d=False, w=nw, f=nf) for cond in gen.ifs]
+                [se(ch, ca, cc, p=None, ce=None, d=False, w=nw, f=nf) for ch in ((node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,))]
+                ha, hc = _merge_maps(ba, [ba, ca], keep_imports=True), {**bc, **{k: v for k, v in cc.items() if k not in bc or v in _TEST_ENV_VARS}}
+            return
+        elif isinstance(node, ast.NamedExpr):
+            se(node.value)
+            if wt and isinstance(node.target, ast.Name):
+                nm, val, cv = node.target.id, _val_alias(node.value, a, c), _const_str(node.value, c)
+                for ta, tc in wt:
+                    if val: ta[nm] = "os.environ" if (val == "os.environ#copy" and ta.get(nm) == "os.environ") else val; tc.pop(nm, None)
+                    elif nm not in ta and nm not in _BUILTINS: ta[nm] = ""
+                    if cv is not None and (fp or nm not in tc or cv in _TEST_ENV_VARS): tc[nm] = cv
+            return _bind_target(node.target, a, c, node.value)
+        [se(ch) for ch in ast.iter_child_nodes(node)]
+    def flush(pend: list, end_a: _Map, end_c: _Map) -> None:
+        for node, qname, da, _dc in pend:
+            ea, ec = {**end_a, **{k: v for k, v in da.items() if v and not end_a.get(k)}}, dict(end_c)
+            if isinstance(node, ast.Lambda): _bind_args(node.args, ea, ec); scan_expr(node.body, qname, ea, ec, defer=False); continue
+            globs, _, locs = _fn_scope_info(node); [(_shadow(nm, ea, ec)) for nm in locs]
+            for nm in globs: [dst.__setitem__(nm, src[nm]) if nm in src else dst.pop(nm, None) for dst, src in ((ea, mod_state[0]), (ec, mod_state[1]))]
+            _bind_args(node.args, ea, ec); scan_stmts(node.body, qname, ea, ec, globs=frozenset(globs))
+    def scan_stmts(stmts: list[ast.stmt], scope: str, aliases: _Map, consts: _Map, pending: list | None = None, cls_encl: tuple | None = None, in_cls: bool = False, globs: frozenset[str] = frozenset(), snaps: tuple[list[_Map], list[_Map]] | None = None, jmp: tuple[list[_Map], ...] | None = None) -> tuple[_Map, _Map]:
+        a, c = dict(aliases), dict(consts); own = pending is None; pend = [] if own else pending
+        se = lambda e, ca=a, cc=c, st=False: scan_expr(e, scope, ca, cc, st, pend, cls_encl)
+        rec = lambda bs, ba, bc, sn=snaps, jp=jmp: scan_stmts(bs, scope, ba, bc, pend, cls_encl, in_cls, globs, sn, jp)
+        for s in stmts:
+            if snaps is not None: snaps[0].append(dict(a)); snaps[1].append(dict(c))
+            if isinstance(s, ast.Import): [_shadow(imp.asname or imp.name.split(".", 1)[0], a, c, imp.name if imp.asname else imp.name.split(".", 1)[0]) for imp in s.names]
+            elif isinstance(s, ast.ImportFrom) and s.module and s.level == 0: [_shadow(imp.asname or imp.name, a, c, f"{s.module}.{imp.name}") for imp in s.names if imp.name != "*"]
+            elif isinstance(s, ast.Assign):
+                se(s.value, a, c); val, cv = _val_alias(s.value, a, c), _const_str(s.value, c)
+                [(_shadow(t.id, a, c, val), c.__setitem__(t.id, cv) if cv is not None else None) if isinstance(t, ast.Name) else _bind_target(t, a, c) for t in s.targets]
+            elif isinstance(s, ast.AnnAssign): (se(s.value, a, c) if s.value is not None else None); (_bind_target(s.target, a, c, s.value) if s.value is not None or (isinstance(s.target, ast.Name) and s.target.id not in a) else None)
+            elif isinstance(s, ast.AugAssign): se(s.value, a, c); _bind_target(s.target, a, c, s.value, aug_add=isinstance(s.op, ast.Add))
+            elif isinstance(s, ast.Delete): [_del_name(n.id, a, c, scope != "<module>" and not in_cls, globs, cls_encl) for t in s.targets for n in ast.walk(t) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Del)]
+            elif isinstance(s, (ast.Continue, ast.Break)) and jmp is not None: o = 0 if isinstance(s, ast.Continue) else 2; jmp[o].append(dict(a)); jmp[o + 1].append(dict(c))
+            elif isinstance(s, ast.Expr): se(s.value, a, c, True)
+            elif isinstance(s, _FN_NODES):
+                qname = f"{scope}.{s.name}"; fns[qname] = _norm_fn_sig(s, in_cls); [se(d, a, c) for d in (*s.decorator_list, *s.args.defaults, *(x for x in s.args.kw_defaults if x is not None))]
+                tgt, da, dc = cls_encl if cls_encl is not None else (pend, dict(a), dict(c)); add_pend(tgt, s, qname, da, dc); _shadow(s.name, a, c)
+            elif isinstance(s, ast.ClassDef):
+                [se(d, a, c) for d in (*s.decorator_list, *s.bases, *(kw.value for kw in s.keywords))]
+                encl = cls_encl or (pend, dict(a), dict(c)); scan_stmts(s.body, f"{scope}.{s.name}", encl[1], encl[2], pend, encl, True); _shadow(s.name, a, c)
+            elif isinstance(s, ast.If): se(s.test, a, c); ba, bc = rec(s.body, a, c); ea, ec = rec(s.orelse, a, c); a, c = _merge_maps(a, [ba, ea], keep_imports=True), _merge_maps(c, [bc, ec])
+            elif isinstance(s, (ast.For, ast.AsyncFor, ast.While)):
+                is_for = isinstance(s, (ast.For, ast.AsyncFor)); se(s.iter if is_for else s.test, a, c); ha, hc, seen = dict(a), dict(c), set()
+                while len(seen) < 16 and (sk := (tuple(sorted(ha.items())), tuple(sorted(hc.items())))) not in seen:
+                    seen.add(sk); la, lc, ljp = dict(ha), dict(hc), ([], [], [], []); (_bind_target(s.target, la, lc) if is_for else (se(s.test, la, lc) if len(seen) > 1 else None))
+                    ba, bc = rec(s.body, la, lc, jp=ljp); ha, hc = _merge_maps(a, [a, ba, *ljp[0]], keep_imports=True), _merge_maps(c, [c, bc, *ljp[1]])
+                ea, ec = rec(s.orelse, ha, hc); a, c = _merge_maps(a, [ha, ea, *ljp[2]], keep_imports=True), _merge_maps(c, [hc, ec, *ljp[3]])
+            elif isinstance(s, (ast.With, ast.AsyncWith)):
+                [(se(it.context_expr, a, c), _bind_target(it.optional_vars, a, c) if it.optional_vars is not None else None) for it in s.items]; a, c = rec(s.body, a, c)
+            elif isinstance(s, (ast.Try, ast.TryStar)):
+                sn: tuple[list[_Map], list[_Map]] = ([], []); j0 = tuple(len(x) for x in jmp) if jmp is not None else (); ba, bc = rec(s.body, a, c, sn); ma, mc = [ba], [bc]; (snaps[0].extend(sn[0]), snaps[1].extend(sn[1])) if snaps is not None else None
+                ta, tc = _merge_maps(a, [a, ba, *sn[0]], keep_imports=True), _merge_maps(c, [c, bc, *sn[1]])
+                for h in s.handlers:
+                    if h.type is not None: se(h.type, ta, tc)
+                    if (kind := _broad_exc_name(h.type, ta, tc)) is not None and _is_noop_body(h.body): add(scope, "except", kind, h, "bare except: pass swallowing added in src" if kind == "bare" else f"broad except {kind}: pass swallowing added in src", end_line=h.body[-1].end_lineno or h.body[-1].lineno)
+                    ha, hc = dict(ta), dict(tc); (_shadow(h.name, ha, hc) if h.name else None); ha, hc = rec(h.body, ha, hc); ma.append(ha); mc.append(hc)
+                if s.orelse: ea, ec = rec(s.orelse, ba, bc); ma.append(ea); mc.append(ec)
+                a, c = _merge_maps(a, ma, keep_imports=True), _merge_maps(c, mc)
+                if s.finalbody:
+                    j1 = tuple(len(x) for x in jmp) if jmp is not None else (); fa, fc = _merge_maps(a, [a, *sn[0]], keep_imports=True), _merge_maps(c, [c, *sn[1]]); foa, foc = rec(s.finalbody, fa, fc); fin = lambda m, fm, fo: {**{k: v for k, v in m.items() if k in fo or fm.get(k) is None}, **{k: v for k, v in fo.items() if fm.get(k) != v}}; a, c = fin(a, fa, foa), fin(c, fc, foc)
+                    if jmp is not None: [jmp[i].__setitem__(j, fin(jmp[i][j], *((fa, foa) if i % 2 == 0 else (fc, foc)))) for i in range(4) for j in range(j0[i], j1[i])]
+            elif isinstance(s, ast.Match):
+                se(s.subject, a, c); ma, mc = [], []
+                for case in s.cases:
+                    ca, cc = dict(a), dict(c)
+                    for pn in ast.walk(case.pattern):
+                        if nm := (getattr(pn, "name", None) if isinstance(pn, (ast.MatchAs, ast.MatchStar)) else (pn.rest if isinstance(pn, ast.MatchMapping) else None)): _shadow(nm, ca, cc)
+                    if case.guard is not None: se(case.guard, ca, cc)
+                    ca, cc = rec(case.body, ca, cc); ma.append(ca); mc.append(cc)
+                a, c = _merge_maps(a, ma, keep_imports=True), _merge_maps(c, mc)
+            else: [se(ch, a, c) for ch in ast.iter_child_nodes(s) if isinstance(ch, ast.expr)]
+        if own: (mod_state.__setitem__(slice(None), [dict(a), dict(c)]) if scope == "<module>" else None); flush(pend, a, c)
+        return a, c
+    scan_stmts(tree.body, "<module>", {}, {}); return {k: sorted(v.values()) for k, v in hits.items()}, fns
+def scan_python_src_backdoors(path: str, old_src: str, new_src: str) -> list[Finding]:
+    """Flag newly added test-env probes and bare/broad silent excepts in src Python files."""
+    old_tree, new_tree = _parse(old_src, path), _parse(new_src, path)
+    old_un, old_r = _scan_allows(old_tree, old_src, path); new_un, new_r = _scan_allows(new_tree, new_src, path)
+    old_hits, old_fns = _collect_hits(old_tree); new_hits, new_fns = _collect_hits(new_tree)
+    unmatched: dict[tuple[str, str, str, str], list[str]] = {}
+    [unmatched.setdefault(sig, []).append(qname) for qname, sig in new_fns.items() if qname not in old_fns]
+    renames = {q: b.pop(0) for q, sig in old_fns.items() if q not in new_fns and (b := unmatched.get(sig))}
+    old_unallowed: Counter[_Key] = Counter()
+    for (scope, kind, detail), items in old_hits.items(): old_unallowed[(_remap_scope(scope, renames), kind, detail)] += sum(1 for it in items if not any(it[0] <= ln <= it[1] for ln in old_r))
+    out: list[Finding] = []
+    for key, items in new_hits.items():
+        unallowed = [it for it in items if not any(it[0] <= ln <= it[1] for ln in new_r)]
+        if (delta := len(unallowed) - old_unallowed[key]) > 0: out.extend(Finding(RuleId.SRC_TEST_BACKDOOR, Severity.ERROR, path, ln, msg, key[0]) for ln, _end, msg in unallowed[-delta:])
+    old_lines, new_lines = old_src.splitlines(), new_src.splitlines()
+    old_allow_text = Counter(old_lines[f.line - 1].strip() for f in old_un if 0 < f.line <= len(old_lines))
+    for f in new_un:
+        if old_allow_text[txt := (new_lines[f.line - 1].strip() if 0 < f.line <= len(new_lines) else "")] > 0: old_allow_text[txt] -= 1
+        else: out.append(f)
+    return out
