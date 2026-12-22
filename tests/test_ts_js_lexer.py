@@ -4,7 +4,6 @@ from assertgate.rules.ts_js_lexer import (
     match_delims, norm_mod_stem, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str,
 )
 
-
 def test_tokenize_strings_templates_regex_and_division() -> None:
     src = r"""
     const re = /it\("x", [a/b\]c]\)/gi;
@@ -34,7 +33,6 @@ def test_tokenize_strings_templates_regex_and_division() -> None:
     assert unquote_str(next(t for t in toks if t.kind == "tpl")) is None
     assert unquote_str(next(t for t in toks if t.val == '"unclosed')) is None
 
-
 def test_delims_args_generics_and_stems() -> None:
     toks, _ = tokenize_ts("fn<Record<string, () => void>, { a: number }>({ x: 1 }, [2, 3], 'ok')")
     idx = skip_generic(toks, 1)
@@ -49,7 +47,6 @@ def test_delims_args_generics_and_stems() -> None:
     assert norm_mod_stem("src/auth/__tests__/index.test.tsx") == "auth"
     assert norm_mod_stem("./src/index.ts") == ""
     assert norm_mod_stem("@/lib/db") == "db" and norm_mod_stem("../") == ""
-
 
 def test_scan_ts_allows_single_and_block_comments() -> None:
     src = (
@@ -68,3 +65,16 @@ def test_scan_ts_allows_single_and_block_comments() -> None:
     assert [(f.rule_id, f.line) for f in findings] == [(RuleId.UNREASONED_ALLOW, 1), (RuleId.UNREASONED_ALLOW, 5)]
     assert reasoned == {2, 3, 8, 9}
     assert only_reasoned == {2, 8}
+
+def test_regex_vs_div_postfix_and_for_await() -> None:
+    s = (
+        "const y = value! / 2; // assertgate: allow valid reason\n"
+        "const z = fn(a)! / 2 + arr[0]! / 2 + value!! / 2 + await (x) / 2 + obj.return / 2 + value! /* c */ / 2; // theater: allow\n"
+        "const ok = !/foo/.test(y) && !!/bar/.test(y) && `${/tpl/.test(y)}`;\n"
+        "if (ok) !/baz/.test(y); for await (const x of xs) /needle/.test(x);\n"
+    )
+    toks, cms = tokenize_ts(s)
+    f, reasoned, only = scan_ts_allows("src/a.test.ts", cms)
+    assert [(x.rule_id, x.line) for x in f] == [(RuleId.UNREASONED_ALLOW, 2)] and reasoned == {1} and only == set()
+    assert [t.line for t in toks if t.kind == "op" and t.val == "/"] == [1, 2, 2, 2, 2, 2, 2]
+    assert [t.val for t in toks if t.kind == "regex"] == ["/foo/", "/bar/", "/tpl/", "/baz/", "/needle/"]

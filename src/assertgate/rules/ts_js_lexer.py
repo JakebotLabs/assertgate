@@ -8,9 +8,8 @@ from assertgate.models import Finding, RuleId, Severity
 from assertgate.rules.python_ast import _ALLOW_RE, _valid_reason
 
 _MULTI_OPS = (
-    ">>>=", ">>>", "<<=", ">>=", "**=", "??=", "&&=", "||=", "===", "!==",
-    "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "...", "++", "--",
-    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "**",
+    ">>>=", ">>>", "<<=", ">>=", "**=", "??=", "&&=", "||=", "===", "!==", "=>", "==", "!=", "<=", ">=",
+    "&&", "||", "??", "?.", "...", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "**",
 )
 _SINGLE_PUNC = frozenset("()[]{},;:.")
 _REGEX_KW = frozenset({"return", "throw", "case", "in", "of", "instanceof", "typeof", "void", "delete", "new", "yield", "await", "else", "do"})
@@ -22,12 +21,10 @@ _NOISE_STEM_RE = re.compile(r"[-_]")
 _OPEN_CLOSE = {"(": ")", "[": "]", "{": "}"}
 _CLOSERS = frozenset(_OPEN_CLOSE.values())
 
-
 class Tok(NamedTuple):
     kind: str  # "id" | "str" | "tpl" | "num" | "op" | "punc" | "regex"
     val: str
     line: int
-
 
 class Comment(NamedTuple):
     line: int
@@ -35,17 +32,11 @@ class Comment(NamedTuple):
     text: str
     line_only: bool
 
-
-def _can_start_regex(toks: list[Tok], closed_kw: str) -> bool:
-    if not toks:
-        return True
-    p = toks[-1]
-    if p.kind == "punc":
-        return p.val in ("(", "[", "{", "}", ",", ";", ":") or (p.val == ")" and closed_kw in _BLOCK_COND_KW)
-    if p.kind == "op":
-        return p.val not in ("++", "--")
-    return p.kind == "id" and p.val in _REGEX_KW
-
+def _paren_kw(toks: list[Tok]) -> str:
+    if not toks or toks[-1].kind != "id": return ""
+    if len(toks) >= 2 and toks[-1].val == "await" and toks[-2].kind == "id" and toks[-2].val == "for":
+        return "for" if len(toks) < 3 or toks[-3].val not in (".", "?.") else ""
+    return toks[-1].val if len(toks) < 2 or toks[-2].val not in (".", "?.") else ""
 
 def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
     """Lex TS/JS source into code tokens and comments with 1-based line numbers."""
@@ -54,25 +45,25 @@ def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
     n, i, line, line_code = len(source), 0, 1, False
     tpl_stack: list[int] = []
     paren_stack: list[str] = []
-    brace_depth, closed_kw, in_tpl, tpl_open = 0, "", False, False
+    brace_depth, can_regex, in_tpl, tpl_open = 0, True, False, False
 
     def _scan_tpl() -> None:
-        nonlocal i, line, in_tpl, brace_depth, tpl_open
+        nonlocal i, line, in_tpl, brace_depth, can_regex, tpl_open
         start_ln, buf = line, []
         while i < n:
             ch = source[i]
             if ch == "\\" and i + 1 < n:
                 buf.append(source[i : i + 2]); line += source[i + 1] == "\n"; i += 2
             elif ch == "`":
-                i += 1; in_tpl = False
+                i += 1; in_tpl = False; can_regex = False
                 toks.append(Tok("tpl" if tpl_open else "str", "`" + "".join(buf) + "`", start_ln)); tpl_open = False; return
             elif ch == "$" and i + 1 < n and source[i + 1] == "{":
                 i += 2; toks.append(Tok("tpl", "`" + "".join(buf) + "`", start_ln))
                 tpl_stack.append(brace_depth + 1); brace_depth += 1
-                toks.append(Tok("punc", "{", line)); in_tpl, tpl_open = False, True; return
+                toks.append(Tok("punc", "{", line)); in_tpl, tpl_open, can_regex = False, True, True; return
             else:
                 line += ch == "\n"; buf.append(ch); i += 1
-        in_tpl = False; toks.append(Tok("tpl" if tpl_open else "str", "`" + "".join(buf) + "`", start_ln)); tpl_open = False
+        in_tpl = False; can_regex = False; toks.append(Tok("tpl" if tpl_open else "str", "`" + "".join(buf) + "`", start_ln)); tpl_open = False
 
     while i < n:
         if in_tpl:
@@ -91,7 +82,7 @@ def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
             nl = source.find("\n", after); tail = source[after : n if nl == -1 else nl]
             comments.append(Comment(line, end_ln, raw, (not line_code) and (not tail.strip())))
             line, i = end_ln, after; continue
-        if ch == "/" and (i + 1 >= n or source[i + 1] != "=") and _can_start_regex(toks, closed_kw):
+        if ch == "/" and (i + 1 >= n or source[i + 1] != "=") and can_regex:
             j, in_cls, ok = i + 1, False, False
             while j < n and source[j] != "\n":
                 rc = source[j]
@@ -105,7 +96,7 @@ def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
                     ok = True; break
                 j += 1
             if ok:
-                toks.append(Tok("regex", source[i:j], line)); line_code, i = True, j; continue
+                toks.append(Tok("regex", source[i:j], line)); line_code, can_regex, i = True, False, j; continue
         if ch in ("'", '"'):
             j, start_ln = i + 1, line
             while j < n:
@@ -115,29 +106,30 @@ def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
                 if sc == ch: j += 1; break
                 if sc == "\n": break
                 j += 1
-            toks.append(Tok("str", source[i:j], start_ln)); line_code, i = True, j; continue
+            toks.append(Tok("str", source[i:j], start_ln)); line_code, can_regex, i = True, False, j; continue
         if ch == "`":
             i, line_code, in_tpl, tpl_open = i + 1, True, True, False; continue
         if ch == "}":
-            toks.append(Tok("punc", "}", line)); line_code, i = True, i + 1
+            toks.append(Tok("punc", "}", line)); line_code, can_regex, i = True, True, i + 1
             if tpl_stack and brace_depth == tpl_stack[-1]:
                 tpl_stack.pop(); brace_depth -= 1; in_tpl, tpl_open = True, True
             elif brace_depth > 0:
                 brace_depth -= 1
             continue
         if ch == "{":
-            brace_depth += 1; toks.append(Tok("punc", "{", line)); line_code, i = True, i + 1; continue
+            brace_depth += 1; toks.append(Tok("punc", "{", line)); line_code, can_regex, i = True, True, i + 1; continue
         if ch == "(":
-            ok_kw = bool(toks) and toks[-1].kind == "id" and (len(toks) < 2 or toks[-2].val not in (".", "?."))
-            paren_stack.append(toks[-1].val if ok_kw else "")
-            toks.append(Tok("punc", "(", line)); line_code, i = True, i + 1; continue
+            paren_stack.append(_paren_kw(toks))
+            toks.append(Tok("punc", "(", line)); line_code, can_regex, i = True, True, i + 1; continue
         if ch == ")":
-            closed_kw = paren_stack.pop() if paren_stack else ""
+            can_regex = (paren_stack.pop() if paren_stack else "") in _BLOCK_COND_KW
             toks.append(Tok("punc", ")", line)); line_code, i = True, i + 1; continue
         if ch.isalpha() or ch in "_$":
             j = i + 1
             while j < n and (source[j].isalnum() or source[j] in "_$"): j += 1
-            toks.append(Tok("id", source[i:j], line)); line_code, i = True, j; continue
+            val = source[i:j]
+            can_regex = (not toks or toks[-1].val not in (".", "?.")) and val in _REGEX_KW
+            toks.append(Tok("id", val, line)); line_code, i = True, j; continue
         if ch.isdigit() or (ch == "." and i + 1 < n and source[i + 1].isdigit()):
             j, seen_dot, is_hex = i + 1, ch == ".", source[i : i + 2].lower() == "0x"
             while j < n:
@@ -149,13 +141,17 @@ def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
                     seen_dot = True; j += 1; continue
                 if nc.isalnum() or nc == "_": j += 1; continue
                 break
-            toks.append(Tok("num", source[i:j], line)); line_code, i = True, j; continue
+            toks.append(Tok("num", source[i:j], line)); line_code, can_regex, i = True, False, j; continue
         matched = next((op for op in _MULTI_OPS if source.startswith(op, i)), None)
         if matched:
-            toks.append(Tok("op", matched, line)); line_code, i = True, i + len(matched); continue
-        toks.append(Tok("punc" if ch in _SINGLE_PUNC else "op", ch, line)); line_code, i = True, i + 1
+            toks.append(Tok("op", matched, line)); line_code, i = True, i + len(matched)
+            if matched not in ("++", "--"): can_regex = True
+            continue
+        kind = "punc" if ch in _SINGLE_PUNC else "op"
+        toks.append(Tok(kind, ch, line)); line_code, i = True, i + 1
+        if kind == "punc": can_regex = ch in ("(", "[", "{", "}", ",", ";", ":")
+        elif ch != "!": can_regex = True
     return toks, comments
-
 
 def match_delims(toks: list[Tok]) -> dict[int, int]:
     """Map each opening (), [], {} token index to its matching closing index."""
@@ -164,7 +160,6 @@ def match_delims(toks: list[Tok]) -> dict[int, int]:
         if t.kind == "punc" and t.val in _OPEN_CLOSE: stack.append(idx)
         elif t.kind == "punc" and t.val in _CLOSERS and stack and _OPEN_CLOSE[toks[stack[-1]].val] == t.val: out[stack.pop()] = idx
     return out
-
 
 def split_args(toks: list[Tok], open_p: int, close_p: int, m: dict[int, int]) -> list[list[Tok]]:
     """Split a balanced call/list slice on top-level commas."""
@@ -177,7 +172,6 @@ def split_args(toks: list[Tok], open_p: int, close_p: int, m: dict[int, int]) ->
             args.append(cur); cur = []; i += 1; continue
         cur.append(t); i += 1
     return [*args, cur] if (cur or args) else args
-
 
 def skip_generic(toks: list[Tok], i: int) -> int:
     """Advance past a balanced TS `<...>` type argument list immediately before `(`."""
@@ -195,12 +189,10 @@ def skip_generic(toks: list[Tok], i: int) -> int:
         j += 1
     return j if depth == 0 and j < len(toks) and toks[j].val == "(" else i
 
-
 def unquote_str(tok: Tok) -> str | None:
     """Return unquoted text for static `str` tokens (excludes interpolated `tpl`)."""
     if tok.kind != "str" or len(tok.val) < 2 or tok.val[0] not in ("'", '"', "`"): return None
     return tok.val[1:-1] if tok.val[-1] == tok.val[0] else None
-
 
 def norm_mod_stem(spec: str) -> str:
     """Normalize a TS/JS path or module specifier to a lowercase stem for SUT matching."""
@@ -211,7 +203,6 @@ def norm_mod_stem(spec: str) -> str:
         prev = [p for p in parts[:-1] if p not in _SKIP_DIR_SEGS]
         last = prev[-1] if prev else ""
     return _NOISE_STEM_RE.sub("", last).lower()
-
 
 def scan_ts_allows(path: str, comments: list[Comment]) -> tuple[list[Finding], set[int], set[int]]:
     """Inspect JS/TS comments for theater/assertgate allow markers and return reasoned line sets."""
