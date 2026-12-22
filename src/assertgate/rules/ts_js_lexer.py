@@ -13,8 +13,8 @@ _REGEX_KW = frozenset({"return", "throw", "case", "in", "instanceof", "typeof", 
 _EXPR_PREFIX_KW, _NON_LHS_KW = (_REGEX_KW - {"else", "do", "default", "break", "continue", "debugger"}) | {"as", "satisfies", "keyof"}, _REGEX_KW | {"const", "let", "var", "using"}
 _TEST_EXT_RE, _SRC_EXT_RE, _TS_EXT_RE = re.compile(r"\.(?:test|spec)\.[cm]?[jt]sx?$"), re.compile(r"\.[cm]?[jt]sx?$"), re.compile(r"\.[cm]?tsx?$", re.I)
 _JSX_NAME_RE, _JSX_TXT_RE, _SKIP_DIR_SEGS, _NOISE_STEM_RE = re.compile(r"[A-Za-z_$][\w$-]*(?::[A-Za-z_$][\w$-]*|(?:\.[A-Za-z_$][\w$-]*)*)"), re.compile(r"[^<{}>]+"), frozenset({"__tests__", "tests", "test", "src"}), re.compile(r"[-_]")
-_OPEN_CLOSE, _CLOSERS, _TYPE_SEP_OPS, _GEN_FOLLOW_PUNC, _GEN_FOLLOW_OPS, _GEN_FOLLOW_KW, _TYPE_CTX_KW = {"(": ")", "[": "]", "{": "}"}, frozenset(")]}"), frozenset({"&", "|", "?", "=>"}), frozenset(",)]};:."), frozenset({"?.", "&&", "||", "??", "===", "!==", "==", "!=", "|", "&", "=", "?"}), frozenset({"as", "satisfies", "extends", "implements", "instanceof", "in"}), frozenset({"as", "satisfies", "extends", "implements", ":"})
-_PREFIX_KW, _PREFIX_PUNC, _POSTFIX_OPS = (_REGEX_KW - {"break", "continue", "debugger"}) | {"as", "satisfies", "keyof"}, frozenset("([{,;:"), frozenset(("++", "--"))
+_OPEN_CLOSE, _CLOSERS, _TYPE_SEP_OPS, _GEN_FOLLOW_PUNC, _GEN_FOLLOW_OPS, _GEN_FOLLOW_KW, _TYPE_CTX_KW = {"(": ")", "[": "]", "{": "}"}, frozenset(")]}"), frozenset({"&", "|", "?", "=>"}), frozenset(",)]};:."), frozenset({"?.", "&&", "||", "??", "===", "!==", "==", "!=", "|", "&", "=", "?", "/"}), frozenset({"as", "satisfies", "extends", "implements", "instanceof", "in"}), frozenset({"as", "satisfies", "extends", "implements", ":"})
+_PREFIX_KW, _PREFIX_PUNC, _POSTFIX_OPS, _GEN_IN_OPS, _GEN_ADJ_KW = (_REGEX_KW - {"break", "continue", "debugger"}) | {"as", "satisfies", "keyof"}, frozenset("([{,;:"), frozenset(("++", "--")), _TYPE_SEP_OPS | {"<", ">", ">>", ">>>", "-"}, frozenset({"extends", "is", "in", "keyof", "typeof", "readonly", "infer", "unique", "asserts", "new", "abstract", "const", "out"})
 Tok, Comment = NamedTuple("Tok", [("kind", str), ("val", str), ("line", int)]), NamedTuple("Comment", [("line", int), ("end_line", int), ("text", str), ("line_only", bool)])
 def _paren_kw(toks: list[Tok]) -> str:
     if not toks or toks[-1].kind != "id": return ""
@@ -182,13 +182,13 @@ def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
                     if nc.isalnum() or nc == "_": j += 1; continue
                     break
                 _emit("num", source[st:j], line, st, j); line_code, can_regex, stmt_pos, i = True, False, True, j; continue
-            if matched := next((op for op in _MULTI_OPS if source.startswith(op, i)), None): _emit("op", matched, line, st, st + len(matched)); line_code, i = True, i + len(matched); (can_regex, stmt_pos) = (True, matched == "=>") if matched not in ("++", "--") else (can_regex, stmt_pos); continue
+            if matched := next((op for op in _MULTI_OPS if source.startswith(op, i)), None): _emit("op", matched, line, st, st + len(matched)); line_code, i = True, i + len(matched); eg = matched in (">>", ">>>") and _ends_generic(toks); (can_regex, stmt_pos) = (not eg, eg or matched == "=>") if matched not in ("++", "--") else (can_regex, stmt_pos); continue
             _emit("punc" if ch in _SINGLE_PUNC else "op", ch, line, st, st + 1); line_code, i = True, i + 1; (for_hdr.pop() if ch in (";", "=") and _at_for_hdr() else None)
             if ch == ";": can_regex, stmt_pos = True, True; _prune(_d(), True)
             elif ch == ":": is_t = bool(tern and tern[-1] == _d()); (tern.pop() if is_t else None); can_regex, stmt_pos = True, not (is_t or (brace_expr and brace_expr[-1]))
             elif ch in ",?": (tern.append(_d()) if ch == "?" else None); can_regex, stmt_pos = True, False
             elif ch == ".": can_regex, stmt_pos = False, True
-            else: stmt_pos, can_regex = False, (can_regex if ch == "!" else True)
+            else: eg = ch == ">" and _ends_generic(toks); stmt_pos, can_regex = eg, (can_regex if ch == "!" else not eg)
         return None if stop_brace else (i, line, line_code)
     _lex(0, 1); return toks, comments
 def match_delims(toks: list[Tok]) -> dict[int, int]:
@@ -235,6 +235,14 @@ def skip_generic(toks: list[Tok], i: int) -> int:
     nxt = toks[j]
     if (is_pref and (not param_only or nxt.val == "(")) or (is_async and nxt.val == "(" and _is_async_arrow(toks, j)) or (is_hdr and nxt.val in ("(", "{", "extends", "implements")): return j
     return j if (not param_only) and (nxt.val == "(" or (nxt.kind == "punc" and nxt.val in _GEN_FOLLOW_PUNC) or (nxt.kind == "op" and nxt.val in _GEN_FOLLOW_OPS) or (nxt.kind == "id" and nxt.val in _GEN_FOLLOW_KW) or (nxt.val in ("{", "[") and _in_type_pos(toks, i)) or (nxt.kind in ("str", "tpl") and nxt.val.startswith("`"))) else i
+def _cond_ok(toks: list[Tok], p: int) -> bool:
+    bd, ext, idx = 0, [False], p + 1
+    while idx < len(toks): k, v = toks[idx].kind, toks[idx].val; ob = bd; bd += (k == "punc" and v in "([{") - (k == "punc" and v in ")]}"); ok = ob or bd or k != "op" or v != "?" or ext[-1]; ext = ([*ext, False] if v == "<" else ext[:-len(v)]) if not ob and not bd and k == "op" and v in ("<", ">", ">>", ">>>") else ([*ext[:-1], k == "id"] if not ob and not bd and ((k == "punc" and v == ",") or (k == "op" and v == "?") or (k == "id" and v == "extends" and (idx == 0 or toks[idx - 1].val not in (".", "?.")))) else ext); idx = idx + 1 if ok else len(toks) + 1
+    return idx == len(toks)
+def _ends_generic(toks: list[Tok]) -> bool:
+    p, gd, bd, pa, sq = (len(toks) - 1 if toks and toks[-1].kind == "op" and toks[-1].val in (">", ">>", ">>>") else -1), 0, 0, False, False
+    while p >= 0: ob, k, v = bd, toks[p].kind, toks[p].val; bd += (k == "punc" and v in "})]") - (k == "punc" and v in "{(["); ok = bd >= 0 and (ob > 0 or bd > 0 or (k == "op" and v in _GEN_IN_OPS) or (k == "punc" and v in ",:.") or (k in ("id", "num", "str", "tpl") and (not pa or v in _GEN_ADJ_KW or toks[p + 1].val in _GEN_ADJ_KW))); gd += (len(v) if k == "op" and v in (">", ">>", ">>>") else -1 if k == "op" and v == "<" else 0) if ok and ob == 0 and bd == 0 else 0; sq = sq or (ob == 0 and bd == 0 and k == "op" and v == "?"); pa = ob == 0 and bd == 0 and k in ("id", "num", "str", "tpl"); p = -1 if not ok else (p - 1 if not (ob == 0 and bd == 0 and k == "op" and v == "<" and gd == 0) else -p - 2)
+    return p < -1 and (not _is_ts_prefix(toks, -p - 2)) and skip_generic(toks, -p - 2) == len(toks) and (not sq or _cond_ok(toks, -p - 2))
 def _in_type_pos(toks: list[Tok], i: int) -> bool:
     p, gd, bd = i - 1, 0, 0
     while p >= 0 and gd >= 0 and bd >= 0 and toks[p].val != ";" and (gd > 0 or bd > 0 or (toks[p].kind == "id" and toks[p].val not in _TYPE_CTX_KW) or toks[p].val in (".", "|", "&", ">", ">>", ">>>", "]")): v = toks[p].val; gd += (len(v) if toks[p].kind == "op" and v in (">", ">>", ">>>") else -1 if toks[p].kind == "op" and v == "<" else 0) if bd == 0 else 0; bd += (1 if toks[p].kind == "punc" and v == "]" else -1 if toks[p].kind == "punc" and v == "[" else 0) if gd == 0 else 0; p -= 1
