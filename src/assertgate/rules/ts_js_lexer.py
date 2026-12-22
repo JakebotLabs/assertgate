@@ -225,7 +225,7 @@ def skip_generic(toks: list[Tok], i: int) -> int:
         elif k == "punc" and v in "})]": brace, empty = brace - 1, False
         elif brace == 0:
             if k == "op" and v == "<": depth, empty = depth + 1, True
-            elif k == "op" and v in (">", ">>", ">>>") and (not empty or (pref and depth == 1 and v == ">" and toks[j - 1].kind == "punc" and toks[j - 1].val == ",")): param_only = param_only or empty; depth, empty = depth - len(v), False
+            elif k == "op" and v in (">", ">>", ">>>") and (not empty or (toks[j - 1].kind == "punc" and toks[j - 1].val == "," and (depth > 1 or v == ">"))): param_only = param_only or (empty and pref and depth == 1); depth, empty = depth - len(v), False
             elif ((k == "punc" and v in (",", ":", ".")) or (k == "op" and (v in _TYPE_SEP_OPS or (pref and v == "=")))) and not empty: param_only = param_only or (v == "="); empty = True
             elif k == "op" and v == "-" and empty and j + 1 < len(toks) and toks[j + 1].kind == "num": empty = False
             elif k in ("id", "num", "str", "tpl"): empty = False
