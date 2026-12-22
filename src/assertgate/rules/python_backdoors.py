@@ -137,19 +137,18 @@ def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, t
             for nm in locs: ea[nm] = ""; ec.pop(nm, None)
             for nm in globs: [dst.__setitem__(nm, src[nm]) if nm in src else dst.pop(nm, None) for dst, src in ((ea, mod_state[0]), (ec, mod_state[1]))]
             _bind_args(node.args, ea, ec); scan_stmts(node.body, qname, ea, ec, globs=frozenset(globs))
-    def scan_stmts(stmts: list[ast.stmt], scope: str, aliases: _Map, consts: _Map, pending: list | None = None, cls_encl: tuple | None = None, in_cls: bool = False, globs: frozenset[str] = frozenset()) -> tuple[_Map, _Map]:
+    def scan_stmts(stmts: list[ast.stmt], scope: str, aliases: _Map, consts: _Map, pending: list | None = None, cls_encl: tuple | None = None, in_cls: bool = False, globs: frozenset[str] = frozenset(), snaps: tuple[list[_Map], list[_Map]] | None = None) -> tuple[_Map, _Map]:
         a, c = dict(aliases), dict(consts); own = pending is None; pend = [] if own else pending
         se = lambda e, ca=a, cc=c, st=False: scan_expr(e, scope, ca, cc, st, pend, cls_encl)
-        rec = lambda bs, ba, bc: scan_stmts(bs, scope, ba, bc, pend, cls_encl, in_cls, globs)
+        rec = lambda bs, ba, bc, sn=snaps: scan_stmts(bs, scope, ba, bc, pend, cls_encl, in_cls, globs, sn)
         for s in stmts:
+            if snaps is not None: snaps[0].append(dict(a)); snaps[1].append(dict(c))
             if isinstance(s, ast.Import): [_shadow(imp.asname or imp.name.split(".", 1)[0], a, c, imp.name if imp.asname else imp.name.split(".", 1)[0]) for imp in s.names]
             elif isinstance(s, ast.ImportFrom) and s.module and s.level == 0: [_shadow(imp.asname or imp.name, a, c, f"{s.module}.{imp.name}") for imp in s.names if imp.name != "*"]
             elif isinstance(s, ast.Assign):
                 se(s.value, a, c); val, cv = _val_alias(s.value, a, c), _const_str(s.value, c)
                 [(_shadow(t.id, a, c, val), c.__setitem__(t.id, cv) if cv is not None else None) if isinstance(t, ast.Name) else _bind_target(t, a, c) for t in s.targets]
-            elif isinstance(s, ast.AnnAssign):
-                if s.value is not None: se(s.value, a, c)
-                if s.value is not None or (isinstance(s.target, ast.Name) and s.target.id not in a): _bind_target(s.target, a, c, s.value)
+            elif isinstance(s, ast.AnnAssign): (se(s.value, a, c) if s.value is not None else None); (_bind_target(s.target, a, c, s.value) if s.value is not None or (isinstance(s.target, ast.Name) and s.target.id not in a) else None)
             elif isinstance(s, ast.AugAssign): se(s.value, a, c); _bind_target(s.target, a, c, s.value, aug_add=isinstance(s.op, ast.Add))
             elif isinstance(s, ast.Delete): [_del_name(n.id, a, c, scope != "<module>" and not in_cls, globs, cls_encl) for t in s.targets for n in ast.walk(t) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Del)]
             elif isinstance(s, ast.Expr): se(s.value, a, c, True)
@@ -162,17 +161,19 @@ def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, t
             elif isinstance(s, (ast.If, ast.For, ast.AsyncFor, ast.While)):
                 se(s.iter if isinstance(s, (ast.For, ast.AsyncFor)) else s.test, a, c); la, lc = dict(a), dict(c)
                 if isinstance(s, (ast.For, ast.AsyncFor)): _bind_target(s.target, la, lc)
-                ba, bc = rec(s.body, la, lc); ea, ec = rec(s.orelse, a, c); a, c = _merge_maps(a, [ba, ea], keep_imports=True), _merge_maps(c, [bc, ec])
+                ba, bc = rec(s.body, la, lc); ea, ec = rec(s.orelse, *((a, c) if isinstance(s, ast.If) else (_merge_maps(a, [a, ba], keep_imports=True), _merge_maps(c, [c, bc])))); a, c = _merge_maps(a, [ba, ea], keep_imports=True), _merge_maps(c, [bc, ec])
             elif isinstance(s, (ast.With, ast.AsyncWith)):
                 [(se(it.context_expr, a, c), _bind_target(it.optional_vars, a, c) if it.optional_vars is not None else None) for it in s.items]; a, c = rec(s.body, a, c)
             elif isinstance(s, (ast.Try, ast.TryStar)):
-                ba, bc = rec(s.body, a, c); ma, mc = [ba], [bc]
+                sn: tuple[list[_Map], list[_Map]] = ([], []); ba, bc = rec(s.body, a, c, sn); ma, mc = [ba], [bc]; (snaps[0].extend(sn[0]), snaps[1].extend(sn[1])) if snaps is not None else None
+                ta, tc = _merge_maps(a, [a, ba, *sn[0]], keep_imports=True), _merge_maps(c, [c, bc, *sn[1]])
                 for h in s.handlers:
-                    if h.type is not None: se(h.type, a, c)
-                    if (kind := _broad_exc_name(h.type, a, c)) is not None and _is_noop_body(h.body): add(scope, "except", kind, h, "bare except: pass swallowing added in src" if kind == "bare" else f"broad except {kind}: pass swallowing added in src", end_line=h.body[-1].end_lineno or h.body[-1].lineno)
-                    ha, hc = dict(a), dict(c); (_shadow(h.name, ha, hc) if h.name else None); ha, hc = rec(h.body, ha, hc); ma.append(ha); mc.append(hc)
+                    if h.type is not None: se(h.type, ta, tc)
+                    if (kind := _broad_exc_name(h.type, ta, tc)) is not None and _is_noop_body(h.body): add(scope, "except", kind, h, "bare except: pass swallowing added in src" if kind == "bare" else f"broad except {kind}: pass swallowing added in src", end_line=h.body[-1].end_lineno or h.body[-1].lineno)
+                    ha, hc = dict(ta), dict(tc); (_shadow(h.name, ha, hc) if h.name else None); ha, hc = rec(h.body, ha, hc); ma.append(ha); mc.append(hc)
                 if s.orelse: ea, ec = rec(s.orelse, ba, bc); ma.append(ea); mc.append(ec)
-                a, c = _merge_maps(a, ma, keep_imports=True), _merge_maps(c, mc); (a, c) = rec(s.finalbody, a, c) if s.finalbody else (a, c)
+                a, c = _merge_maps(a, ma, keep_imports=True), _merge_maps(c, mc)
+                if s.finalbody: fa, fc = _merge_maps(a, [a, *sn[0]], keep_imports=True), _merge_maps(c, [c, *sn[1]]); foa, foc = rec(s.finalbody, fa, fc); a, c = ({**{k: v for k, v in a.items() if k in foa or fa.get(k) is None}, **{k: v for k, v in foa.items() if fa.get(k) != v}}, {**{k: v for k, v in c.items() if k in foc or fc.get(k) is None}, **{k: v for k, v in foc.items() if fc.get(k) != v}})
             elif isinstance(s, ast.Match):
                 se(s.subject, a, c); ma, mc = [], []
                 for case in s.cases:
