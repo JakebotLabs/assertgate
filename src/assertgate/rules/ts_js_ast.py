@@ -35,7 +35,7 @@ def _lit_val(expr: list[Tok]) -> tuple[str, object] | None:
     if not (toks := _unwrap(expr)): return None
     if len(toks) >= 2 and toks[0].kind == "op" and toks[0].val in ("+", "-", "!"):
         if (inner := _lit_val(toks[1:])) is None: return None
-        return ("bool", not _is_truthy(inner)) if toks[0].val == "!" else ((inner[0], -inner[1] if toks[0].val == "-" else inner[1]) if inner[0] in ("num", "bigint") and isinstance(inner[1], (int, float)) else None)
+        return ("bool", not _is_truthy(inner)) if toks[0].val == "!" else ((inner if toks[0].val == "+" else (("num", 0) if inner[0] == "negzero" else (("negzero", 0) if inner[0] == "num" and inner[1] == 0 else (inner[0], -inner[1])))) if inner[0] in ("num", "bigint", "negzero") and isinstance(inner[1], (int, float)) else None)
     if len(toks) != 1: return None
     t = toks[0]; return _LIT_IDS.get(t.val) if t.kind == "id" else ((("str", s) if (s := unquote_str(t)) is not None else None) if t.kind == "str" else (_parse_num(t.val) if t.kind == "num" else None))
 def _is_pure(expr: list[Tok]) -> bool: return bool(toks := _unwrap(expr)) and toks[0].kind in ("id", "num", "str") and not any(t.val in _IMPURE or (t.kind == "punc" and t.val in "(){};,") or t.kind in ("tpl", "regex", "jsx", "jsx_text") for t in toks)
@@ -43,7 +43,7 @@ def _norm(expr: list[Tok]) -> tuple[tuple[str, str], ...]: return tuple((t.kind,
 def _is_mock_expr(expr: list[Tok]) -> bool: return any(expr[i].val == "mock" and expr[i + 1].val == "." and expr[i + 2].kind == "id" and expr[i + 2].val in _MOCK_PROPS and expr[i - 1].val == "." for i in range(1, len(expr) - 2))
 def _is_hollow_eq(a: list[Tok], b: list[Tok], neg: bool = False) -> bool:
     la, lb = _lit_val(a), _lit_val(b)
-    if la is not None and lb is not None: return (la == lb) if not neg else (la[0] == "bool" and lb[0] == "bool" and la[1] != lb[1])
+    if la is not None and lb is not None: return (la != lb) if neg else (la == lb)
     return (not neg) and _is_pure(a) and _is_pure(b) and _norm(a) == _norm(b)
 def _is_hollow_expect(actual: list[Tok], matcher: str, margs: list[list[Tok]], neg: bool) -> bool:
     if matcher in _EQ_MATCHERS and len(margs) == 1: return _is_hollow_eq(actual, margs[0], neg)

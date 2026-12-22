@@ -13,13 +13,15 @@ def test_mock_only_hollow_and_real_assertions() -> None:
         "    expect(val).toBe(val); expect(getNext()).toBe(getNext()); expect(false).not.toBe(true);\n"
         "    expect(1n).toBe(1); expect(-1).toBe(-1); expect(!false).toBe(true); expect(a?.b).toBe(a?.b);\n"
         "    expect(a).not.toBe(a); expect(true).toBe(false); expect<number>(x).toBe(x);\n"
+        "    expect(1).not.toBe(2); expect('a').not.toBe('b'); expect(null).not.toBe(undefined); expect(1n).not.toBe(2n); expect(1n).not.toBe(1); expect(0).not.toBe(-0); expect(+(-0)).not.toBe(0);\n"
+        "    expect(1).not.toBe(1); expect('a').not.toBe('a'); expect(0).not.toBe(0.0); expect(0n).not.toBe(-0n); expect(-(-0)).not.toBe(0);\n"
         "  });\n"
         "  test('clean', async () => { const spy = vi.fn(); await expect(send(spy)).resolves.toEqual({ ok: true }); expect(spy).toHaveBeenCalledOnce(); });\n"
         "});\n"
     )
     findings = scan_ts_theater("tests/order.test.ts", src)
     assert _rules(findings) == {RuleId.MOCK_ONLY_THEATER, RuleId.HOLLOW_ASSERTION}
-    assert sum(1 for f in findings if f.rule_id == RuleId.HOLLOW_ASSERTION) == 9
+    assert sum(1 for f in findings if f.rule_id == RuleId.HOLLOW_ASSERTION) == 16
     assert ScanReport(findings=findings, files_scanned=1).has_errors is True
 def test_sut_and_all_collaborators_mocking() -> None:
     sut_mock = "import { parse } from './parser';\nvi.mock('./parser');\ntest('p', () => { expect(parse('x')).toBe(1); });\n"
