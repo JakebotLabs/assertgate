@@ -68,15 +68,12 @@ def test_export_default_and_reserved_kw_regex() -> None:
 
 def test_expr_brace_division_and_generic_split_args() -> None:
     exprs = (
-        ("const ratio = { value: 6 } / 2 / 3; const t = true ? { a: 1 } / 2 : { b: 2 } / 3; export default { value: 6 } / 2;", [], ["/", "/", "/", "/", "/"]),
-        ("const r = class {} / 2 + class C extends B {} / 3 + function() {} / 4 + async function*() {} / 5;", [], ["/", "/", "/", "/"]),
-        ("const o = { a: { b: 6 } / 2, c: `${{ d: 8 } / 2}` } / 3; function f() { return { a: 6 } / 2; } /r1/.test(x);", ["/r1/"], ["/", "/", "/", "/"]),
-        ("class C extends (class {}) {} /r2/.test(x); export default function() {} /r3/.test(x); switch (k) { case 1: { break; } /r4/.test(x); default: { break; } /r5/.test(x); }", ["/r2/", "/r3/", "/r4/", "/r5/"], []),
-        ("const f = () => {}\n/r6/.test(x); lbl: { break lbl; } /r7/.test(x); const z = class extends { a: 1 }.constructor {} / 2;", ["/r6/", "/r7/"], ["/"]),
+        ("const ratio = { value: 6 } / 2 / 3; const t = true ? { a: 1 } / 2 : { b: 2 } / 3; export default { value: 6 } / 2; const r = class {} / 2 + class C extends B {} / 3 + function() {} / 4 + async function*() {} / 5;", [], ["/"] * 9),
+        ("const o = { a: { b: 6 } / 2, c: `${{ d: 8 } / 2}` } / 3; function f() { return { a: 6 } / 2; } /r1/.test(x); class C extends (class {}) {} /r2/.test(x); export default function() {} /r3/.test(x); switch (k) { case 1: { break; } /r4/.test(x); default: { break; } /r5/.test(x); }", [f"/r{i}/" for i in range(1, 6)], ["/"] * 4),
+        ("const f = () => {}\n/r6/.test(x); lbl: { break lbl; } /r7/.test(x); const z = class extends { a: 1 }.constructor {} / 2; value as { value: number } / 2 / 3; value satisfies { value: number } / 2 / 3; value as keyof { value: number } / 2; { v: 6 } satisfies { a: { b: number } } / 2; value as { a: number } | { b: number } / 2; obj.as / 2 + obj?.satisfies / 2 + as / 2 + satisfies / 2; if (value as { v: number }) /r8/.test(x); export { a as b }\n/r9/.test(x);", [f"/r{i}/" for i in range(6, 10)], ["/"] * 12),
     )
     assert [([t.val for t in tokenize_ts(s)[0] if t.kind == "regex"], [t.val for t in tokenize_ts(s)[0] if t.kind == "op" and t.val == "/"]) for s, _, _ in exprs] == [(r, d) for _, r, d in exprs]
-    def _args(s: str) -> list[list[str]]:
-        toks, _ = tokenize_ts(s); m = match_delims(toks); op = next(k for k, t in enumerate(toks) if t.val == "(")
-        return [[t.val for t in a] for a in split_args(toks, op, m[op], m)]
-    assert _args("fn(g<A, B>(), c)") == [["g", "<", "A", ",", "B", ">", "(", ")"], ["c"]] and len(_args("fn(g<Record<string, [A, () => B]>, Map<string, number>>(h<C, D>()), c)")) == 2
-    assert _args("fn(a < b, c > d)") == [["a", "<", "b"], ["c", ">", "d"]] and _args("fn(a < b && c > (d), e)") == [["a", "<", "b", "&&", "c", ">", "(", "d", ")"], ["e"]]
+    def _args(s: str) -> list[list[str]]: toks, _ = tokenize_ts(s); m = match_delims(toks); op = next(k for k, t in enumerate(toks) if t.val == "("); return [[t.val for t in a] for a in split_args(toks, op, m[op], m)]
+    assert _args("fn(g<A, B>(), c)") == [["g", "<", "A", ",", "B", ">", "(", ")"], ["c"]] and _args("fn(g<A, B>(x), c)") == [["g", "<", "A", ",", "B", ">", "(", "x", ")"], ["c"]] and _args("fn(g<1, -2>(x), c)") == [["g", "<", "1", ",", "-", "2", ">", "(", "x", ")"], ["c"]] and _args("fn(a < b, c > d)") == [["a", "<", "b"], ["c", ">", "d"]] and _args("fn(a < b, c > (d), e)") == [["a", "<", "b"], ["c", ">", "(", "d", ")"], ["e"]]
+    assert [len(_args(s)) for s in ("fn(g<Record<string, [A, () => B]>, Map<string, number>>(h<C, D>()), c)", "fn(g<A extends B ? C : D>(x), c)", "fn(g<A, B> (), c)", "fn(a < b, c > (d), e)", "fn(a < b, c >(d), e)", "fn(a<b, c> (d), e)", "fn(a<b + 1, c>(d), e)", "fn(a<b - 1, c>(d), e)", "fn(a<, b>(), c)", "fn(a<b, c |>(), d)", "fn(a < b && c > (d), e)")] == [2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 2]
+    assert scan_ts_allows("src/a.test.ts", tokenize_ts("const x = value as { value: number } / 2 / 3; // assertgate: allow valid reason")[1])[1] == {1} and scan_ts_allows("src/a.test.ts", tokenize_ts("const x = value satisfies { value: number } / 2 / 3; // assertgate: allow valid reason")[1])[1] == {1} and skip_generic(tokenize_ts("a<b |>()")[0], 1) == 1 and skip_generic(tokenize_ts("a < b, c > (d)")[0], 1) == 1

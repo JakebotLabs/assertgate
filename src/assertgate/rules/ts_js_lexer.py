@@ -13,11 +13,14 @@ _MULTI_OPS = (
 )
 _SINGLE_PUNC, _BLOCK_COND_KW = frozenset("()[]{},;:."), frozenset({"if", "while", "for", "with"})
 _REGEX_KW = frozenset({"return", "throw", "case", "in", "instanceof", "typeof", "void", "delete", "new", "yield", "await", "else", "do", "default", "extends", "break", "continue", "debugger"})
-_EXPR_PREFIX_KW, _NON_LHS_KW = _REGEX_KW - {"else", "do", "default", "break", "continue", "debugger"}, _REGEX_KW | {"const", "let", "var", "using"}
+_EXPR_PREFIX_KW, _NON_LHS_KW = (_REGEX_KW - {"else", "do", "default", "break", "continue", "debugger"}) | {"as", "satisfies", "keyof"}, _REGEX_KW | {"const", "let", "var", "using"}
 _TEST_EXT_RE, _SRC_EXT_RE = re.compile(r"\.(?:test|spec)\.[cm]?[jt]sx?$"), re.compile(r"\.[cm]?[jt]sx?$")
 _SKIP_DIR_SEGS, _NOISE_STEM_RE = frozenset({"__tests__", "tests", "test", "src"}), re.compile(r"[-_]")
-_OPEN_CLOSE, _CLOSERS = {"(": ")", "[": "]", "{": "}"}, frozenset(")]}")
+_OPEN_CLOSE, _CLOSERS, _TYPE_SEP_OPS = {"(": ")", "[": "]", "{": "}"}, frozenset(")]}"), frozenset({"&", "|", "?", "=>"})
 Tok, Comment = NamedTuple("Tok", [("kind", str), ("val", str), ("line", int)]), NamedTuple("Comment", [("line", int), ("end_line", int), ("text", str), ("line_only", bool)])
+class _Tok(Tok):
+    def __new__(cls, kind: str, val: str, line: int, tight: bool = False) -> _Tok:
+        self = super().__new__(cls, kind, val, line); self.tight = tight; return self
 
 def _paren_kw(toks: list[Tok]) -> str:
     if not toks or toks[-1].kind != "id": return ""
@@ -33,8 +36,10 @@ def _is_for_of_prev(toks: list[Tok]) -> bool:
 def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
     """Lex TS/JS source into code tokens and comments with 1-based line numbers."""
     toks, comments, tpl_stack, paren_stack, for_hdr, brace_expr, pending, tern = [], [], [], [], [], [], [], []
-    n, i, line, line_code, brace_depth, bracket_depth, can_regex, stmt_pos, in_tpl, tpl_open = len(source), 0, 1, False, 0, 0, True, True, False, False
+    n, i, line, line_code, brace_depth, bracket_depth, can_regex, stmt_pos, in_tpl, tpl_open, prev_end, tpl_start = len(source), 0, 1, False, 0, 0, True, True, False, False, -1, 0
     def _d() -> tuple[int, int, int]: return (len(paren_stack), brace_depth, bracket_depth)
+    def _emit(kind: str, val: str, ln: int, st: int, en: int) -> None:
+        nonlocal prev_end; toks.append(_Tok(kind, val, ln, st == prev_end)); prev_end = en
     def _at_for_hdr() -> bool: return bool(for_hdr and for_hdr[-1] == _d())
     def _prune(cut: tuple[int, int, int], eq: bool = False) -> None:
         while pending and (pending[-1][0] >= cut if eq else pending[-1][0] > cut): pending.pop()
@@ -47,18 +52,18 @@ def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
             ch = source[i]
             if ch == "\\" and i + 1 < n: buf.append(source[i : i + 2]); line += source[i + 1] == "\n"; i += 2
             elif ch == "`":
-                i += 1; toks.append(Tok("tpl" if tpl_open else "str", "`" + "".join(buf) + "`", start_ln))
+                i += 1; _emit("tpl" if tpl_open else "str", "`" + "".join(buf) + "`", start_ln, tpl_start, i)
                 in_tpl = can_regex = tpl_open = False; stmt_pos = True; return
             elif ch == "$" and i + 1 < n and source[i + 1] == "{":
-                i += 2; toks.append(Tok("tpl", "`" + "".join(buf) + "`", start_ln))
+                i += 2; _emit("tpl", "`" + "".join(buf) + "`", start_ln, tpl_start, i - 2)
                 tpl_stack.append(brace_depth + 1); brace_depth += 1; brace_expr.append(False)
-                toks.append(Tok("punc", "{", line)); in_tpl, tpl_open, can_regex, stmt_pos = False, True, True, False; return
+                _emit("punc", "{", line, i - 1, i); in_tpl, tpl_open, can_regex, stmt_pos = False, True, True, False; return
             else: line += ch == "\n"; buf.append(ch); i += 1
-        toks.append(Tok("tpl" if tpl_open else "str", "`" + "".join(buf) + "`", start_ln)); in_tpl = can_regex = tpl_open = False; stmt_pos = True
+        _emit("tpl" if tpl_open else "str", "`" + "".join(buf) + "`", start_ln, tpl_start, i); in_tpl = can_regex = tpl_open = False; stmt_pos = True
 
     while i < n:
         if in_tpl: _scan_tpl(); continue
-        ch = source[i]
+        ch, st = source[i], i
         if ch in " \t\r\f\v": i += 1; continue
         if ch == "\n": line, i, line_code = line + 1, i + 1, False; continue
         if ch == "/" and i + 1 < n and source[i + 1] == "/":
@@ -80,7 +85,7 @@ def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
                     while j < n and source[j].isalpha(): j += 1
                     ok = True; break
                 j += 1
-            if ok: toks.append(Tok("regex", source[i:j], line)); line_code, can_regex, stmt_pos, i = True, False, True, j; continue
+            if ok: _emit("regex", source[st:j], line, st, j); line_code, can_regex, stmt_pos, i = True, False, True, j; continue
         if ch in ("'", '"'):
             j, start_ln = i + 1, line
             while j < n:
@@ -89,29 +94,29 @@ def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
                 if sc == ch: j += 1; break
                 if sc == "\n": break
                 j += 1
-            toks.append(Tok("str", source[i:j], start_ln)); line_code, can_regex, stmt_pos, i = True, False, True, j; continue
-        if ch == "`": i, line_code, in_tpl, tpl_open = i + 1, True, True, False; continue
+            _emit("str", source[st:j], start_ln, st, j); line_code, can_regex, stmt_pos, i = True, False, True, j; continue
+        if ch == "`": tpl_start, i, line_code, in_tpl, tpl_open = st, i + 1, True, True, False; continue
         if ch == "}":
             is_expr = brace_expr.pop() if brace_expr else False
-            toks.append(Tok("punc", "}", line)); line_code, can_regex, stmt_pos, i = True, not is_expr, True, i + 1
-            if tpl_stack and brace_depth == tpl_stack[-1]: tpl_stack.pop(); brace_depth -= 1; in_tpl, tpl_open = True, True
+            _emit("punc", "}", line, st, st + 1); line_code, can_regex, stmt_pos, i = True, not is_expr, True, i + 1
+            if tpl_stack and brace_depth == tpl_stack[-1]: tpl_stack.pop(); brace_depth -= 1; tpl_start, in_tpl, tpl_open = i, True, True
             elif brace_depth > 0: brace_depth -= 1
             _prune(_d()); continue
         if ch == "{":
             d, prev, is_pp = _d(), toks[-1] if toks else None, len(toks) >= 2 and toks[-2].val in (".", "?.")
             if pending and pending[-1][0] == d and not (prev and (prev.val == ":" or (prev.kind == "id" and prev.val == "extends" and not is_pp))): is_expr = pending.pop()[1]
             else: is_expr = (True if (prev and prev.kind == "id" and prev.val == "default" and not is_pp) else ((not stmt_pos) and not (prev and prev.val in ("=>", ")"))))
-            brace_expr.append(is_expr); brace_depth += 1; toks.append(Tok("punc", "{", line)); line_code, can_regex, stmt_pos, i = True, True, True, i + 1; continue
+            brace_expr.append(is_expr); brace_depth += 1; _emit("punc", "{", line, st, st + 1); line_code, can_regex, stmt_pos, i = True, True, True, i + 1; continue
         if ch in "[]":
             bracket_depth = bracket_depth + 1 if ch == "[" else max(0, bracket_depth - 1)
-            toks.append(Tok("punc", ch, line)); line_code, can_regex, stmt_pos, i = True, ch == "[", ch == "]", i + 1; _prune(_d()) if ch == "]" else None; continue
+            _emit("punc", ch, line, st, st + 1); line_code, can_regex, stmt_pos, i = True, ch == "[", ch == "]", i + 1; _prune(_d()) if ch == "]" else None; continue
         if ch == "(":
             kw = _paren_kw(toks); paren_stack.append(kw); (for_hdr.append(_d()) if kw == "for" else None)
-            toks.append(Tok("punc", "(", line)); line_code, can_regex, stmt_pos, i = True, True, False, i + 1; continue
+            _emit("punc", "(", line, st, st + 1); line_code, can_regex, stmt_pos, i = True, True, False, i + 1; continue
         if ch == ")":
             if for_hdr and for_hdr[-1][0] == len(paren_stack): for_hdr.pop()
             can_regex = (paren_stack.pop() if paren_stack else "") in _BLOCK_COND_KW
-            toks.append(Tok("punc", ")", line)); line_code, stmt_pos, i = True, True, i + 1; _prune(_d()); continue
+            _emit("punc", ")", line, st, st + 1); line_code, stmt_pos, i = True, True, i + 1; _prune(_d()); continue
         if ch.isalpha() or ch in "_$":
             j = i + 1
             while j < n and (source[j].isalnum() or source[j] in "_$"): j += 1
@@ -122,7 +127,7 @@ def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
                 if is_prop: stmt_pos = True
                 elif val in ("function", "class"): pending.append((_d(), not stmt_pos)); stmt_pos = False
                 elif val != "async": stmt_pos = True if (val == "default" and toks and toks[-1].kind == "id" and toks[-1].val == "export") else (val not in _EXPR_PREFIX_KW)
-            toks.append(Tok("id", val, line)); line_code, i = True, j; continue
+            _emit("id", val, line, st, j); line_code, i = True, j; continue
         if ch.isdigit() or (ch == "." and i + 1 < n and source[i + 1].isdigit()):
             j, seen_dot, is_hex = i + 1, ch == ".", source[i : i + 2].lower() == "0x"
             while j < n:
@@ -131,12 +136,12 @@ def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
                 if nc == "." and not seen_dot and not (j + 1 < n and (source[j + 1].isalpha() or source[j + 1] in "_$")): seen_dot = True; j += 1; continue
                 if nc.isalnum() or nc == "_": j += 1; continue
                 break
-            toks.append(Tok("num", source[i:j], line)); line_code, can_regex, stmt_pos, i = True, False, True, j; continue
+            _emit("num", source[st:j], line, st, j); line_code, can_regex, stmt_pos, i = True, False, True, j; continue
         if matched := next((op for op in _MULTI_OPS if source.startswith(op, i)), None):
-            toks.append(Tok("op", matched, line)); line_code, i = True, i + len(matched)
+            _emit("op", matched, line, st, st + len(matched)); line_code, i = True, i + len(matched)
             if matched not in ("++", "--"): can_regex, stmt_pos = True, matched == "=>"
             continue
-        toks.append(Tok("punc" if ch in _SINGLE_PUNC else "op", ch, line)); line_code, i = True, i + 1
+        _emit("punc" if ch in _SINGLE_PUNC else "op", ch, line, st, st + 1); line_code, i = True, i + 1
         if ch in (";", "=") and _at_for_hdr(): for_hdr.pop()
         if ch == ";": can_regex, stmt_pos = True, True; _prune(_d(), True)
         elif ch == ":": is_t = bool(tern and tern[-1] == _d()); (tern.pop() if is_t else None); can_regex, stmt_pos = True, not (is_t or (brace_expr and brace_expr[-1]))
@@ -168,18 +173,23 @@ def split_args(toks: list[Tok], open_p: int, close_p: int, m: dict[int, int]) ->
 def skip_generic(toks: list[Tok], i: int) -> int:
     """Advance past a balanced TS `<...>` type argument list immediately before `(`."""
     if i >= len(toks) or toks[i].kind != "op" or toks[i].val != "<": return i
-    depth, brace, j = 1, 0, i + 1
+    depth, brace, empty, j = 1, 0, True, i + 1
     while j < len(toks) and depth > 0:
-        t = toks[j]
-        if t.kind == "punc" and t.val in "{([": brace += 1
-        elif t.kind == "punc" and t.val in "})]":
+        t = toks[j]; k, v = t.kind, t.val
+        if k == "punc" and v in "{([": brace, empty = brace + 1, False
+        elif k == "punc" and v in "})]":
             if brace == 0: return i
-            brace -= 1
-        elif brace == 0 and t.kind == "op" and t.val == "<": depth += 1
-        elif brace == 0 and t.kind == "op" and t.val in (">", ">>", ">>>"): depth -= len(t.val)
-        elif brace == 0 and t.val in (";", "&&", "||"): return i
+            brace, empty = brace - 1, False
+        elif brace == 0:
+            if k == "op" and v == "<": depth, empty = depth + 1, True
+            elif k == "op" and v in (">", ">>", ">>>") and not empty: depth, empty = depth - len(v), False
+            elif ((k == "punc" and v in (",", ":", ".")) or (k == "op" and v in _TYPE_SEP_OPS)) and not empty: empty = True
+            elif k == "op" and v == "-" and empty and j + 1 < len(toks) and toks[j + 1].kind == "num": empty = False
+            elif k in ("id", "num", "str", "tpl"): empty = False
+            else: return i
         j += 1
-    return j if depth == 0 and j < len(toks) and toks[j].val == "(" else i
+    if depth != 0 or j >= len(toks) or toks[j].val != "(": return i
+    return j if (j + 1 < len(toks) and toks[j + 1].val == ")") or (getattr(toks[i], "tight", True) and getattr(toks[j], "tight", True)) else i
 
 def unquote_str(tok: Tok) -> str | None:
     """Return unquoted text for static `str` tokens (excludes interpolated `tpl`)."""
