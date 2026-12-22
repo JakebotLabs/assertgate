@@ -65,10 +65,17 @@ def test_class_skip_allow_marker_scoping() -> None:
     assert len(findings) == 3 and {(f.rule_id, f.symbol) for f in findings} == {(RuleId.ASSERTION_DELETED, "AllowedSuite.testDrop"), (RuleId.SKIP_ADDED, "MixedSuite.testOne"), (RuleId.SKIP_ADDED, "Unreasoned.testBad")}
 
 def test_rename_matching_and_duplicate_delete() -> None:
-    old = "import pytest, unittest\ndef test_old():\n    assert 1 + 1 == 2\ndef test_dup_a():\n    assert 2 + 2 == 4\ndef test_dup_b():\n    assert 2 + 2 == 4\ndef test_skip_old():\n    assert 3 + 3 == 6\nclass OldS(unittest.TestCase):\n    def testOld(self):\n        self.assertEqual(4, 4)\n"
-    new = "import pytest, unittest\ndef test_new():\n    assert 1 + 1 == 2\ndef test_dup_c():\n    assert 2 + 2 == 4\n@pytest.mark.skip('flaky')\ndef test_skip_new():\n    assert 3 + 3 == 6\nclass NewS(unittest.TestCase):\n    def testNew(self):\n        self.assertEqual(4, 4)\n"
+    old = "import pytest, sys, unittest\ndef test_old():\n    assert 1 + 1 == 2\ndef test_exit_old():\n    sys.exit(0)\ndef test_dup_a():\n    assert 2 + 2 == 4\ndef test_dup_b():\n    assert 2 + 2 == 4\ndef test_skip_old():\n    assert 3 + 3 == 6\nclass OldS(unittest.TestCase):\n    def testOld(self):\n        self.assertEqual(4, 4)\n"
+    new = "import pytest, sys, unittest\ndef test_new():\n    assert 1 + 1 == 2\ndef test_exit_new():\n    sys.exit(0)\ndef test_exit_extra():\n    sys.exit(0)\ndef test_dup_c():\n    assert 2 + 2 == 4\n@pytest.mark.skip('flaky')\ndef test_skip_new():\n    assert 3 + 3 == 6\nclass NewS(unittest.TestCase):\n    def testNew(self):\n        self.assertEqual(4, 4)\n"
     findings = scan_python_tampering("tests/test_ren.py", old, new)
-    assert {(f.rule_id, f.symbol) for f in findings} == {(RuleId.ASSERTION_DELETED, "test_dup_b"), (RuleId.SKIP_ADDED, "test_skip_new")}
+    assert {(f.rule_id, f.symbol) for f in findings} == {(RuleId.ASSERTION_DELETED, "test_dup_b"), (RuleId.SKIP_ADDED, "test_skip_new"), (RuleId.EXIT_ZERO_IN_TEST, "<module>.test_exit_extra")}
+
+def test_exit_bound_targets_and_count_preserving_assertion_tampering() -> None:
+    old = "import sys, unittest\ndef test_rep(result, other):\n    assert result == 42\ndef test_off(result, other):\n    assert result == 42\ndef test_none(result):\n    assert result == None\nclass T(unittest.TestCase):\n    def test_u(self, res, other):\n        self.assertEqual(res, 42)\n    def test_u_kw(self, res):\n        self.assertIsNone(obj=res)\n"
+    new = "import sys, unittest\ndef test_rep(result, other):\n    assert other == 99\ndef test_off(result, other):\n    assert result is not None\n    assert other == 1\ndef test_none(result):\n    assert result is None\ndef test_shadow(funcs, ctx, c1, c2, pairs):\n    for exit in funcs:\n        exit(0)\n    with ctx as exit:\n        exit(0)\n    for a, (exit, *quit) in pairs:\n        exit(0)\n        quit(0)\n    try:\n        raise RuntimeError\n    except RuntimeError as exit:\n        exit(0)\ndef test_unshadowed(funcs):\n    for exit in funcs:\n        pass\n    else:\n        exit(0)\n    with exit(0) as exit:\n        pass\nclass T(unittest.TestCase):\n    def test_u(self, res, other):\n        self.assertIsNotNone(res)\n        self.assertEqual(other, 1)\n    def test_u_kw(self, res):\n        self.assertFalse(res)\n        self.assertEqual(1, 1)\n"
+    findings = scan_python_tampering("tests/test_b3.py", old, new)
+    assert {(f.rule_id, f.symbol) for f in findings} == {(RuleId.ASSERTION_DELETED, "test_rep"), (RuleId.ASSERTION_WEAKENED, "test_off"), (RuleId.EXIT_ZERO_IN_TEST, "<module>.test_unshadowed"), (RuleId.ASSERTION_WEAKENED, "T.test_u"), (RuleId.ASSERTION_WEAKENED, "T.test_u_kw")}
+    assert len([f for f in findings if f.symbol == "<module>.test_unshadowed"]) == 2
 
 def test_parse_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"):
