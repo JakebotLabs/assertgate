@@ -4,7 +4,6 @@ import re
 from typing import NamedTuple
 from assertgate.models import Finding, RuleId, Severity
 from assertgate.rules.python_ast import _ALLOW_RE, _valid_reason
-
 _MULTI_OPS = (
     ">>>=", ">>>", "<<=", ">>=", "**=", "??=", "&&=", "||=", "===", "!==", "=>", "==", "!=", "<=", ">=", "&&", "||",
     "??", "?.", "...", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "**",
@@ -15,6 +14,7 @@ _EXPR_PREFIX_KW, _NON_LHS_KW = (_REGEX_KW - {"else", "do", "default", "break", "
 _TEST_EXT_RE, _SRC_EXT_RE, _TS_EXT_RE = re.compile(r"\.(?:test|spec)\.[cm]?[jt]sx?$"), re.compile(r"\.[cm]?[jt]sx?$"), re.compile(r"\.[cm]?tsx?$", re.I)
 _JSX_NAME_RE, _JSX_TXT_RE, _SKIP_DIR_SEGS, _NOISE_STEM_RE = re.compile(r"[A-Za-z_$][\w$-]*(?::[A-Za-z_$][\w$-]*|(?:\.[A-Za-z_$][\w$-]*)*)"), re.compile(r"[^<{}>]+"), frozenset({"__tests__", "tests", "test", "src"}), re.compile(r"[-_]")
 _OPEN_CLOSE, _CLOSERS, _TYPE_SEP_OPS, _GEN_FOLLOW_PUNC, _GEN_FOLLOW_OPS, _GEN_FOLLOW_KW, _TYPE_CTX_KW = {"(": ")", "[": "]", "{": "}"}, frozenset(")]}"), frozenset({"&", "|", "?", "=>"}), frozenset(",)]};:."), frozenset({"?.", "&&", "||", "??", "===", "!==", "==", "!=", "|", "&", "=", "?"}), frozenset({"as", "satisfies", "extends", "implements", "instanceof", "in"}), frozenset({"as", "satisfies", "extends", "implements", ":"})
+_PREFIX_KW, _PREFIX_PUNC, _POSTFIX_OPS = (_REGEX_KW - {"break", "continue", "debugger"}) | {"as", "satisfies", "keyof"}, frozenset("([{,;:"), frozenset(("++", "--"))
 Tok, Comment = NamedTuple("Tok", [("kind", str), ("val", str), ("line", int)]), NamedTuple("Comment", [("line", int), ("end_line", int), ("text", str), ("line_only", bool)])
 class _Tok(Tok):
     def __new__(cls, kind: str, val: str, line: int, tight: bool = False) -> _Tok: self = super().__new__(cls, kind, val, line); self.tight = tight; return self
@@ -49,7 +49,6 @@ def _skip_jsx_targs(src: str, j: int, ln: int, cms: list[Comment]) -> tuple[int,
         elif bd == 0 and c == ">" and src[p - 1] != "=": d, p = d - 1, p + 1
         else: p += 1
     return (p, cl) if d == 0 else None
-
 def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
     """Lex TS/JS/JSX/TSX source into code tokens and comments with 1-based line numbers."""
     toks, comments, failed_jsx, n, prev_end = [], [], set(), len(source), -1
@@ -194,7 +193,6 @@ def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
             else: stmt_pos, can_regex = False, (can_regex if ch == "!" else True)
         return None if stop_brace else (i, line, line_code)
     _lex(0, 1); return toks, comments
-
 def match_delims(toks: list[Tok]) -> dict[int, int]:
     stack, out = [], {}
     for idx, t in enumerate(toks):
@@ -210,9 +208,18 @@ def split_args(toks: list[Tok], open_p: int, close_p: int, m: dict[int, int], is
         if t.kind == "punc" and t.val == ",": args.append(cur); cur = []; i += 1; continue
         cur.append(t); i += 1
     return [*args, cur] if cur else args
+def _is_ts_prefix(toks: list[Tok], i: int) -> bool:
+    p = i - 1
+    while p >= 0 and toks[p].kind == "op" and toks[p].val == "!": p -= 1
+    return p < 0 or (toks[p].kind == "punc" and toks[p].val in _PREFIX_PUNC) or (toks[p].kind == "op" and toks[p].val not in _POSTFIX_OPS) or (toks[p].kind == "id" and toks[p].val in _PREFIX_KW and (p == 0 or toks[p - 1].val not in (".", "?.")))
+def _is_async_arrow(toks: list[Tok], j: int) -> bool:
+    d, k = 1, j + 1
+    while k < len(toks) and d > 0: d += (toks[k].val == "(") - (toks[k].val == ")"); k += 1
+    return d == 0 and k < len(toks) and toks[k].val in ("=>", ":")
 def skip_generic(toks: list[Tok], i: int) -> int:
     if i >= len(toks) or toks[i].kind != "op" or toks[i].val != "<": return i
-    depth, brace, empty, j = 1, 0, True, i + 1
+    is_pref, is_async, is_hdr = _is_ts_prefix(toks, i), (i > 0 and toks[i - 1].kind == "id" and toks[i - 1].val == "async" and (i < 2 or toks[i - 2].val not in (".", "?."))), any(i > k and toks[i - k - 1].kind == "id" and toks[i - k - 1].val in ("class", "function") and (i - k < 2 or toks[i - k - 2].val not in (".", "?.")) for k in (0, 1) if k == 0 or (i > 1 and toks[i - 1].kind == "id"))
+    depth, brace, empty, param_only, pref, j = 1, 0, True, False, is_pref or is_async or is_hdr, i + 1
     while j < len(toks) and depth > 0:
         t = toks[j]; k, v = t.kind, t.val
         if k == "punc" and v in "{([": brace, empty = brace + 1, False
@@ -220,15 +227,16 @@ def skip_generic(toks: list[Tok], i: int) -> int:
         elif k == "punc" and v in "})]": brace, empty = brace - 1, False
         elif brace == 0:
             if k == "op" and v == "<": depth, empty = depth + 1, True
-            elif k == "op" and v in (">", ">>", ">>>") and not empty: depth, empty = depth - len(v), False
-            elif ((k == "punc" and v in (",", ":", ".")) or (k == "op" and v in _TYPE_SEP_OPS)) and not empty: empty = True
+            elif k == "op" and v in (">", ">>", ">>>") and (not empty or (pref and depth == 1 and v == ">" and toks[j - 1].kind == "punc" and toks[j - 1].val == ",")): param_only = param_only or empty; depth, empty = depth - len(v), False
+            elif ((k == "punc" and v in (",", ":", ".")) or (k == "op" and (v in _TYPE_SEP_OPS or (pref and v == "=")))) and not empty: param_only = param_only or (v == "="); empty = True
             elif k == "op" and v == "-" and empty and j + 1 < len(toks) and toks[j + 1].kind == "num": empty = False
             elif k in ("id", "num", "str", "tpl"): empty = False
             else: return i
         j += 1
-    if depth != 0 or j >= len(toks): return j if depth == 0 else i
+    if depth != 0 or j >= len(toks): return j if depth == 0 and not param_only else i
     nxt, tight = toks[j], getattr(toks[i], "tight", True) and getattr(toks[j], "tight", True)
-    return j if ((nxt.val == "(" and ((j + 1 < len(toks) and toks[j + 1].val == ")") or tight)) or (nxt.kind == "punc" and nxt.val in _GEN_FOLLOW_PUNC) or (nxt.kind == "op" and nxt.val in _GEN_FOLLOW_OPS) or (nxt.kind == "id" and nxt.val in _GEN_FOLLOW_KW) or (nxt.val in ("{", "[") and _in_type_pos(toks, i)) or (tight and nxt.kind in ("str", "tpl") and nxt.val.startswith("`"))) else i
+    if (is_pref and (not param_only or nxt.val == "(")) or (is_async and nxt.val == "(" and _is_async_arrow(toks, j)) or (is_hdr and nxt.val in ("(", "{", "extends", "implements")): return j
+    return j if (not param_only) and ((nxt.val == "(" and ((j + 1 < len(toks) and toks[j + 1].val == ")") or tight)) or (nxt.kind == "punc" and nxt.val in _GEN_FOLLOW_PUNC) or (nxt.kind == "op" and nxt.val in _GEN_FOLLOW_OPS) or (nxt.kind == "id" and nxt.val in _GEN_FOLLOW_KW) or (nxt.val in ("{", "[") and _in_type_pos(toks, i)) or (tight and nxt.kind in ("str", "tpl") and nxt.val.startswith("`"))) else i
 def _in_type_pos(toks: list[Tok], i: int) -> bool:
     p, gd, bd = i - 1, 0, 0
     while p >= 0 and gd >= 0 and bd >= 0 and toks[p].val != ";" and (gd > 0 or bd > 0 or (toks[p].kind == "id" and toks[p].val not in _TYPE_CTX_KW) or toks[p].val in (".", "|", "&", ">", ">>", ">>>", "]")): v = toks[p].val; gd += (len(v) if toks[p].kind == "op" and v in (">", ">>", ">>>") else -1 if toks[p].kind == "op" and v == "<" else 0) if bd == 0 else 0; bd += (1 if toks[p].kind == "punc" and v == "]" else -1 if toks[p].kind == "punc" and v == "[" else 0) if gd == 0 else 0; p -= 1
