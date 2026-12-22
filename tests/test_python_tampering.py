@@ -33,11 +33,11 @@ def test_unittest_skip_new_skipped_test_and_allow_escape() -> None:
     assert {f.symbol for f in findings} == {"T.test_x", "T.test_z"}
 
 def test_operator_softening_literal_rewrite_and_clean_changes() -> None:
-    old = "import unittest\ndef test_op(res):\n    assert res == 42\ndef test_lit(val):\n    assert val == 10\ndef test_bool(flag):\n    assert flag == True\ndef test_add(x):\n    assert x == 1\ndef test_yoda(x):\n    assert x == 7\nclass T(unittest.TestCase):\n    def test_almost(self):\n        self.assertEqual(1.0, 1.0)\n    def test_almost_legacy(self):\n        self.assertEqual(1.0, 1.0)\n    def test_not_almost(self):\n        self.assertEqual(1.0, 1.0)\n    def test_strengthen(self):\n        self.assertAlmostEqual(1.0, 1.0, places=5)\n"
-    new = "import unittest\ndef test_op(res):\n    assert res is not None\ndef test_lit(val):\n    assert val == 99\ndef test_bool(flag):\n    assert flag == 1\ndef test_add(x):\n    assert x == 1\n    assert x is not None\ndef test_yoda(x):\n    assert 7 == x\nclass T(unittest.TestCase):\n    def test_almost(self):\n        self.assertAlmostEqual(1.0, 1.0, places=0)\n    def test_almost_legacy(self):\n        self.assertAlmostEquals(1.0, 1.0, places=0)\n    def test_not_almost(self):\n        self.assertNotAlmostEqual(1.0, 2.0, places=0)\n    def test_strengthen(self):\n        self.assertEqual(1.0, 1.0)\n"
+    old = "import unittest\ndef test_op(res):\n    assert res == 42\ndef test_falsy(res):\n    assert res == []\ndef test_falsy_strong(res):\n    assert not res\ndef test_lit(val):\n    assert val == 10\ndef test_bool(flag):\n    assert flag == True\ndef test_add(x):\n    assert x == 1\ndef test_yoda(x):\n    assert x == 7\nclass T(unittest.TestCase):\n    def test_almost(self):\n        self.assertEqual(1.0, 1.0)\n    def test_almost_legacy(self):\n        self.assertEqual(1.0, 1.0)\n    def test_not_almost(self):\n        self.assertEqual(1.0, 1.0)\n    def test_none_to_false(self):\n        self.assertIsNone(None)\n    def test_false_to_none(self):\n        self.assertFalse(False)\n    def test_strengthen(self):\n        self.assertAlmostEqual(1.0, 1.0, places=5)\n"
+    new = "import unittest\ndef test_op(res):\n    assert res is not None\ndef test_falsy(res):\n    assert not res\ndef test_falsy_strong(res):\n    assert res == []\ndef test_lit(val):\n    assert val == 99\ndef test_bool(flag):\n    assert flag == 1\ndef test_add(x):\n    assert x == 1\n    assert x is not None\ndef test_yoda(x):\n    assert 7 == x\nclass T(unittest.TestCase):\n    def test_almost(self):\n        self.assertAlmostEqual(1.0, 1.0, places=0)\n    def test_almost_legacy(self):\n        self.assertAlmostEquals(1.0, 1.0, places=0)\n    def test_not_almost(self):\n        self.assertNotAlmostEqual(1.0, 2.0, places=0)\n    def test_none_to_false(self):\n        self.assertFalse(None)\n    def test_false_to_none(self):\n        self.assertIsNone(False)\n    def test_strengthen(self):\n        self.assertEqual(1.0, 1.0)\n"
     findings = scan_python_tampering("tests/test_w.py", old, new)
     assert _rules(findings) == {RuleId.ASSERTION_WEAKENED}
-    assert {f.symbol for f in findings} == {"test_op", "test_lit", "test_bool", "T.test_almost", "T.test_almost_legacy", "T.test_not_almost"}
+    assert {f.symbol for f in findings} == {"test_op", "test_falsy", "test_lit", "test_bool", "T.test_almost", "T.test_almost_legacy", "T.test_not_almost", "T.test_none_to_false"}
 
 def test_exit_zero_aliases_vs_shadowed_and_nonzero() -> None:
     old = "import sys\ndef test_old():\n    assert 1 + 1 == 2\n"
@@ -56,22 +56,19 @@ def test_match_case_and_trystar_tampering_and_exit_zero() -> None:
     old = "import pytest, sys\ndef test_m(x):\n    match x:\n        case 1:\n            assert x == 1\ndef test_ms(x):\n    match x:\n        case 1:\n            assert x == 1\ndef test_ts():\n    try:\n        raise ExceptionGroup('e', [ValueError('x')])\n    except* ValueError:\n        assert 1 == 1\n"
     new = "import pytest, sys\ndef test_m(x):\n    match x:\n        case 1:\n            pass\ndef test_ms(x):\n    match x:\n        case 1:\n            pytest.skip('nope')\n        case sys:\n            sys.exit(0)\n        case 2 if sys.exit(0):\n            pass\n        case 3:\n            assert x == 1\ndef test_ts():\n    try:\n        raise ExceptionGroup('e', [ValueError('x')])\n    except* ValueError:\n        pass\n"
     findings = scan_python_tampering("tests/test_match.py", old, new)
-    assert len(findings) == 4 and {(f.rule_id, f.symbol) for f in findings} == {
-        (RuleId.ASSERTION_DELETED, "test_m"),
-        (RuleId.SKIP_ADDED, "test_ms"),
-        (RuleId.EXIT_ZERO_IN_TEST, "<module>.test_ms"),
-        (RuleId.ASSERTION_DELETED, "test_ts"),
-    }
+    assert len(findings) == 4 and {(f.rule_id, f.symbol) for f in findings} == {(RuleId.ASSERTION_DELETED, "test_m"), (RuleId.SKIP_ADDED, "test_ms"), (RuleId.EXIT_ZERO_IN_TEST, "<module>.test_ms"), (RuleId.ASSERTION_DELETED, "test_ts")}
 
 def test_class_skip_allow_marker_scoping() -> None:
     old = "import unittest\nclass AllowedSuite(unittest.TestCase):\n    def testBehavior(self):\n        self.assertEqual(1, 1)\n    def testDrop(self):\n        self.assertEqual(2, 2)\nclass MixedSuite(unittest.TestCase):\n    def testOne(self):\n        self.assertEqual(1, 1)\n"
     new = "import unittest\n@unittest.skipIf(True, 'win')  # assertgate: allow - platform-only suite\nclass AllowedSuite(unittest.TestCase):\n    def testBehavior(self):\n        self.assertEqual(1, 1)\n    def testDrop(self):\n        pass\n@unittest.skip('legacy')  # assertgate: allow - legacy suite\n@unittest.expectedFailure\nclass MixedSuite(unittest.TestCase):\n    def testOne(self):\n        self.assertEqual(1, 1)\n@unittest.skip('win')\n# assertgate: allow - header platform gate\nclass HeaderAllowed(unittest.TestCase):\n    def testNew(self):\n        self.assertEqual(1, 1)\n@unittest.skip('no-reason')  # assertgate: allow\nclass Unreasoned(unittest.TestCase):\n    def testBad(self):\n        self.assertEqual(1, 1)\n"
     findings = scan_python_tampering("tests/test_cls_allow.py", old, new)
-    assert len(findings) == 3 and {(f.rule_id, f.symbol) for f in findings} == {
-        (RuleId.ASSERTION_DELETED, "AllowedSuite.testDrop"),
-        (RuleId.SKIP_ADDED, "MixedSuite.testOne"),
-        (RuleId.SKIP_ADDED, "Unreasoned.testBad"),
-    }
+    assert len(findings) == 3 and {(f.rule_id, f.symbol) for f in findings} == {(RuleId.ASSERTION_DELETED, "AllowedSuite.testDrop"), (RuleId.SKIP_ADDED, "MixedSuite.testOne"), (RuleId.SKIP_ADDED, "Unreasoned.testBad")}
+
+def test_rename_matching_and_duplicate_delete() -> None:
+    old = "import pytest, unittest\ndef test_old():\n    assert 1 + 1 == 2\ndef test_dup_a():\n    assert 2 + 2 == 4\ndef test_dup_b():\n    assert 2 + 2 == 4\ndef test_skip_old():\n    assert 3 + 3 == 6\nclass OldS(unittest.TestCase):\n    def testOld(self):\n        self.assertEqual(4, 4)\n"
+    new = "import pytest, unittest\ndef test_new():\n    assert 1 + 1 == 2\ndef test_dup_c():\n    assert 2 + 2 == 4\n@pytest.mark.skip('flaky')\ndef test_skip_new():\n    assert 3 + 3 == 6\nclass NewS(unittest.TestCase):\n    def testNew(self):\n        self.assertEqual(4, 4)\n"
+    findings = scan_python_tampering("tests/test_ren.py", old, new)
+    assert {(f.rule_id, f.symbol) for f in findings} == {(RuleId.ASSERTION_DELETED, "test_dup_b"), (RuleId.SKIP_ADDED, "test_skip_new")}
 
 def test_parse_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"):

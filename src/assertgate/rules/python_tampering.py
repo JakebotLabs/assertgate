@@ -11,7 +11,7 @@ from assertgate.rules.python_ast import _RAISES_SUFFIXES, _chain, _fn_allows, _p
 _SKIP_DECORATORS = frozenset({"pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail", "unittest.skip", "unittest.skipIf", "unittest.skipUnless", "unittest.expectedFailure"})
 _SKIP_CALLS = frozenset({"pytest.skip", "pytest.xfail"})
 _EXIT_ZERO_CALLS = frozenset({"sys.exit", "os._exit", "exit", "quit", "builtins.exit", "builtins.quit"})
-_STRONG_UNITTEST = frozenset({"assertEqual", "assertEquals", "assertIs", "assertDictEqual", "assertListEqual", "assertTupleEqual", "assertSetEqual", "assertSequenceEqual", "assertMultiLineEqual", "assertCountEqual", "assertItemsEqual"})
+_STRONG_UNITTEST = frozenset({"assertEqual", "assertEquals", "assertIs", "assertIsNone", "assertDictEqual", "assertListEqual", "assertTupleEqual", "assertSetEqual", "assertSequenceEqual", "assertMultiLineEqual", "assertCountEqual", "assertItemsEqual"})
 _WEAK_UNITTEST = frozenset({"assertIn", "assertNotIn", "assertNotEqual", "assertNotEquals", "assertIsNot", "assertIsNotNone", "assertTrue", "assertFalse", "assertGreater", "assertGreaterEqual", "assertLess", "assertLessEqual", "assertRegex", "assertRegexpMatches", "assertAlmostEqual", "assertAlmostEquals", "assertNotAlmostEqual", "assertNotAlmostEquals"})
 _WEAK_OPS = (ast.In, ast.NotIn, ast.NotEq, ast.IsNot, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
 _LITERAL_NODES = (ast.Constant, ast.UnaryOp, ast.Tuple, ast.List, ast.Dict, ast.Set)
@@ -120,7 +120,7 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                         strong += 1
                         if isinstance(op, ast.Eq): rec_eq(s.test.left, s.test.comparators[0], s.lineno)
                     elif isinstance(op, _WEAK_OPS): weak += 1
-                elif not (isinstance(s.test, ast.UnaryOp) and isinstance(s.test.op, ast.Not)): weak += 1
+                else: weak += 1
             elif isinstance(s, (ast.With, ast.AsyncWith)):
                 raises += sum(1 for it in s.items if isinstance(it.context_expr, ast.Call) and (r := _resolve_or_self(it.context_expr.func, aliases)[1]) and r.rsplit(".", 1)[-1] in _RAISES_SUFFIXES)
                 walk(s.body, aliases)
@@ -137,10 +137,9 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                         strong += 1
                         if leaf in {"assertEqual", "assertEquals"}:
                             kw = {k.arg: k.value for k in call.keywords if k.arg}
-                            pair = list(call.args[:2])
-                            if not pair and "first" in kw: pair.append(kw["first"])
-                            if len(pair) == 1 and "second" in kw: pair.append(kw["second"])
-                            if len(pair) >= 2: rec_eq(pair[0], pair[1], s.lineno)
+                            a0 = call.args[0] if call.args else kw.get("first")
+                            a1 = call.args[1] if len(call.args) > 1 else kw.get("second")
+                            if a0 is not None and a1 is not None: rec_eq(a0, a1, s.lineno)
                     elif leaf in _WEAK_UNITTEST: weak += 1
             elif isinstance(s, (ast.Assign, ast.AnnAssign)):
                 if isinstance(s.value, ast.Call) and _is_callable_raises(s.value, aliases): raises += 1
@@ -182,35 +181,40 @@ def _exit_zero_hits(tree: ast.Module) -> dict[str, list[int]]:
     scan("<module>", tree.body, {})
     return {k: v for k, v in hits.items() if v}
 
+def _fn_sig(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[str, str, str, str]:
+    return (type(fn).__name__, ast.dump(fn.args), ast.dump(fn.returns) if fn.returns else "", ast.dump(ast.Module(body=fn.body, type_ignores=[])))
+
 def scan_python_tampering(path: str, old_src: str, new_src: str) -> list[Finding]:
     """Flag deleted tests/assertions, added skips, softened/rewritten checks, and exit(0)."""
     old_tree, new_tree = _parse(old_src, path), _parse(new_src, path)
     old_a: dict[str, str] = {}; new_a: dict[str, str] = {}
     for s in old_tree.body: _apply_alias(old_a, s)
     for s in new_tree.body: _apply_alias(new_a, s)
-    _, old_r = _scan_allows(old_tree, old_src, path)
-    _, reasoned = _scan_allows(new_tree, new_src, path)
+    old_r, reasoned = _scan_allows(old_tree, old_src, path)[1], _scan_allows(new_tree, new_src, path)[1]
     old_t, new_t = _iter_tests(old_tree), _iter_tests(new_tree)
-    out: list[Finding] = []
-    for q, (ofn, ocls) in old_t.items():
+    unmatched_new: dict[tuple[str, str, str, str], list[str]] = {}
+    for nq, (nfn, _) in new_t.items():
+        if nq not in old_t: unmatched_new.setdefault(_fn_sig(nfn), []).append(nq)
+    out: list[Finding] = []; matched_new = {q for q in old_t if q in new_t}
+    for oq, (ofn, ocls) in old_t.items():
         oa, ora, os_, ow, osk, olits, _ = _fn_metrics(ofn, ocls, old_a, old_r)
-        if q not in new_t:
-            if oa + ora > 0: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, ofn.lineno, f"deleted test '{q}' (asserts={oa} raises={ora})", q))
+        nq = oq if oq in new_t else (b.pop(0) if (b := unmatched_new.get(_fn_sig(ofn))) else None)
+        if nq is None:
+            if oa + ora > 0: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, ofn.lineno, f"deleted test '{oq}' (asserts={oa} raises={ora})", oq))
             continue
-        nfn, ncls = new_t[q]
+        matched_new.add(nq); nfn, ncls = new_t[nq]
         if _fn_allows(nfn, reasoned): continue
         na, nra, ns, nw, nsk, nlits, nlines = _fn_metrics(nfn, ncls, new_a, reasoned)
-        if na < oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"assertions reduced: {oa} -> {na}", q))
-        if nra < ora: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"raises checks dropped: {ora} -> {nra}", q))
-        if nsk > osk: out.append(Finding(RuleId.SKIP_ADDED, Severity.ERROR, path, nfn.lineno, f"skip/xfail added: {osk} -> {nsk}", q))
-        if ns < os_ and nw > ow: out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nfn.lineno, f"assertion operator softened: strong {os_}->{ns}, weak {ow}->{nw}", q))
+        if na < oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"assertions reduced: {oa} -> {na}", nq))
+        if nra < ora: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"raises checks dropped: {ora} -> {nra}", nq))
+        if nsk > osk: out.append(Finding(RuleId.SKIP_ADDED, Severity.ERROR, path, nfn.lineno, f"skip/xfail added: {osk} -> {nsk}", nq))
+        if ns < os_ and nw > ow: out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nfn.lineno, f"assertion operator softened: strong {os_}->{ns}, weak {ow}->{nw}", nq))
         for subj, oc in olits.items():
             if (nc := nlits.get(subj)) and (oc - nc) and (nc - oc):
-                key = next(iter((nc - oc).keys()))
-                out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nlines.get((subj, key), nfn.lineno), "expected literal rewritten in assertion", q))
-    for q, (nfn, ncls) in new_t.items():
-        if q not in old_t and not _fn_allows(nfn, reasoned) and _fn_metrics(nfn, ncls, new_a, reasoned)[4] > 0:
-            out.append(Finding(RuleId.SKIP_ADDED, Severity.ERROR, path, nfn.lineno, "skip/xfail added on new test", q))
+                out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nlines.get((subj, next(iter((nc - oc).keys()))), nfn.lineno), "expected literal rewritten in assertion", nq))
+    for nq, (nfn, ncls) in new_t.items():
+        if nq not in matched_new and not _fn_allows(nfn, reasoned) and _fn_metrics(nfn, ncls, new_a, reasoned)[4] > 0:
+            out.append(Finding(RuleId.SKIP_ADDED, Severity.ERROR, path, nfn.lineno, "skip/xfail added on new test", nq))
     old_e, new_e = _exit_zero_hits(old_tree), _exit_zero_hits(new_tree)
     for scope, lines in new_e.items():
         out.extend(Finding(RuleId.EXIT_ZERO_IN_TEST, Severity.ERROR, path, ln, "exit(0) added in test file", scope) for ln in lines[len(old_e.get(scope, ())):])
