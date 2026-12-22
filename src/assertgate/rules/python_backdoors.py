@@ -5,14 +5,12 @@ from collections import Counter
 from assertgate.models import Finding, RuleId, Severity
 from assertgate.rules.python_ast import _chain, _parse, _scan_allows
 from assertgate.rules.python_tampering import _fn_scope_info, _remap_scope
-
 _TEST_ENV_VARS = frozenset({"PYTEST_CURRENT_TEST", "PYTEST_VERSION"})
 _BROAD_EXCEPTS = frozenset({"Exception", "BaseException", "builtins.Exception", "builtins.BaseException"})
 _ENV_GET_CALLS, _ENV_MAP_ROOTS, _BUILTINS = frozenset({"os.getenv", "os.getenvb"}), frozenset({"os.environ", "os.environb"}), frozenset({"Exception", "BaseException", "dict", "getattr"})
 _TRACKED_ALIASES, _FN_NODES, _Hit, _Key, _Map = _ENV_MAP_ROOTS | _ENV_GET_CALLS | _BROAD_EXCEPTS | {"os", "builtins"}, (ast.FunctionDef, ast.AsyncFunctionDef), tuple[int, int, str], tuple[str, str, str], dict[str, str]
 _arg_names = lambda args: {x.arg for x in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg) if x is not None}
 _is_noop_body, _bind_args = (lambda stmts: bool(stmts) and all(isinstance(s, ast.Pass) or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)) for s in stmts)), (lambda args, a, c: [_shadow(arg, a, c) for arg in _arg_names(args)])
-
 def _const_str(node: ast.AST, c: _Map) -> str | None:
     if isinstance(node, ast.Constant): return node.value if isinstance(node.value, str) else (node.value.decode("utf-8", "ignore") if isinstance(node.value, bytes) else None)
     if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load): return c.get(node.id)
@@ -42,7 +40,6 @@ def _broad_exc_name(node: ast.expr | None, a: _Map, c: _Map) -> str | None:
     if node is None: return "bare"
     if isinstance(node, ast.Tuple): return next((found for elt in node.elts if (found := _broad_exc_name(elt, a, c)) is not None), None)
     return res.rsplit(".", 1)[-1] if (res := _resolve(node, a, c)) in _BROAD_EXCEPTS else None
-
 def _norm_dump(node: ast.AST, sn: str | None, recv: str | None) -> str:
     if not recv and isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id == sn: return "Name(\x00s)"
     if recv and isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) and node.attr == sn and isinstance(node.value, ast.Name) and node.value.id == recv: return f"Attr({recv},\x00s)"
@@ -60,13 +57,11 @@ def _norm_dump(node: ast.AST, sn: str | None, recv: str | None) -> str:
             ns, nr = (None if ns in bound else ns), (None if nr in bound else nr); parts.append(f"G({ast.dump(g.target)},{it},{','.join(_norm_dump(c, ns, nr) for c in g.ifs)},{g.is_async})")
         return f"{type(node).__name__}({','.join(parts)},{','.join(_norm_dump(e, ns, nr) for e in ((node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,)))})"
     return f"{type(node).__name__}(" + ",".join(f"{k}=[{','.join(_norm_dump(x, sn, recv) if isinstance(x, ast.AST) else repr(x) for x in v)}]" if isinstance(v, list) else f"{k}={_norm_dump(v, sn, recv) if isinstance(v, ast.AST) else repr(v)}" for k, v in ast.iter_fields(node)) + ")"
-
 def _norm_fn_sig(fn: ast.FunctionDef | ast.AsyncFunctionDef, in_cls: bool) -> tuple[str, str, str, str]:
     first = (fn.args.posonlyargs or fn.args.args or [None])[0]
     recv = first.arg if in_cls and first is not None and not any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in fn.decorator_list) else None
     sn = fn.name if (in_cls and recv) or (not in_cls and fn.name not in _arg_names(fn.args) and fn.name not in _fn_scope_info(fn)[2]) else None
     return (type(fn).__name__, ast.dump(fn.args), ast.dump(fn.returns) if fn.returns else "", ",".join(_norm_dump(s, sn, recv) for s in fn.body))
-
 def _shadow(name: str, a: _Map, c: _Map, val: str = "") -> None: a[name] = val; c.pop(name, None)
 def _val_alias(value: ast.AST, a: _Map, c: _Map) -> str:
     if (env_info := _is_env_map(value, a, c))[0]: return "os.environ#copy" if env_info[1] else "os.environ"
@@ -78,7 +73,6 @@ def _bind_target(target: ast.AST, a: _Map, c: _Map, value: ast.AST | None = None
         cv = (_const_str(ast.BinOp(ast.Name(target.id, ast.Load()), ast.Add(), value), c) if aug_add else _const_str(value, c)) if value is not None else None
         _shadow(target.id, a, c, val); (c.__setitem__(target.id, cv) if cv is not None else None); return
     [_shadow(n.id, a, c) for n in ast.walk(target) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)]
-
 def _del_name(nm: str, a: _Map, c: _Map, in_fn: bool, globs: frozenset[str], ce: tuple | None) -> None:
     c.pop(nm, None)
     if nm not in globs and in_fn: a[nm] = ""; return
@@ -93,11 +87,13 @@ def _merge_maps(base: _Map, branches: list[_Map], keep_imports: bool = False) ->
             if not ne and k in _BUILTINS: out.pop(k, None)
         else: out.pop(k, None)
     return out
-
 def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, tuple[str, str, str, str]]]:
-    hits: dict[_Key, list[_Hit]] = {}; fns: dict[str, tuple[str, str, str, str]] = {}; mod_state: list[_Map] = [{}, {}]
+    hits: dict[_Key, dict[int, _Hit]] = {}; fns: dict[str, tuple[str, str, str, str]] = {}; mod_state: list[_Map] = [{}, {}]
     def add(scope: str, kind: str, detail: str, node: ast.AST, msg: str, end_line: int | None = None) -> None:
-        ln = getattr(node, "lineno", 1); hits.setdefault((scope, kind, detail), []).append((ln, end_line or getattr(node, "end_lineno", ln) or ln, msg))
+        ln = getattr(node, "lineno", 1); hits.setdefault((scope, kind, detail), {})[id(node)] = (ln, end_line or getattr(node, "end_lineno", ln) or ln, msg)
+    def add_pend(tgt: list, node: ast.AST, qname: str, da: _Map, dc: _Map) -> None:
+        if (i := next((j for j, p in enumerate(tgt) if p[0] is node), None)) is not None: tgt[i] = (node, qname, {**{k: v for k, v in tgt[i][2].items() if k in da or k not in _BUILTINS}, **{k: v for k, v in da.items() if v}}, tgt[i][3]); return
+        tgt.append((node, qname, da, dc))
     def check_env_call(node: ast.Call, scope: str, c: _Map) -> None:
         key_node = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "key"), None)
         if key_node is not None and (var := _const_str(key_node, c)) in _TEST_ENV_VARS: add(scope, "env", var, node, f"test-environment probe '{var}' added in src")
@@ -119,7 +115,7 @@ def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, t
         elif isinstance(node, ast.Lambda):
             [se(d) for d in (*node.args.defaults, *(x for x in node.args.kw_defaults if x is not None))]
             if defer and (cls_encl is not None or pend is not None):
-                tgt, da, dc = cls_encl if cls_encl is not None else (pend, dict(a), dict(c)); tgt.append((node, scope, da, dc)); return
+                tgt, da, dc = cls_encl if cls_encl is not None else (pend, dict(a), dict(c)); add_pend(tgt, node, scope, da, dc); return
             la, lc = dict(a), dict(c); _bind_args(node.args, la, lc); return se(node.body, la, lc, d=False)
         elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             ca, cc = (dict(cls_encl[1]), dict(cls_encl[2])) if cls_encl is not None else (dict(a), dict(c))
@@ -133,14 +129,13 @@ def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, t
         for node, qname, da, _dc in pend:
             ea, ec = {**end_a, **{k: v for k, v in da.items() if v and not end_a.get(k)}}, dict(end_c)
             if isinstance(node, ast.Lambda): _bind_args(node.args, ea, ec); scan_expr(node.body, qname, ea, ec, defer=False); continue
-            globs, _, locs = _fn_scope_info(node)
-            for nm in locs: ea[nm] = ""; ec.pop(nm, None)
+            globs, _, locs = _fn_scope_info(node); [(_shadow(nm, ea, ec)) for nm in locs]
             for nm in globs: [dst.__setitem__(nm, src[nm]) if nm in src else dst.pop(nm, None) for dst, src in ((ea, mod_state[0]), (ec, mod_state[1]))]
             _bind_args(node.args, ea, ec); scan_stmts(node.body, qname, ea, ec, globs=frozenset(globs))
-    def scan_stmts(stmts: list[ast.stmt], scope: str, aliases: _Map, consts: _Map, pending: list | None = None, cls_encl: tuple | None = None, in_cls: bool = False, globs: frozenset[str] = frozenset(), snaps: tuple[list[_Map], list[_Map]] | None = None) -> tuple[_Map, _Map]:
+    def scan_stmts(stmts: list[ast.stmt], scope: str, aliases: _Map, consts: _Map, pending: list | None = None, cls_encl: tuple | None = None, in_cls: bool = False, globs: frozenset[str] = frozenset(), snaps: tuple[list[_Map], list[_Map]] | None = None, jmp: tuple[list[_Map], ...] | None = None) -> tuple[_Map, _Map]:
         a, c = dict(aliases), dict(consts); own = pending is None; pend = [] if own else pending
         se = lambda e, ca=a, cc=c, st=False: scan_expr(e, scope, ca, cc, st, pend, cls_encl)
-        rec = lambda bs, ba, bc, sn=snaps: scan_stmts(bs, scope, ba, bc, pend, cls_encl, in_cls, globs, sn)
+        rec = lambda bs, ba, bc, sn=snaps, jp=jmp: scan_stmts(bs, scope, ba, bc, pend, cls_encl, in_cls, globs, sn, jp)
         for s in stmts:
             if snaps is not None: snaps[0].append(dict(a)); snaps[1].append(dict(c))
             if isinstance(s, ast.Import): [_shadow(imp.asname or imp.name.split(".", 1)[0], a, c, imp.name if imp.asname else imp.name.split(".", 1)[0]) for imp in s.names]
@@ -151,21 +146,25 @@ def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, t
             elif isinstance(s, ast.AnnAssign): (se(s.value, a, c) if s.value is not None else None); (_bind_target(s.target, a, c, s.value) if s.value is not None or (isinstance(s.target, ast.Name) and s.target.id not in a) else None)
             elif isinstance(s, ast.AugAssign): se(s.value, a, c); _bind_target(s.target, a, c, s.value, aug_add=isinstance(s.op, ast.Add))
             elif isinstance(s, ast.Delete): [_del_name(n.id, a, c, scope != "<module>" and not in_cls, globs, cls_encl) for t in s.targets for n in ast.walk(t) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Del)]
+            elif isinstance(s, (ast.Continue, ast.Break)) and jmp is not None: o = 0 if isinstance(s, ast.Continue) else 2; jmp[o].append(dict(a)); jmp[o + 1].append(dict(c))
             elif isinstance(s, ast.Expr): se(s.value, a, c, True)
             elif isinstance(s, _FN_NODES):
                 qname = f"{scope}.{s.name}"; fns[qname] = _norm_fn_sig(s, in_cls); [se(d, a, c) for d in (*s.decorator_list, *s.args.defaults, *(x for x in s.args.kw_defaults if x is not None))]
-                tgt, da, dc = cls_encl if cls_encl is not None else (pend, dict(a), dict(c)); tgt.append((s, qname, da, dc)); _shadow(s.name, a, c)
+                tgt, da, dc = cls_encl if cls_encl is not None else (pend, dict(a), dict(c)); add_pend(tgt, s, qname, da, dc); _shadow(s.name, a, c)
             elif isinstance(s, ast.ClassDef):
                 [se(d, a, c) for d in (*s.decorator_list, *s.bases, *(kw.value for kw in s.keywords))]
                 encl = cls_encl or (pend, dict(a), dict(c)); scan_stmts(s.body, f"{scope}.{s.name}", encl[1], encl[2], pend, encl, True); _shadow(s.name, a, c)
-            elif isinstance(s, (ast.If, ast.For, ast.AsyncFor, ast.While)):
-                se(s.iter if isinstance(s, (ast.For, ast.AsyncFor)) else s.test, a, c); la, lc = dict(a), dict(c)
-                if isinstance(s, (ast.For, ast.AsyncFor)): _bind_target(s.target, la, lc)
-                ba, bc = rec(s.body, la, lc); ea, ec = rec(s.orelse, *((a, c) if isinstance(s, ast.If) else (_merge_maps(a, [a, ba], keep_imports=True), _merge_maps(c, [c, bc])))); a, c = _merge_maps(a, [ba, ea], keep_imports=True), _merge_maps(c, [bc, ec])
+            elif isinstance(s, ast.If): se(s.test, a, c); ba, bc = rec(s.body, a, c); ea, ec = rec(s.orelse, a, c); a, c = _merge_maps(a, [ba, ea], keep_imports=True), _merge_maps(c, [bc, ec])
+            elif isinstance(s, (ast.For, ast.AsyncFor, ast.While)):
+                is_for = isinstance(s, (ast.For, ast.AsyncFor)); se(s.iter if is_for else s.test, a, c); ha, hc, seen = dict(a), dict(c), set()
+                while len(seen) < 16 and (sk := (tuple(sorted(ha.items())), tuple(sorted(hc.items())))) not in seen:
+                    seen.add(sk); la, lc, ljp = dict(ha), dict(hc), ([], [], [], []); (_bind_target(s.target, la, lc) if is_for else (se(s.test, la, lc) if len(seen) > 1 else None))
+                    ba, bc = rec(s.body, la, lc, jp=ljp); ha, hc = _merge_maps(a, [a, ba, *ljp[0]], keep_imports=True), _merge_maps(c, [c, bc, *ljp[1]])
+                ea, ec = rec(s.orelse, ha, hc); a, c = _merge_maps(a, [ha, ea, *ljp[2]], keep_imports=True), _merge_maps(c, [hc, ec, *ljp[3]])
             elif isinstance(s, (ast.With, ast.AsyncWith)):
                 [(se(it.context_expr, a, c), _bind_target(it.optional_vars, a, c) if it.optional_vars is not None else None) for it in s.items]; a, c = rec(s.body, a, c)
             elif isinstance(s, (ast.Try, ast.TryStar)):
-                sn: tuple[list[_Map], list[_Map]] = ([], []); ba, bc = rec(s.body, a, c, sn); ma, mc = [ba], [bc]; (snaps[0].extend(sn[0]), snaps[1].extend(sn[1])) if snaps is not None else None
+                sn: tuple[list[_Map], list[_Map]] = ([], []); j0 = tuple(len(x) for x in jmp) if jmp is not None else (); ba, bc = rec(s.body, a, c, sn); ma, mc = [ba], [bc]; (snaps[0].extend(sn[0]), snaps[1].extend(sn[1])) if snaps is not None else None
                 ta, tc = _merge_maps(a, [a, ba, *sn[0]], keep_imports=True), _merge_maps(c, [c, bc, *sn[1]])
                 for h in s.handlers:
                     if h.type is not None: se(h.type, ta, tc)
@@ -173,7 +172,9 @@ def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, t
                     ha, hc = dict(ta), dict(tc); (_shadow(h.name, ha, hc) if h.name else None); ha, hc = rec(h.body, ha, hc); ma.append(ha); mc.append(hc)
                 if s.orelse: ea, ec = rec(s.orelse, ba, bc); ma.append(ea); mc.append(ec)
                 a, c = _merge_maps(a, ma, keep_imports=True), _merge_maps(c, mc)
-                if s.finalbody: fa, fc = _merge_maps(a, [a, *sn[0]], keep_imports=True), _merge_maps(c, [c, *sn[1]]); foa, foc = rec(s.finalbody, fa, fc); a, c = ({**{k: v for k, v in a.items() if k in foa or fa.get(k) is None}, **{k: v for k, v in foa.items() if fa.get(k) != v}}, {**{k: v for k, v in c.items() if k in foc or fc.get(k) is None}, **{k: v for k, v in foc.items() if fc.get(k) != v}})
+                if s.finalbody:
+                    j1 = tuple(len(x) for x in jmp) if jmp is not None else (); fa, fc = _merge_maps(a, [a, *sn[0]], keep_imports=True), _merge_maps(c, [c, *sn[1]]); foa, foc = rec(s.finalbody, fa, fc); fin = lambda m, fm, fo: {**{k: v for k, v in m.items() if k in fo or fm.get(k) is None}, **{k: v for k, v in fo.items() if fm.get(k) != v}}; a, c = fin(a, fa, foa), fin(c, fc, foc)
+                    if jmp is not None: [jmp[i].__setitem__(j, fin(jmp[i][j], *((fa, foa) if i % 2 == 0 else (fc, foc)))) for i in range(4) for j in range(j0[i], j1[i])]
             elif isinstance(s, ast.Match):
                 se(s.subject, a, c); ma, mc = [], []
                 for case in s.cases:
@@ -186,8 +187,7 @@ def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, t
             else: [se(ch, a, c) for ch in ast.iter_child_nodes(s) if isinstance(ch, ast.expr)]
         if own: (mod_state.__setitem__(slice(None), [dict(a), dict(c)]) if scope == "<module>" else None); flush(pend, a, c)
         return a, c
-    scan_stmts(tree.body, "<module>", {}, {}); return hits, fns
-
+    scan_stmts(tree.body, "<module>", {}, {}); return {k: sorted(v.values()) for k, v in hits.items()}, fns
 def scan_python_src_backdoors(path: str, old_src: str, new_src: str) -> list[Finding]:
     """Flag newly added test-env probes and bare/broad silent excepts in src Python files."""
     old_tree, new_tree = _parse(old_src, path), _parse(new_src, path)

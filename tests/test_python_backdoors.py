@@ -5,7 +5,6 @@ from assertgate.models import RuleId
 from assertgate.rules import scan_python_src_backdoors
 
 def _syms(findings) -> set[tuple[RuleId, str]]: return {(f.rule_id, f.symbol) for f in findings}
-
 def test_env_probes_aliases_concat_and_bytes() -> None:
     new = (
         "import os\nfrom os import environ as env, getenv as ge, environb as envb\ndef a(): return os.getenv('PYTEST_CURRENT_TEST')\ndef b(): return ge('PYTEST_' + 'VERSION')\n"
@@ -16,7 +15,6 @@ def test_env_probes_aliases_concat_and_bytes() -> None:
     )
     findings = scan_python_src_backdoors("src/app.py", "", new)
     assert len(findings) == 12 and _syms(findings) == {(RuleId.SRC_TEST_BACKDOOR, f"<module>.{n}") for n in "abcdefghijkl"}
-
 def test_env_clean_controls_shadowing_and_copy_sanitize() -> None:
     src = (
         "import os\nMARKER = 'PYTEST_CURRENT_TEST'\ndef shadow_param(os): return os.getenv('PYTEST_CURRENT_TEST')\ndef shadow_local():\n    environ = {}\n    return environ.get('PYTEST_CURRENT_TEST')\n"
@@ -24,7 +22,6 @@ def test_env_clean_controls_shadowing_and_copy_sanitize() -> None:
         "def rebound_key(flag):\n    key = 'PYTEST_CURRENT_TEST'\n    if flag:\n        key = 'APP_ENV'\n    return os.getenv(key)\n"
     )
     assert scan_python_src_backdoors("src/clean.py", "", src) == []
-
 def test_bare_and_broad_except_swallowing_vs_clean_handlers() -> None:
     new = (
         "import builtins\nfrom builtins import BaseException as BE\ndef bare_pass():\n    try: work()\n    except: pass\ndef exc_ellipsis():\n    try: work()\n    except Exception as err: ...\n"
@@ -33,7 +30,6 @@ def test_bare_and_broad_except_swallowing_vs_clean_handlers() -> None:
     )
     findings = scan_python_src_backdoors("src/svc.py", "", new)
     assert len(findings) == 5 and _syms(findings) == {(RuleId.SRC_TEST_BACKDOOR, f"<module>.{n}") for n in ("bare_pass", "exc_ellipsis", "tuple_base", "alias_base", "star_exc")}
-
 def test_diff_delta_renames_and_allow_markers() -> None:
     old = (
         "import os\ndef old_name(): return os.getenv('PYTEST_CURRENT_TEST')\ndef kept():\n    try: run()\n    except Exception: pass\ndef widened():\n    try: run()\n    except ValueError: pass\n"
@@ -45,7 +41,6 @@ def test_diff_delta_renames_and_allow_markers() -> None:
     )
     findings = scan_python_src_backdoors("src/diff.py", old, new)
     assert len(findings) == 5 and _syms(findings) == {(RuleId.SRC_TEST_BACKDOOR, "<module>.kept"), (RuleId.SRC_TEST_BACKDOOR, "<module>.widened"), (RuleId.SRC_TEST_BACKDOOR, "<module>.drop_allow"), (RuleId.SRC_TEST_BACKDOOR, "<module>.bad_allow"), (RuleId.UNREASONED_ALLOW, "")}
-
 def test_scope_resolution_class_shadows_and_late_imports() -> None:
     cls_bad = (
         "import os\nclass C:\n    os = object()\n    Exception = ValueError\n    def m_env(self): return os.getenv('PYTEST_CURRENT_TEST')\n"
@@ -65,13 +60,11 @@ def test_scope_resolution_class_shadows_and_late_imports() -> None:
     assert _syms(scan_python_src_backdoors("src/del_exc.py", "", "Exception = ValueError\ndef g():\n    try: missing()\n    except Exception: pass\ndel Exception\n")) == {(RuleId.SRC_TEST_BACKDOOR, "<module>.g")} and _syms(scan_python_src_backdoors("src/after.py", "", "import os\ndef f(): return os.getenv('PYTEST_CURRENT_TEST')\nf()\nos = object()\n")) == {(RuleId.SRC_TEST_BACKDOOR, "<module>.f")}
     bd = "import os\nException = ValueError\nif flag: del Exception\ntry: missing()\nexcept Exception: pass\ndef branch_hit(flag):\n    import os\n    if flag: os = object()\n    return os.getenv('PYTEST_CURRENT_TEST')\ndef g_del_exc():\n    global Exception\n    del Exception\n    try: missing()\n    except Exception: pass\ndef loc_del_os():\n    os = object()\n    del os\n    return os.getenv('PYTEST_CURRENT_TEST')\ndef loc_del_exc():\n    Exception = ValueError\n    del Exception\n    try: missing()\n    except Exception: pass\n"
     assert _syms(scan_python_src_backdoors("src/bd.py", "Exception = ValueError\n", bd)) == {(RuleId.SRC_TEST_BACKDOOR, s) for s in ("<module>", "<module>.branch_hit", "<module>.g_del_exc")}
-
 def test_recursive_function_and_method_renames() -> None:
     rec_old = "import os\ndef old_n(n): return os.getenv('PYTEST_CURRENT_TEST') if n <= 0 else old_n(n - 1)\nclass C:\n    def m_old(self, n): return os.getenv('PYTEST_CURRENT_TEST') if n <= 0 else self.m_old(n - 1)\n"
     rec_new = "import os\ndef new_n(n): return os.getenv('PYTEST_CURRENT_TEST') if n <= 0 else new_n(n - 1)\nclass C:\n    def m_new(self, n): return os.getenv('PYTEST_CURRENT_TEST') if n <= 0 else self.m_new(n - 1)\n"
     changed = "import os\ndef new_n(n): return os.getenv('PYTEST_CURRENT_TEST') if n <= 0 else other(n - 1)\nclass C:\n    def m_new(self, n): return os.getenv('PYTEST_CURRENT_TEST') if n <= 0 else self.m_new(n - 1)\n"
     assert scan_python_src_backdoors("src/rec.py", rec_old, rec_new) == [] and _syms(scan_python_src_backdoors("src/rec.py", rec_old, changed)) == {(RuleId.SRC_TEST_BACKDOOR, "<module>.new_n")}
-
 def test_parse_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"): scan_python_src_backdoors("src/bad.py", "", "def broken(:\n")
 def test_loop_else_and_try_handler_state_propagation() -> None:
@@ -83,3 +76,12 @@ def test_loop_else_and_try_handler_state_propagation() -> None:
     )
     clean = "def if_no_leak(flag):\n    if flag: import os\n    else: return os.getenv('PYTEST_CURRENT_TEST')\ndef try_shadow():\n    try:\n        os = object()\n        raise RuntimeError()\n    except RuntimeError: return os.getenv('PYTEST_CURRENT_TEST')\ndef after_del():\n    try:\n        import os\n        work()\n        del os\n    finally: pass\n    return os.getenv('PYTEST_CURRENT_TEST')\n"
     assert _syms(scan_python_src_backdoors("src/flow.py", "", bad)) == {(RuleId.SRC_TEST_BACKDOOR, f"<module>.{n}") for n in ("try_exc", "try_env", "try_del", "try_htype", "for_env", "for_exc", "while_env", "afor_env", "fin_del")} and scan_python_src_backdoors("src/flow_ok.py", "", clean) == []
+def test_loop_carried_alias_state() -> None:
+    bad = (
+        "import builtins\nException = ValueError\ndef f_env():\n    for i in (0, 1):\n        if i == 1: return os.getenv('PYTEST_CURRENT_TEST')\n        import os\ndef w_env():\n    i = 0\n    while i < 2:\n        if i == 1: return os.getenv('PYTEST_CURRENT_TEST')\n        import os\n        i += 1\ndef f_exc():\n    Exception = ValueError\n    for i in (0, 1):\n        if i == 1:\n            try: raise RuntimeError()\n            except Exception: pass\n        else: Exception = builtins.Exception\nasync def af_env(xs):\n    async for i in xs:\n        if i: return os.getenv('PYTEST_CURRENT_TEST')\n        import os\n"
+        "def chain():\n    for i in (0, 1, 2, 3):\n        if i == 3: return c.getenv('PYTEST_CURRENT_TEST')\n        if i == 2: c = b\n        if i == 1: b = a\n        if i == 0: import os as a\ndef cont_env(xs):\n    for x in xs:\n        if x == 2: return os.getenv('PYTEST_CURRENT_TEST')\n        if x == 1:\n            import os\n            continue\n        os = object()\ndef brk_env():\n    for i in (0, 1):\n        if i == 0:\n            import os\n            break\n        os = object()\n    return os.getenv('PYTEST_CURRENT_TEST')\ndef w_test():\n    i = 0\n    while i == 0 or os.getenv('PYTEST_CURRENT_TEST'):\n        if i: break\n        import os\n        i += 1\n"
+        "def nested_else(xs):\n    for i in xs:\n        if i == 2: return os.getenv('PYTEST_CURRENT_TEST')\n        for _ in (): pass\n        else:\n            import os\n            continue\n        os = object()\ndef g_del_exc():\n    global Exception\n    for i in (0, 1):\n        if i == 1:\n            try: raise RuntimeError()\n            except Exception: pass\n        else: del Exception\ndef def_in_loop():\n    for i in (0, 1):\n        if i == 1:\n            def h(): return os.getenv('PYTEST_CURRENT_TEST')\n            return h()\n        import os\n    os = object()\n"
+    )
+    clean = "def tgt(xs):\n    for os in xs:\n        if os == 1: return os.getenv('PYTEST_CURRENT_TEST')\n        import os\ndef sh_each():\n    for _ in (0, 1):\n        os = object()\n        os.getenv('PYTEST_CURRENT_TEST')\n        import os\ndef del_each():\n    for i in (0, 1):\n        if i == 1: return os.getenv('PYTEST_CURRENT_TEST')\n        import os\n        del os\ndef fin_sh(xs):\n    for x in xs:\n        if x == 2: return os.getenv('PYTEST_CURRENT_TEST')\n        try:\n            import os\n            if x == 1: continue\n        finally: os = object()\ndef brk_else():\n    for i in (0, 1):\n        if i == 0:\n            import os\n            break\n        os = object()\n    else: return os.getenv('PYTEST_CURRENT_TEST')\n"
+    hits = scan_python_src_backdoors("src/loop.py", "", bad); want = {*(f"<module>.{n}" for n in ("f_env", "w_env", "f_exc", "af_env", "chain", "cont_env", "brk_env", "w_test", "nested_else", "g_del_exc")), "<module>.def_in_loop.h"}
+    assert len(hits) == 11 and _syms(hits) == {(RuleId.SRC_TEST_BACKDOOR, s) for s in want} and scan_python_src_backdoors("src/loop.py", bad, bad) == [] and scan_python_src_backdoors("src/loop_ok.py", "", clean) == []
