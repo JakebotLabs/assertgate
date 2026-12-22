@@ -37,10 +37,8 @@ def test_sut_and_all_collaborators_mocking() -> None:
     assert _rules(scan_ts_theater("tests/order.test.ts", only_type)) == {RuleId.SUT_MOCKING}
     assert _rules(scan_ts_theater("tests/a.test.ts", short_stem)) == {RuleId.SUT_MOCKING}
     assert scan_ts_theater("tests/redis.test.ts", bare_pkg) == []
-    assert scan_ts_theater("tests/order.test.ts", "vi.mock(import('./db'));\n") == []
-    assert scan_ts_theater("tests/order.test.ts", "import { a } from './foo/db';\nimport { b } from './bar/db';\nvi.mock('./foo/db');\n") == []
-    assert "2/2" in scan_ts_theater("tests/order.test.ts", "import { a } from './foo/db';\nimport { b } from './bar/db';\nvi.mock('./foo/db');\nvi.mock('./bar/db');\n")[0].message
-    assert "1/1" in scan_ts_theater("tests/order.test.ts", "import { a } from './foo/db';\nvi.mock('./foo/db.js');\n")[0].message
+    assert scan_ts_theater("tests/order.test.ts", "vi.mock(import('./db'));\n") == [] and scan_ts_theater("tests/order.test.ts", "import { a } from './foo/db';\nimport { b } from './bar/db';\nvi.mock('./foo/db');\n") == []
+    assert "2/2" in scan_ts_theater("tests/order.test.ts", "import { a } from './foo/db';\nimport { b } from './bar/db';\nvi.mock('./foo/db');\nvi.mock('./bar/db');\n")[0].message and "1/1" in scan_ts_theater("tests/order.test.ts", "import { a } from './foo/db';\nvi.mock('./foo/db.js');\n")[0].message
 def test_nested_helpers_classes_node_test_sinon_each_and_tsx() -> None:
     dead = "test('dead', () => { function unused() { expect(1 + 1).toBe(2); } expect(m).toHaveBeenCalled(); });\n"
     dead_arrow = "test('da', () => {\n  const helper = () => expect(1 + 1).toBe(2)\n  expect(m).toHaveBeenCalled()\n});\n"
@@ -49,6 +47,9 @@ def test_nested_helpers_classes_node_test_sinon_each_and_tsx() -> None:
     cls_key = "test('ck', () => { const p = { class: 'btn' }; expect(p.class).toBe('btn'); });\n"
     assert all(_rules(scan_ts_theater("a.test.ts", s)) == {RuleId.MOCK_ONLY_THEATER} for s in (dead, dead_arrow, dead_cls))
     assert scan_ts_theater("a.test.ts", live) == [] and scan_ts_theater("a.test.ts", cls_key) == []
+    assert scan_ts_theater("a.test.ts", "test('ch', () => { class Check { run() { expect(1 + 1).toBe(2); } } new Check().run(); expect(m).toHaveBeenCalled(); });\n") == [] and scan_ts_theater("a.test.ts", "test('ct', () => { class C { constructor() { this.ok(); } ok() { expect(1 + 1).toBe(2); } } new C(); expect(m).toHaveBeenCalled(); });\n") == []
+    assert scan_ts_theater("a.test.ts", "test('st', () => { class C { static run() { expect(1 + 1).toBe(2); } } C.run(); expect(m).toHaveBeenCalled(); });\n") == [] and scan_ts_theater("a.test.ts", "test('ex', () => { class B { run() { expect(1 + 1).toBe(2); } } class S extends B {} new S().run(); expect(m).toHaveBeenCalled(); });\n") == []
+    assert _rules(scan_ts_theater("a.test.ts", "test('um', () => { class C { live() { expect(m).toHaveBeenCalled(); } dead() { expect(1 + 1).toBe(2); } } new C().live(); });\n")) == {RuleId.MOCK_ONLY_THEATER} and _rules(scan_ts_theater("a.test.ts", "test('oc', () => { class C { run() { expect(1 + 1).toBe(2); } } other.run(); expect(m).toHaveBeenCalled(); });\n")) == {RuleId.MOCK_ONLY_THEATER}
     assert _rules(scan_ts_theater("a.test.mjs", "test('n', { skip: false }, (t) => { assert.equal(fn.mock.calls.length, 1); });\n")) == {RuleId.MOCK_ONLY_THEATER}
     assert _rules(scan_ts_theater("a.test.mjs", "test('c', () => { assert.strictEqual(fn.mock.callCount(), 1); });\n")) == {RuleId.MOCK_ONLY_THEATER}
     assert scan_ts_theater("a.test.mjs", "test('n', { timeout: 100 }, (t) => { t.assert.strictEqual(add(1, 2), 3); });\n") == []
