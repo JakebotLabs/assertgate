@@ -139,7 +139,7 @@ def _hit_stats(link) -> tuple[Counter[str], int, Counter[str]]:
     while link is not None:
         link, seq, lo, hi = link
         for n in seq[lo:hi]:
-            if isinstance(n, (ast.stmt, ast.expr)) and not isinstance(getattr(n, "ctx", None), ast.Store) and not isinstance(n, ast.Pass) and not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)): d = ast.dump(n); cnt[d] += 1; tot += 1; chk.update((d,) if isinstance(n, (ast.Assert, ast.Raise, *_COMPOUND)) or any(isinstance(x, ast.Call) for x in ast.walk(n)) else ())
+            if isinstance(n, (ast.stmt, ast.expr)) and not isinstance(getattr(n, "ctx", None), ast.Store) and not isinstance(n, ast.Pass) and not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)): d = ast.dump(n); cnt[d] += 1; tot += 1; chk.update(() if _const_val(n)[0] or (isinstance(n, ast.Assign) and all(isinstance(t, ast.Name) for t in n.targets) and _const_val(n.value)[0]) else (d,))
     return cnt, tot, chk
 _moved = lambda o, n: bool(o[1] & (n[2] - o[2])) or (n[3] < o[3] and n[4] > o[4]) or (bool(o[5] - n[5]) and bool(n[2] - o[2]))
 def _exit_zero_hits(tree: ast.Module) -> dict[_ExitKey, list[_ExitHit]]:
