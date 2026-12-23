@@ -66,35 +66,24 @@ def test_exit_same_guard_relocation_and_clean_controls() -> None:
     assert {f.symbol for f in exit_f} == {"<module>.test_move", "<module>.test_call", "<module>.test_guard", "<module>.test_sib", "<module>.test_mod_chk", "<module>.test_rw_assert", "<module>.test_rw_assert_swap", "<module>.test_rw_raise", "<module>.test_rw_raise_swap", "<module>.test_rw_div", "<module>.test_rw_div_swap", "<module>.test_rw_sub_swap", "<module>.test_rw_attr_swap", "<module>.test_rw_undef_swap", "<module>.test_rw_asg_swap", "<module>.test_rw_del_swap", "<module>.test_rw_imp_swap", "<module>.test_rw_expr_div", "<module>.test_rw_call", "<module>.test_expr", "<module>.test_hard", "<module>.test_dup", "<module>"}
 def test_refactor_locals_parametrize_helpers_and_anti_bypass() -> None:
     old = (
-        "from cart import total\nfrom slug import make\n"
-        "def test_ok_loc():\n    assert total([10, 20]) == 30\n"
-        "def test_bad_mut():\n    assert total([10, 20]) == 30\n"
-        "def test_bad_val():\n    assert total([10, 20]) == 30\n"
-        "def test_param_ok():\n    assert make('A B') == 'a-b'\n"
-        "def test_param_rw():\n    assert make('A B') == 'a-b'\n"
-        "def test_param_drop():\n    assert make('A B') == 'a-b'\n"
-        "def test_hlp_ok():\n    assert 10 - 3 == 7\n"
-        "def test_hlp_dead():\n    assert 10 - 3 == 7\n"
+        "from cart import total\nfrom slug import make\ndef test_ok_loc():\n    assert total([10, 20]) == 30\ndef test_bad_mut():\n    assert total([10, 20]) == 30\ndef test_bad_val():\n    assert total([10, 20]) == 30\n"
+        "def test_param_ok():\n    assert make('A B') == 'a-b'\ndef test_param_rw():\n    assert make('A B') == 'a-b'\ndef test_param_drop():\n    assert make('A B') == 'a-b'\n"
+        "def test_hlp_ok():\n    assert 10 - 3 == 7\ndef test_hlp_dead():\n    assert 10 - 3 == 7\ndef test_hlp_attr(helper):\n    assert 10 - 3 == 7\ndef test_hlp_rebind():\n    assert 10 - 3 == 7\n"
+        "def test_hlp_redef():\n    assert 10 - 3 == 7\ndef test_hlp_lshadow():\n    assert 10 - 3 == 7\ndef test_hlp_nested_dead():\n    assert 10 - 3 == 7\ndef test_hlp_nested_live():\n    assert 10 - 3 == 7\n"
+        "def test_nested_mut(check):\n    assert check({'roles': ['u']}) is True\ndef test_get_mut(check):\n    assert check({'roles': ['u']}) is True\ndef test_alias_mut(check):\n    assert check({'roles': ['u']}) is True\ndef test_sub_alias_mut(check):\n    assert check({'roles': ['u']}) is True\n"
     )
     new = (
-        "import pytest\nfrom cart import total\nfrom slug import make\n"
-        "def test_ok_loc():\n    items = [10, 20]\n    assert total(items) == 30\n"
-        "def test_bad_mut():\n    items = [10, 20]\n    items.append(99)\n    assert total(items) == 30\n"
-        "def test_bad_val():\n    items = [10, 99]\n    assert total(items) == 30\n"
-        "@pytest.mark.parametrize('raw,exp', [('A B', 'a-b'), ('C_D', 'c-d')])\n"
-        "def test_param_ok(raw, exp):\n    assert make(raw) == exp\n"
-        "@pytest.mark.parametrize('raw,exp', [('A B', 'wrong'), ('C_D', 'c-d')])\n"
-        "def test_param_rw(raw, exp):\n    assert make(raw) == exp\n"
-        "@pytest.mark.parametrize('raw,exp', [('C_D', 'c-d')])\n"
-        "def test_param_drop(raw, exp):\n    assert make(raw) == exp\n"
-        "def test_hlp_ok():\n    def check():\n        assert 10 - 3 == 7\n    check()\n"
-        "def test_hlp_dead():\n    def dead():\n        assert 10 - 3 == 7\n"
+        "import pytest\nfrom cart import total\nfrom slug import make\ndef test_ok_loc():\n    items = [10, 20]\n    assert total(items) == 30\ndef test_bad_mut():\n    items = [10, 20]\n    items.append(99)\n    assert total(items) == 30\ndef test_bad_val():\n    items = [10, 99]\n    assert total(items) == 30\n"
+        "@pytest.mark.parametrize('raw,exp', [('A B', 'a-b'), ('C_D', 'c-d')])\ndef test_param_ok(raw, exp):\n    assert make(raw) == exp\n@pytest.mark.parametrize('raw,exp', [('A B', 'wrong'), ('C_D', 'c-d')])\ndef test_param_rw(raw, exp):\n    assert make(raw) == exp\n@pytest.mark.parametrize('raw,exp', [('C_D', 'c-d')])\ndef test_param_drop(raw, exp):\n    assert make(raw) == exp\n"
+        "def test_hlp_ok():\n    def check():\n        assert 10 - 3 == 7\n    check()\ndef test_hlp_dead():\n    def dead():\n        assert 10 - 3 == 7\ndef test_hlp_attr(helper):\n    def check():\n        assert 10 - 3 == 7\n    helper.check()\ndef test_hlp_rebind():\n    def check():\n        assert 10 - 3 == 7\n    check = lambda: None\n    check()\n"
+        "def test_hlp_redef():\n    def check():\n        assert 10 - 3 == 7\n    def check():\n        pass\n    check()\ndef test_hlp_lshadow():\n    def check():\n        assert 10 - 3 == 7\n    (lambda check: check())(lambda: None)\ndef test_hlp_nested_dead():\n    def check():\n        assert 10 - 3 == 7\n    def dead():\n        check()\ndef test_hlp_nested_live():\n    def check():\n        assert 10 - 3 == 7\n    def run():\n        check()\n    run()\n"
+        "def test_nested_mut(check):\n    payload = {'roles': ['u']}\n    payload['roles'].clear()\n    assert check(payload) is True\ndef test_get_mut(check):\n    payload = {'roles': ['u']}\n    payload.get('roles').clear()\n    assert check(payload) is True\ndef test_alias_mut(check):\n    payload = {'roles': ['u']}\n    alias = payload\n    alias['roles'].clear()\n    assert check(payload) is True\ndef test_sub_alias_mut(check):\n    payload = {'roles': ['u']}\n    roles = payload['roles']\n    roles.clear()\n    assert check(payload) is True\n"
     )
-    findings = scan_python_tampering("tests/test_ref.py", old, new)
-    assert {(f.rule_id, f.symbol) for f in findings} == {
-        (RuleId.ASSERTION_DELETED, "test_bad_mut"), (RuleId.ASSERTION_DELETED, "test_bad_val"),
-        (RuleId.ASSERTION_WEAKENED, "test_param_rw"), (RuleId.ASSERTION_DELETED, "test_param_drop"),
-        (RuleId.ASSERTION_DELETED, "test_hlp_dead"),
+    assert {(f.rule_id, f.symbol) for f in scan_python_tampering("tests/test_ref.py", old, new)} == {
+        (RuleId.ASSERTION_DELETED, "test_bad_mut"), (RuleId.ASSERTION_DELETED, "test_bad_val"), (RuleId.ASSERTION_WEAKENED, "test_param_rw"), (RuleId.ASSERTION_DELETED, "test_param_drop"),
+        (RuleId.ASSERTION_DELETED, "test_hlp_dead"), (RuleId.ASSERTION_DELETED, "test_hlp_attr"), (RuleId.ASSERTION_DELETED, "test_hlp_rebind"), (RuleId.ASSERTION_DELETED, "test_hlp_redef"),
+        (RuleId.ASSERTION_DELETED, "test_hlp_lshadow"), (RuleId.ASSERTION_DELETED, "test_hlp_nested_dead"), (RuleId.ASSERTION_DELETED, "test_nested_mut"), (RuleId.ASSERTION_DELETED, "test_get_mut"),
+        (RuleId.ASSERTION_DELETED, "test_alias_mut"), (RuleId.ASSERTION_DELETED, "test_sub_alias_mut"),
     }
 def test_parse_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"): scan_python_tampering("tests/bad.py", "", "def test_x(:\n")

@@ -74,34 +74,25 @@ def test_exit_zero_aliases_relocation_shadowing_and_renames() -> None:
     }
 def test_const_extraction_and_resolves_anti_bypass() -> None:
     old = (
-        "test('okC', () => { expect(sum([1, 2])).toBe(3); });\n"
-        "test('mutC', () => { expect(sum([1, 2])).toBe(3); });\n"
-        "test('badC', () => { expect(sum([1, 2])).toBe(3); });\n"
-        "test('shdC', () => { expect(sum([1, 2])).toBe(3); });\n"
-        "test('okRes', async () => { expect(await getUser(1)).toEqual({ id: 1 }); });\n"
-        "test('okRev', async () => { await expect(getUser(1)).resolves.toEqual({ id: 1 }); });\n"
-        "test('noOuter', async () => { expect(await getUser(1)).toEqual({ id: 1 }); });\n"
-        "test('noInner', async () => { expect(await getUser(1)).toEqual({ id: 1 }); });\n"
-        "test('negRes', async () => { expect(await getUser(1)).toEqual({ id: 1 }); });\n"
-        "test('rwRes', async () => { expect(await getUser(1)).toEqual({ id: 1 }); });\n"
-        "test('prec', async () => { expect(await a + b).toEqual(3); });\n"
+        "test('okC', () => { expect(sum([1, 2])).toBe(3); });\ntest('mutC', () => { expect(sum([1, 2])).toBe(3); });\ntest('badC', () => { expect(sum([1, 2])).toBe(3); });\ntest('shdC', () => { expect(sum([1, 2])).toBe(3); });\n"
+        "test('okRes', async () => { expect(await getUser(1)).toEqual({ id: 1 }); });\ntest('okRev', async () => { await expect(getUser(1)).resolves.toEqual({ id: 1 }); });\ntest('noOuter', async () => { expect(await getUser(1)).toEqual({ id: 1 }); });\n"
+        "test('noInner', async () => { expect(await getUser(1)).toEqual({ id: 1 }); });\ntest('negRes', async () => { expect(await getUser(1)).toEqual({ id: 1 }); });\ntest('rwRes', async () => { expect(await getUser(1)).toEqual({ id: 1 }); });\n"
+        "test('prec', async () => { expect(await a + b).toEqual(3); });\ntest('aliasMut', () => { expect(check({ roles: ['u'] })).toBe(true); });\ntest('alias2Mut', () => { expect(check({ roles: ['u'] })).toBe(true); });\n"
+        "test('destrMut', () => { expect(check({ roles: ['u'] })).toBe(true); });\ntest('memMut', () => { expect(check({ roles: ['u'] })).toBe(true); });\ntest('delMut', () => { expect(check({ roles: ['u'] })).toBe(true); });\n"
+        "test('nnMut', () => { expect(check({ roles: ['u'] })).toBe(true); });\ntest('forMut', () => { expect(check({ roles: ['u'] })).toBe(true); });\ntest('aliasOk', () => { expect(getUser(1)).toEqual({ id: 1 }); });\n"
     )
     new = (
-        "test('okC', () => { const xs = [1, 2]; expect(sum(xs)).toBe(3); });\n"
-        "test('mutC', () => { const xs = [1, 2]; xs.push(3); expect(sum(xs)).toBe(3); });\n"
-        "test('badC', () => { const xs = [1, 9]; expect(sum(xs)).toBe(3); });\n"
-        "test('shdC', () => { const xs = [1, 2]; { const xs = [9, 9]; expect(sum(xs)).toBe(3); } });\n"
-        "test('okRes', async () => { await expect(getUser(1)).resolves.toEqual({ id: 1 }); });\n"
-        "test('okRev', async () => { expect(await getUser(1)).toEqual({ id: 1 }); });\n"
-        "test('noOuter', async () => { expect(getUser(1)).resolves.toEqual({ id: 1 }); });\n"
-        "test('noInner', async () => { expect(getUser(1)).toEqual({ id: 1 }); });\n"
-        "test('negRes', async () => { await expect(getUser(1)).resolves.not.toEqual({ id: 1 }); });\n"
-        "test('rwRes', async () => { await expect(getUser(1)).resolves.toEqual({ id: 2 }); });\n"
-        "test('prec', async () => { await expect(a + b).resolves.toEqual(3); });\n"
+        "test('okC', () => { const xs = [1, 2]; expect(sum(xs)).toBe(3); });\ntest('mutC', () => { const xs = [1, 2]; xs.push(3); expect(sum(xs)).toBe(3); });\ntest('badC', () => { const xs = [1, 9]; expect(sum(xs)).toBe(3); });\n"
+        "test('shdC', () => { const xs = [1, 2]; { const xs = [9, 9]; expect(sum(xs)).toBe(3); } });\ntest('okRes', async () => { await expect(getUser(1)).resolves.toEqual({ id: 1 }); });\ntest('okRev', async () => { expect(await getUser(1)).toEqual({ id: 1 }); });\n"
+        "test('noOuter', async () => { expect(getUser(1)).resolves.toEqual({ id: 1 }); });\ntest('noInner', async () => { expect(getUser(1)).toEqual({ id: 1 }); });\ntest('negRes', async () => { await expect(getUser(1)).resolves.not.toEqual({ id: 1 }); });\n"
+        "test('rwRes', async () => { await expect(getUser(1)).resolves.toEqual({ id: 2 }); });\ntest('prec', async () => { await expect(a + b).resolves.toEqual(3); });\n"
+        "test('aliasMut', () => { const payload = { roles: ['u'] }; const alias = payload; alias.roles.pop(); expect(check(payload)).toBe(true); });\ntest('alias2Mut', () => { const payload = { roles: ['u'] }; const a = payload; const b = a; b.roles.push('x'); expect(check(payload)).toBe(true); });\n"
+        "test('destrMut', () => { const payload = { roles: ['u'] }; const { roles } = payload; roles.pop(); expect(check(payload)).toBe(true); });\ntest('memMut', () => { const payload = { roles: ['u'] }; const roles = payload.roles; roles.pop(); expect(check(payload)).toBe(true); });\n"
+        "test('delMut', () => { const payload = { roles: ['u'] }; const alias = payload; delete alias.roles; expect(check(payload)).toBe(true); });\ntest('nnMut', () => { const payload = { roles: ['u'] }; payload!.roles.pop(); expect(check(payload)).toBe(true); });\n"
+        "test('forMut', () => { const payload = { roles: ['u'] }; const alias = payload; for (const r of alias.roles) { r.pop(); } expect(check(payload)).toBe(true); });\ntest('aliasOk', () => { const payload = { id: 1 }; const alias = payload; expect(getUser(1)).toEqual(alias); });\n"
     )
     assert _pairs(scan_ts_tampering("tests/ref.test.ts", old, new)) == {
-        (RuleId.ASSERTION_DELETED, "mutC"), (RuleId.ASSERTION_DELETED, "badC"), (RuleId.ASSERTION_DELETED, "shdC"),
-        (RuleId.ASSERTION_WEAKENED, "noOuter"), (RuleId.ASSERTION_WEAKENED, "noInner"),
-        (RuleId.ASSERTION_WEAKENED, "negRes"), (RuleId.ASSERTION_WEAKENED, "rwRes"),
-        (RuleId.ASSERTION_DELETED, "prec"),
+        (RuleId.ASSERTION_DELETED, "mutC"), (RuleId.ASSERTION_DELETED, "badC"), (RuleId.ASSERTION_DELETED, "shdC"), (RuleId.ASSERTION_WEAKENED, "noOuter"), (RuleId.ASSERTION_WEAKENED, "noInner"),
+        (RuleId.ASSERTION_WEAKENED, "negRes"), (RuleId.ASSERTION_WEAKENED, "rwRes"), (RuleId.ASSERTION_DELETED, "prec"), (RuleId.ASSERTION_DELETED, "aliasMut"), (RuleId.ASSERTION_DELETED, "alias2Mut"),
+        (RuleId.ASSERTION_DELETED, "destrMut"), (RuleId.ASSERTION_DELETED, "memMut"), (RuleId.ASSERTION_DELETED, "delMut"), (RuleId.ASSERTION_DELETED, "nnMut"), (RuleId.ASSERTION_DELETED, "forMut"),
     }

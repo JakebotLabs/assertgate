@@ -72,16 +72,36 @@ def _dead_spans(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: boo
             if toks[k].kind == "id" and _is_bare(toks, k) and k + 1 < be and toks[k + 1].val == "(" and toks[k].val not in live and any(nm == toks[k].val for _, _, nm in decls): live.add(toks[k].val); changed = True
             k += 1
     return [(s, e) for s, e, nm in decls if nm not in live]
+def _skip_type(toks: list[Tok], pos: int, be: int, m: dict[int, int], is_ts: bool, stops: tuple[str, ...]) -> int:
+    q = pos + (is_ts and pos < be and toks[pos].val == ":")
+    while is_ts and q > pos and q < be and toks[q].val not in stops: q = _step(toks, q, m, is_ts)
+    return q
+def _stmt_rhs_end(toks: list[Tok], start: int, be: int, m: dict[int, int], is_ts: bool) -> int:
+    r = start
+    while r < be and toks[r].val not in (";", ",", ")") and not (r > start and toks[r].line > toks[r - 1].line and toks[r - 1].val not in (",", "(", "[", "{", ".", "?.", "=>") and toks[r].val not in (".", "?.")): r = _step(toks, r, m, is_ts)
+    return r
+def _pattern_ids(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool) -> list[str]:
+    if s >= e: return []
+    if toks[s].kind == "id": return [toks[s].val]
+    return [nm for ea, eb in (_arg_bounds(toks, s, m[s], m, is_ts) if toks[s].val in ("{", "[") and s in m and m[s] < e else ()) for st in (ea + (ea < eb and toks[ea].val == "..."),) if st < eb for nm in ((_pattern_ids(toks, st + 2, eb, m, is_ts) if st + 1 < eb and toks[st + 1].val == ":" else ([toks[st].val] if toks[st].kind == "id" else [])) if toks[s].val == "{" else _pattern_ids(toks, st, eb, m, is_ts))]
+_rhs_ids = lambda rhs: {x.val for i, x in enumerate(rhs) if x.kind == "id" and _is_bare(rhs, i) and not (i + 1 < len(rhs) and rhs[i + 1].val == ":" and (i == 0 or rhs[i - 1].val in ("{", ","))) and not (i > 0 and rhs[i - 1].val in ("as", "satisfies"))}
 def _collect_mutated_ids(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool) -> set[str]:
-    bad: set[str] = set(); const_cnt: Counter[str] = Counter(); i = bs
+    bad: set[str] = set(); const_cnt: Counter[str] = Counter(); edges: dict[str, set[str]] = {}; i = bs
     while i < be:
-        t = toks[i]
-        if t.kind == "id" and _is_bare(toks, i):
-            is_const_decl = i > bs and toks[i - 1].kind == "id" and toks[i - 1].val == "const" and _is_bare(toks, i - 1)
-            if is_const_decl: const_cnt[t.val] += 1
-            if (i > bs and toks[i - 1].val in ("++", "--")) or (not is_const_decl and i + 1 < be and toks[i + 1].val in _INC_ASSIGN_OPS): bad.add(t.val)
+        t = toks[i]; prev_decl = i > bs and toks[i - 1].kind == "id" and toks[i - 1].val in ("const", "let", "var") and _is_bare(toks, i - 1)
+        if t.val in ("{", "[") and i in m and m[i] < be and prev_decl:
+            q = _skip_type(toks, m[i] + 1, be, m, is_ts, ("=", ";", ",", "of"))
+            if q + 1 < be and toks[q].val in ("=", "of"):
+                rids = _rhs_ids(toks[q + 1 : _stmt_rhs_end(toks, q + 1, be, m, is_ts)])
+                for nm in _pattern_ids(toks, i, m[i] + 1, m, is_ts): edges.setdefault(nm, set()).update(rids); const_cnt[nm] += int(toks[i - 1].val == "const" and toks[q].val == "=")
+        elif t.kind == "id" and _is_bare(toks, i):
+            is_cd = prev_decl and toks[i - 1].val == "const"; const_cnt[t.val] += int(is_cd)
+            if (i > bs and (toks[i - 1].val in ("++", "--") or (toks[i - 1].kind == "id" and toks[i - 1].val == "delete" and _is_bare(toks, i - 1)))) or (not is_cd and i + 1 < be and toks[i + 1].val in _INC_ASSIGN_OPS): bad.add(t.val)
+            q = _skip_type(toks, i + 1, be, m, is_ts, ("=", ";", ",", "of"))
+            if q + 1 < be and toks[q].val in ("=", "of") and (q == i + 1 or prev_decl): edges.setdefault(t.val, set()).update(_rhs_ids(toks[q + 1 : _stmt_rhs_end(toks, q + 1, be, m, is_ts)]))
             j = i + 1
             while j < be:
+                if toks[j].val == "!" and is_ts: j += 1; continue
                 if toks[j].val in (".", "?.") and j + 1 < be and toks[j + 1].kind == "id":
                     if toks[j + 1].val in _MUT_TS_METHODS and j + 2 < be and toks[j + 2].val == "(": bad.add(t.val); break
                     j += 2; continue
@@ -89,7 +109,8 @@ def _collect_mutated_ids(toks: list[Tok], bs: int, be: int, m: dict[int, int], i
                 break
             if j > i + 1 and j < be and toks[j].val in _INC_ASSIGN_OPS: bad.add(t.val)
         i += 1
-    bad.update(nm for nm, cnt in const_cnt.items() if cnt > 1)
+    bad.update(nm for nm, cnt in const_cnt.items() if cnt > 1); queue = list(bad)
+    while queue: [(bad.add(s), queue.append(s)) for s in edges.get(queue.pop(), ()) if s not in bad]
     return bad
 def _is_simple_await_operand(toks: list[Tok]) -> bool:
     if not toks: return False
@@ -117,11 +138,9 @@ def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: b
         if hit := next((e for s, e in dead if s <= i < e), None): i = hit; continue
         t = toks[i]
         if t.kind == "id" and t.val == "const" and depth == 0 and _is_bare(toks, i) and i + 1 < be and toks[i + 1].kind == "id":
-            nm, q = toks[i + 1].val, i + 2 + (is_ts and i + 2 < be and toks[i + 2].val == ":")
-            while is_ts and q > i + 2 and q < be and toks[q].val not in ("=", ";", ","): q = _step(toks, q, m, is_ts)
+            nm, q = toks[i + 1].val, _skip_type(toks, i + 2, be, m, is_ts, ("=", ";", ","))
             if q + 1 < be and toks[q].val == "=" and nm not in mutated:
-                re_ = q + 1
-                while re_ < be and toks[re_].val not in (";", ",") and not (re_ > q + 1 and toks[re_].line > toks[re_ - 1].line and toks[re_ - 1].val not in (",", "(", "[", "{", ".", "?.", "=>") and toks[re_].val not in (".", "?.")): re_ = _step(toks, re_, m, is_ts)
+                re_ = _stmt_rhs_end(toks, q + 1, be, m, is_ts)
                 rhs = toks[q + 1 : re_]
                 if rhs and (re_ >= be or toks[re_].val != ",") and _extract_cb(toks, q + 1, re_, m, is_ts, True) is None and not any(x.val == nm or x.val in ("expect", "assert", "sinon") for x in rhs if x.kind == "id"):
                     local_env[nm] = rhs
