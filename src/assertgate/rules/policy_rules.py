@@ -4,11 +4,11 @@ import ast, hashlib, io, json, posixpath, re, tokenize
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from assertgate.models import CloudPolicyBundle, DiffFile, Finding, RuleId, Severity
-from assertgate.rules.ts_js_lexer import Tok, _SRC_EXT_RE, skip_generic, tokenize_ts
+from assertgate.rules.ts_js_lexer import Tok, _SRC_EXT_RE, _paren_kw, skip_generic, tokenize_ts
 _PY_EXT_RE, _HEX64_RE, _GLOB_META = re.compile(r"\.pyi?$", re.I), re.compile(r"[0-9a-f]{64}"), frozenset("*?[")
 _PY_SKIP_TOK = frozenset({tokenize.COMMENT, tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING, tokenize.ENDMARKER})
 _NL_SAFE_PREV, _NL_SAFE_NEXT, _NL_UNSAFE_OP, _NL_UNSAFE_NEXT_OP = frozenset("([{;,?:"), frozenset(")]};,"), frozenset({"++", "--", "=>", "...", ">", ">>", ">>>"}), frozenset({"++", "--", "=>", "...", "!", "~"})
-_NL_RESTRICTED_KW, _NL_NON_END_KW, _NL_CONT_KW = frozenset({"return", "throw", "break", "continue", "yield", "async", "type", "debugger"}), frozenset({"const", "var", "function", "class", "export", "default", "import", "if", "else", "for", "while", "do", "switch", "case", "try", "catch", "finally", "with", "new", "typeof", "void", "delete", "in", "instanceof", "extends", "enum"}), frozenset({"in", "instanceof", "extends"})
+_NL_RESTRICTED_KW, _NL_NON_END_KW, _NL_CONT_KW, _NL_BLK_KW, _NL_LET_BAD_NEXT, _NL_LET_BAD_PREV = frozenset({"return", "throw", "break", "continue", "yield", "async", "type", "debugger"}), frozenset({"const", "var", "function", "class", "export", "default", "import", "if", "else", "for", "while", "do", "switch", "case", "try", "catch", "finally", "with", "new", "typeof", "void", "delete", "in", "instanceof", "extends", "enum", "super"}), frozenset({"in", "instanceof", "extends"}), frozenset({"if", "while", "for", "with"}), frozenset({"const", "var", "function", "class", "export", "default", "import", "if", "else", "for", "while", "do", "switch", "case", "try", "catch", "finally", "with", "new", "typeof", "void", "delete", "in", "instanceof", "extends", "enum", "super", "return", "throw", "break", "continue", "debugger", "this", "true", "false", "null"}), frozenset({"const", "var", "function", "class", "default", "import", "if", "else", "for", "while", "do", "switch", "case", "try", "catch", "finally", "with", "new", "typeof", "void", "delete", "in", "instanceof", "extends", "enum", "super", "return", "throw", "break", "continue", "yield", "async", "type", "debugger", "await", "of", "let"})
 _TS_DIRECTIVE_RE = re.compile(r"(?<![A-Za-z0-9._%+-])(?:@(?:(?:vitest|jest)-[a-z][\w-]*|ts-(?:check|nocheck|ignore|expect-error)|jsx(?:Frag|ImportSource|Runtime)?|flow|vite-ignore)|[@#]__(?:PURE|NO_SIDE_EFFECTS)__)\b|\b(?:(?:eslint-(?:env|disable|enable)(?:-(?:next-)?line)?|biome-ignore|oxlint-(?:disable|enable)|tslint:(?:disable|enable)|(?:c8|v8)\s+ignore|istanbul\s+(?:ignore|next)|node:coverage\s+(?:disable|enable)|(?:assertgate|theater)\s*:\s*(?:allow|ignore|disable))\b|source(?:Mapping)?URL\s*=|webpack(?:Ignore|ChunkName|Prefetch|Preload|Include|Exclude|Mode|Exports)\s*:)", re.I)
 _PY_DIR_RE = re.compile(r"(?:(?:assertgate|theater)\s*:\s*(?:allow|ignore|disable)|type\s*:\s*ignore|(?:flake8|ruff)\s*:\s*noqa|pylint\s*:\s*(?:disable|enable|skip-file)|nosec|nosemgrep)\b|(?:pragma|(?:based)?pyright|mypy)\s*:\s*\S|coding[:=]\s*[-\w.]+|(?:^#|\s#)\s*noqa\b", re.I)
 _TS_TRIPLE_RE, _C_EXT_RE, _SL_EXT_RE = re.compile(r"^\s*<\s*(?:reference|amd-(?:module|dependency))\b", re.I), re.compile(r"\.(?:go|rs|c|h|cc|cpp|cxx|hpp|java|kt|kts|cs|swift|scala|dart|zig|css|scss|less|proto|jsonc)$", re.I), re.compile(r"\.(?:sql|lua|hs)$", re.I)
@@ -100,31 +100,31 @@ def _py_seq(text: str) -> list[tuple[int | str, str | int]] | None:
         try: return _lex("".join(f"{seen[w]}if 1:\n" for w in sorted(seen)) + src, len(seen))
         except (tokenize.TokenError, IndentationError): return None
     except tokenize.TokenError: return None
-def _needs_nl(prev: Tok, tok: Tok, prev2: Tok | None = None, in_cls: bool = False, in_mod: bool = False) -> bool:
+def _needs_nl(prev: Tok, tok: Tok, prev2: Tok | None = None, in_cls: bool = False, in_mod: bool = False, let_ok: bool = False, in_for: bool = False) -> bool:
     if tok.line <= prev.line + prev.val.count("\n") or (prev.kind in ("punc", "op") and prev.val in _NL_SAFE_PREV) or (tok.kind == "punc" and tok.val in _NL_SAFE_NEXT) or (prev.kind == "op" and prev.val not in _NL_UNSAFE_OP): return False
     is_kw = prev.kind == "id" and (prev2 is None or prev2.val not in (".", "?.", "#"))
     if is_kw and prev.val in _NL_RESTRICTED_KW: return True
-    if (not in_cls and ((is_kw and prev.val in _NL_NON_END_KW) or (tok.kind == "id" and (tok.val in _NL_CONT_KW or (prev.val == "}" and tok.val in ("else", "catch", "finally")))))) or (in_mod and ((tok.kind == "id" and tok.val in ("from", "as")) or (prev.kind == "id" and ((prev.val == "from" and tok.kind == "str") or prev.val == "as")))): return False
+    if (is_kw and prev.val == "let" and let_ok and ((tok.kind == "id" and tok.val not in _NL_LET_BAD_NEXT) or (tok.kind == "punc" and tok.val in ("{", "[")))) or (in_for and ((tok.kind == "id" and tok.val == "of") or (is_kw and prev.val == "of" and (tok.kind != "op" or tok.val not in _NL_UNSAFE_NEXT_OP)))) or (not in_cls and ((is_kw and prev.val in _NL_NON_END_KW) or (tok.kind == "id" and (tok.val in _NL_CONT_KW or (prev.val == "}" and tok.val in ("else", "catch", "finally")))))) or (in_mod and ((tok.kind == "id" and tok.val in ("from", "as")) or (prev.kind == "id" and ((prev.val == "from" and tok.kind == "str") or prev.val == "as")))): return False
     return not ((tok.kind == "op" and tok.val not in _NL_UNSAFE_NEXT_OP) or (tok.kind == "punc" and (tok.val == ":" or (tok.val == "." and prev.kind != "num"))))
 def _ts_norm(source: str) -> list[tuple[object, ...]]:
     toks, comments = tokenize_ts(source.replace("\r\n", "\n").replace("\r", "\n"))
     dirs = [(cm.pos, cm.line, cm.end_line, tuple(norm)) for cm in comments if (norm := [s for raw in cm.text.splitlines() if (s := raw.lstrip(" \t*").rstrip())]) and ((cm.text.startswith("/") and _TS_TRIPLE_RE.match(cm.text[1:])) or _TS_DIRECTIVE_RE.search("\n".join(norm)))]
-    out, ti, di, prev, prev2, cls_wait, braces, pd, bd, gen_end, in_mod = [], 0, 0, None, None, [], [], 0, 0, 0, False
+    out, ti, di, prev, prev2, cls_wait, braces, pd, bd, gen_end, in_mod, p_stack, ckw, sw_td, p_sw, p2_sw = [], 0, 0, None, None, [], [], 0, 0, 0, False, [], "", -1, False, False
     while ti < len(toks) or di < len(dirs):
         if di < len(dirs) and (ti >= len(toks) or dirs[di][0] < toks[ti].pos):
             _, cl, ce, dlines = dirs[di]; di += 1; out.append(("dir", dlines, prev is not None and cl == prev.line + prev.val.count("\n"), min(toks[ti].line - ce, 2) if ti < len(toks) else -1))
         else:
-            idx, tok = ti, toks[ti]; ti += 1; is_p, kw_ok = tok.kind == "punc", prev is None or prev.val not in (".", "?.", "#"); in_mod = False if prev is not None and prev.val == "}" and tok.val != "from" else in_mod
-            (out.append(("nl", "")) if prev is not None and _needs_nl(prev, tok, prev2, bool(braces and braces[-1]), in_mod) else None)
+            idx, tok = ti, toks[ti]; ti += 1; is_p, kw_ok, in_cls, cur_sw = tok.kind == "punc", prev is None or prev.val not in (".", "?.", "#"), bool(braces and braces[-1]), False; in_mod, in_for = (False if prev is not None and prev.val == "}" and tok.val != "from" else in_mod), bool(p_stack and p_stack[-1] == ("for", bd, len(braces))); let_ok = not in_cls and (prev2 is None or prev2.kind in ("num", "str", "tpl", "regex", "jsx") or (prev2.kind == "punc" and (prev2.val in (";", "{", "}", "]") or (prev2.val == "(" and in_for) or (prev2.val == ")" and ckw not in _NL_BLK_KW) or (prev2.val == ":" and p2_sw))) or (prev2.kind == "id" and prev2.val not in _NL_LET_BAD_PREV))
+            (out.append(("nl", "")) if prev is not None and _needs_nl(prev, tok, prev2, in_cls, in_mod, let_ok, in_for) else None)
             in_mod = False if (is_p and tok.val == ";") or (tok.kind == "str" and prev is not None and prev.val in ("import", "from")) else (True if tok.kind == "id" and kw_ok and ((tok.val == "import" and ti < len(toks) and toks[ti].val not in ("(", ".")) or (tok.val == "export" and ti < len(toks) and toks[ti].val in ("{", "*"))) else in_mod)
             if tok.kind == "id" and kw_ok and ((tok.val == "class" and ti < len(toks) and (toks[ti].kind == "id" or toks[ti].val in ("{", "extends", "implements", "<"))) or (tok.val == "interface" and ti < len(toks) and toks[ti].kind == "id")): cls_wait.append((pd, bd))
             elif idx >= gen_end:
                 if tok.kind == "op" and tok.val == "<" and cls_wait and cls_wait[-1] == (pd, bd): gen_end = skip_generic(toks, idx)
-                elif is_p and tok.val in "([])": pd, bd = max(0, pd + (tok.val == "(") - (tok.val == ")")), max(0, bd + (tok.val == "[") - (tok.val == "]"))
-                elif is_p and tok.val == "{": braces.append(bool(cls_wait and cls_wait[-1] == (pd, bd) and cls_wait.pop() is not None))
-                elif is_p and (tok.val == "}" and braces): braces.pop()
-                elif is_p and tok.val == ";" and cls_wait and cls_wait[-1] == (pd, bd): cls_wait.pop()
-            out.append((tok.kind, tok.val)); prev2, prev = prev, tok
+                elif (tok.kind == "id" and kw_ok and not in_cls and tok.val in ("case", "default")) or (sw_td >= 0 and ((tok.kind == "op" and tok.val == "?") or (is_p and tok.val == ":"))): cur_sw, sw_td = (False, 0) if tok.kind == "id" else ((False, sw_td + 1) if tok.val == "?" else ((True, -1) if sw_td == 0 else (False, sw_td - 1)))
+                elif is_p and tok.val in "([])": p_stack.append(("" if prev2 and prev2.val == "#" else _paren_kw(toks[max(0, idx - 3) : idx]), bd, len(braces))) if tok.val == "(" else ((ckw := p_stack.pop()[0]) if tok.val == ")" and p_stack else None); pd, bd = max(0, pd + (tok.val == "(") - (tok.val == ")")), max(0, bd + (tok.val == "[") - (tok.val == "]"))
+                elif is_p and tok.val == "{": braces.append(bool(cls_wait and cls_wait[-1] == (pd, bd) and cls_wait.pop() is not None)); sw_td = -1
+                elif is_p and tok.val in ("}", ";"): (braces.pop() if tok.val == "}" and braces else (cls_wait.pop() if tok.val == ";" and cls_wait and cls_wait[-1] == (pd, bd) else None)); sw_td = -1
+            out.append((tok.kind, tok.val)); prev2, prev, p2_sw, p_sw = prev, tok, p_sw, cur_sw
     return out
 def _plain_code_lines(lines: Sequence[str], path: str) -> list[str]:
     out, in_blk, is_c, is_sl, mq = [], False, bool(_C_EXT_RE.search(path)), bool(_SL_EXT_RE.search(path)), ""
