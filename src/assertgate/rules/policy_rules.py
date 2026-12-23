@@ -4,17 +4,17 @@ import ast, hashlib, io, json, posixpath, re, tokenize
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from assertgate.models import CloudPolicyBundle, DiffFile, Finding, RuleId, Severity
-from assertgate.rules.ts_js_lexer import Tok, _SRC_EXT_RE, tokenize_ts
+from assertgate.rules.ts_js_lexer import Tok, _SRC_EXT_RE, skip_generic, tokenize_ts
 _PY_EXT_RE, _HEX64_RE, _GLOB_META = re.compile(r"\.pyi?$", re.I), re.compile(r"[0-9a-f]{64}"), frozenset("*?[")
 _PY_SKIP_TOK = frozenset({tokenize.COMMENT, tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING, tokenize.ENDMARKER})
-_NL_SAFE_PREV, _NL_SAFE_NEXT, _NL_UNSAFE_OP, _NL_UNSAFE_NEXT_OP, _NL_RESTRICTED_KW = frozenset("([{;,?:"), frozenset(")]};,"), frozenset({"++", "--", "=>", "...", ">", ">>", ">>>"}), frozenset({"++", "--", "=>", "...", "!", "~"}), frozenset({"return", "throw", "break", "continue", "yield", "async", "type", "debugger"})
+_NL_SAFE_PREV, _NL_SAFE_NEXT, _NL_UNSAFE_OP, _NL_UNSAFE_NEXT_OP = frozenset("([{;,?:"), frozenset(")]};,"), frozenset({"++", "--", "=>", "...", ">", ">>", ">>>"}), frozenset({"++", "--", "=>", "...", "!", "~"})
+_NL_RESTRICTED_KW, _NL_NON_END_KW, _NL_CONT_KW = frozenset({"return", "throw", "break", "continue", "yield", "async", "type", "debugger"}), frozenset({"const", "var", "function", "class", "export", "default", "import", "if", "else", "for", "while", "do", "switch", "case", "try", "catch", "finally", "with", "new", "typeof", "void", "delete", "in", "instanceof", "extends", "enum"}), frozenset({"in", "instanceof", "extends"})
 _TS_DIRECTIVE_RE = re.compile(r"(?<![A-Za-z0-9._%+-])(?:@(?:(?:vitest|jest)-[a-z][\w-]*|ts-(?:check|nocheck|ignore|expect-error)|jsx(?:Frag|ImportSource|Runtime)?|flow|vite-ignore)|[@#]__(?:PURE|NO_SIDE_EFFECTS)__)\b|\b(?:(?:eslint-(?:env|disable|enable)(?:-(?:next-)?line)?|biome-ignore|oxlint-(?:disable|enable)|tslint:(?:disable|enable)|(?:c8|v8)\s+ignore|istanbul\s+(?:ignore|next)|node:coverage\s+(?:disable|enable)|(?:assertgate|theater)\s*:\s*(?:allow|ignore|disable))\b|source(?:Mapping)?URL\s*=|webpack(?:Ignore|ChunkName|Prefetch|Preload|Include|Exclude|Mode|Exports)\s*:)", re.I)
 _PY_DIR_RE = re.compile(r"(?:(?:assertgate|theater)\s*:\s*(?:allow|ignore|disable)|type\s*:\s*ignore|(?:flake8|ruff)\s*:\s*noqa|pylint\s*:\s*(?:disable|enable|skip-file)|nosec|nosemgrep)\b|(?:pragma|(?:based)?pyright|mypy)\s*:\s*\S|coding[:=]\s*[-\w.]+|(?:^#|\s#)\s*noqa\b", re.I)
 _TS_TRIPLE_RE, _C_EXT_RE, _SL_EXT_RE = re.compile(r"^\s*<\s*(?:reference|amd-(?:module|dependency))\b", re.I), re.compile(r"\.(?:go|rs|c|h|cc|cpp|cxx|hpp|java|kt|kts|cs|swift|scala|dart|zig|css|scss|less|proto|jsonc)$", re.I), re.compile(r"\.(?:sql|lua|hs)$", re.I)
 def _norm_path(raw: str) -> str:
     if "\x00" in raw: raise ValueError("path contains null byte")
-    norm = posixpath.normpath(raw.replace("\\", "/")) if raw else ""
-    return "" if norm == "." else (norm if norm.startswith("..") else norm.lstrip("/"))
+    return "" if (norm := posixpath.normpath(raw.replace("\\", "/")) if raw else "") == "." else (norm if norm.startswith("..") else norm.lstrip("/"))
 def _pv(path: str, line: int, msg: str, symbol: str) -> Finding: return Finding(RuleId.POLICY_VIOLATION, Severity.ERROR, path, line, msg, symbol)
 def _first_line(df: DiffFile) -> int: return df.added_lines[0][0] if df.added_lines else 0
 def _str_tuple(raw: object, name: str) -> tuple[str, ...]:
@@ -22,8 +22,7 @@ def _str_tuple(raw: object, name: str) -> tuple[str, ...]:
     return tuple(x.strip() for x in raw)
 def _compile_pat(pattern: str) -> tuple[bool, str]:
     raw_pat = pattern.replace("\\", "/"); is_dir = raw_pat.endswith("/"); pat = _norm_path(raw_pat.rstrip("/") if is_dir else raw_pat)
-    if pat and not is_dir and any(c in _GLOB_META for c in pat): _glob_regex(pat)
-    return is_dir, pat
+    (_glob_regex(pat) if pat and not is_dir and any(c in _GLOB_META for c in pat) else None); return is_dir, pat
 def _check_pat(pattern: str, name: str) -> str:
     try: _compile_pat(pattern); return pattern
     except (re.error, ValueError) as exc: raise ValueError(f"invalid {name} pattern {pattern!r}: {exc}") from exc
@@ -65,14 +64,12 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
     out, i, n = ["^"], 0, len(pattern)
     while i < n:
         ch = pattern[i]
-        if ch == "*" and i + 1 < n and pattern[i + 1] == "*":
-            is_dir = i + 2 < n and pattern[i + 2] == "/"; out.append("(?:.*/)?" if is_dir else ".*"); i += 3 if is_dir else 2
+        if ch == "*" and i + 1 < n and pattern[i + 1] == "*": is_dir = i + 2 < n and pattern[i + 2] == "/"; out.append("(?:.*/)?" if is_dir else ".*"); i += 3 if is_dir else 2
         elif ch in "*?": out.append("[^/]*" if ch == "*" else "[^/]"); i += 1
         elif ch == "[":
             j = i + 1 + (i + 1 < n and pattern[i + 1] in "!^"); j += j < n and pattern[j] == "]"
             while j < n and pattern[j] != "]": j += 1
-            if j >= n: out.append(re.escape(ch)); i += 1
-            else: body = pattern[i + 1 : j].replace("\\", "\\\\"); out.append(f"[{'^' + body[1:] if body.startswith('!') else body}]"); i = j + 1
+            out.append(re.escape(ch) if j >= n else f"[{'^' + b[1:] if (b := pattern[i + 1 : j].replace(chr(92), chr(92) * 2)).startswith('!') else b}]"); i = i + 1 if j >= n else j + 1
         else: out.append(re.escape(ch)); i += 1
     return re.compile("".join(out) + "$")
 def _match_path(pattern: str, path: str) -> bool:
@@ -103,21 +100,31 @@ def _py_seq(text: str) -> list[tuple[int | str, str | int]] | None:
         try: return _lex("".join(f"{seen[w]}if 1:\n" for w in sorted(seen)) + src, len(seen))
         except (tokenize.TokenError, IndentationError): return None
     except tokenize.TokenError: return None
-def _needs_nl(prev: Tok, tok: Tok) -> bool:
+def _needs_nl(prev: Tok, tok: Tok, prev2: Tok | None = None, in_cls: bool = False, in_mod: bool = False) -> bool:
     if tok.line <= prev.line + prev.val.count("\n") or (prev.kind in ("punc", "op") and prev.val in _NL_SAFE_PREV) or (tok.kind == "punc" and tok.val in _NL_SAFE_NEXT) or (prev.kind == "op" and prev.val not in _NL_UNSAFE_OP): return False
-    return False if not (prev.kind == "id" and prev.val in _NL_RESTRICTED_KW) and ((tok.kind == "op" and tok.val not in _NL_UNSAFE_NEXT_OP) or (tok.kind == "punc" and (tok.val == ":" or (tok.val == "." and prev.kind != "num")))) else True
+    is_kw = prev.kind == "id" and (prev2 is None or prev2.val not in (".", "?.", "#"))
+    if is_kw and prev.val in _NL_RESTRICTED_KW: return True
+    if (not in_cls and ((is_kw and prev.val in _NL_NON_END_KW) or (tok.kind == "id" and (tok.val in _NL_CONT_KW or (prev.val == "}" and tok.val in ("else", "catch", "finally")))))) or (in_mod and ((tok.kind == "id" and tok.val in ("from", "as")) or (prev.kind == "id" and ((prev.val == "from" and tok.kind == "str") or prev.val == "as")))): return False
+    return not ((tok.kind == "op" and tok.val not in _NL_UNSAFE_NEXT_OP) or (tok.kind == "punc" and (tok.val == ":" or (tok.val == "." and prev.kind != "num"))))
 def _ts_norm(source: str) -> list[tuple[object, ...]]:
     toks, comments = tokenize_ts(source.replace("\r\n", "\n").replace("\r", "\n"))
     dirs = [(cm.pos, cm.line, cm.end_line, tuple(norm)) for cm in comments if (norm := [s for raw in cm.text.splitlines() if (s := raw.lstrip(" \t*").rstrip())]) and ((cm.text.startswith("/") and _TS_TRIPLE_RE.match(cm.text[1:])) or _TS_DIRECTIVE_RE.search("\n".join(norm)))]
-    out, ti, di, prev = [], 0, 0, None
+    out, ti, di, prev, prev2, cls_wait, braces, pd, bd, gen_end, in_mod = [], 0, 0, None, None, [], [], 0, 0, 0, False
     while ti < len(toks) or di < len(dirs):
         if di < len(dirs) and (ti >= len(toks) or dirs[di][0] < toks[ti].pos):
-            _, cl, ce, dlines = dirs[di]; di += 1
-            out.append(("dir", dlines, prev is not None and cl == prev.line + prev.val.count("\n"), min(toks[ti].line - ce, 2) if ti < len(toks) else -1))
+            _, cl, ce, dlines = dirs[di]; di += 1; out.append(("dir", dlines, prev is not None and cl == prev.line + prev.val.count("\n"), min(toks[ti].line - ce, 2) if ti < len(toks) else -1))
         else:
-            tok = toks[ti]; ti += 1
-            if prev is not None and _needs_nl(prev, tok): out.append(("nl", ""))
-            out.append((tok.kind, tok.val)); prev = tok
+            idx, tok = ti, toks[ti]; ti += 1; is_p, kw_ok = tok.kind == "punc", prev is None or prev.val not in (".", "?.", "#"); in_mod = False if prev is not None and prev.val == "}" and tok.val != "from" else in_mod
+            (out.append(("nl", "")) if prev is not None and _needs_nl(prev, tok, prev2, bool(braces and braces[-1]), in_mod) else None)
+            in_mod = False if (is_p and tok.val == ";") or (tok.kind == "str" and prev is not None and prev.val in ("import", "from")) else (True if tok.kind == "id" and kw_ok and ((tok.val == "import" and ti < len(toks) and toks[ti].val not in ("(", ".")) or (tok.val == "export" and ti < len(toks) and toks[ti].val in ("{", "*"))) else in_mod)
+            if tok.kind == "id" and kw_ok and ((tok.val == "class" and ti < len(toks) and (toks[ti].kind == "id" or toks[ti].val in ("{", "extends", "implements", "<"))) or (tok.val == "interface" and ti < len(toks) and toks[ti].kind == "id")): cls_wait.append((pd, bd))
+            elif idx >= gen_end:
+                if tok.kind == "op" and tok.val == "<" and cls_wait and cls_wait[-1] == (pd, bd): gen_end = skip_generic(toks, idx)
+                elif is_p and tok.val in "([])": pd, bd = max(0, pd + (tok.val == "(") - (tok.val == ")")), max(0, bd + (tok.val == "[") - (tok.val == "]"))
+                elif is_p and tok.val == "{": braces.append(bool(cls_wait and cls_wait[-1] == (pd, bd) and cls_wait.pop() is not None))
+                elif is_p and (tok.val == "}" and braces): braces.pop()
+                elif is_p and tok.val == ";" and cls_wait and cls_wait[-1] == (pd, bd): cls_wait.pop()
+            out.append((tok.kind, tok.val)); prev2, prev = prev, tok
     return out
 def _plain_code_lines(lines: Sequence[str], path: str) -> list[str]:
     out, in_blk, is_c, is_sl, mq = [], False, bool(_C_EXT_RE.search(path)), bool(_SL_EXT_RE.search(path)), ""
@@ -168,21 +175,16 @@ def _check_pinned(norm_files: list[tuple[DiffFile, str, str]], pinned_raw: Mappi
     for raw_p, src in (file_sources or {}).items():
         try: norm = _norm_path(raw_p)
         except ValueError as exc: findings.append(_pv(raw_p, 0, f"invalid source path: {exc}", "pinned_test_hashes")); continue
-        if norm in sources and sources[norm] != src: findings.append(_pv(norm, 0, f"conflicting sources provided for {norm}", "pinned_test_hashes"))
-        else: sources[norm] = src
+        findings.append(_pv(norm, 0, f"conflicting sources provided for {norm}", "pinned_test_hashes")) if norm in sources and sources[norm] != src else sources.__setitem__(norm, src)
     for raw_k, digest in pinned_raw.items():
         try: norm_k = _norm_path(raw_k)
         except ValueError: norm_k = ""
-        if not norm_k or not _HEX64_RE.fullmatch(digest): findings.append(_pv(norm_k or raw_k, 0, f"invalid pinned hash entry for {raw_k}", "pinned_test_hashes"))
-        else: pinned[norm_k] = digest
+        findings.append(_pv(norm_k or raw_k, 0, f"invalid pinned hash entry for {raw_k}", "pinned_test_hashes")) if not norm_k or not _HEX64_RE.fullmatch(digest) else pinned.__setitem__(norm_k, digest)
     for f, old_p, new_p in norm_files:
-        if old_p in pinned and f.status != "copied" and old_p != new_p:
-            checked.add(old_p); findings.append(_pv(old_p, 0, f"pinned test file was {'deleted' if f.status == 'deleted' else f'renamed to {new_p}'}", "pinned_test_hashes"))
+        if old_p in pinned and f.status != "copied" and old_p != new_p: checked.add(old_p); findings.append(_pv(old_p, 0, f"pinned test file was {'deleted' if f.status == 'deleted' else f'renamed to {new_p}'}", "pinned_test_hashes"))
         if new_p in pinned and f.status != "deleted":
-            checked.add(new_p)
-            if f.is_binary: findings.append(_pv(new_p, 0, "pinned test file replaced with binary content", "pinned_test_hashes"))
-            elif new_p not in sources: findings.append(_pv(new_p, _first_line(f), "pinned test file modified without verified source", "pinned_test_hashes"))
-            elif err := _verify_hash(new_p, sources[new_p], pinned[new_p], _first_line(f)): findings.append(err)
+            checked.add(new_p); err = _pv(new_p, 0, "pinned test file replaced with binary content", "pinned_test_hashes") if f.is_binary else (_pv(new_p, _first_line(f), "pinned test file modified without verified source", "pinned_test_hashes") if new_p not in sources else _verify_hash(new_p, sources[new_p], pinned[new_p], _first_line(f)))
+            (findings.append(err) if err else None)
     findings.extend(err for p, exp in pinned.items() if p not in checked and p in sources and (err := _verify_hash(p, sources[p], exp, 0)))
     return findings
 def evaluate_holdout_policy(files: Sequence[DiffFile], policy: CloudPolicyBundle, file_sources: Mapping[str, str] | None = None) -> list[Finding]:
@@ -192,11 +194,8 @@ def evaluate_holdout_policy(files: Sequence[DiffFile], policy: CloudPolicyBundle
         try: norm_files.append((f, _norm_path(f.old_path) if f.old_path else "", _norm_path(f.new_path) if f.new_path else ""))
         except ValueError as exc: findings.append(_pv(f.path, _first_line(f), f"invalid diff path: {exc}", "path_validation"))
     if policy.locked_paths and (locked := _valid_pats(policy.locked_paths, "locked_paths", findings)):
-        for f, old_p, new_p in norm_files:
-            for p in _touched_paths(f, old_p, new_p):
-                if hit := next((pat for pat in locked if _match_path(pat, p)), None): findings.append(_pv(p, _first_line(f), f"modified locked path matching {hit!r}", "locked_paths"))
-    if policy.max_added_lines is not None and (total := sum(len(f.added_lines) for f in files if not f.is_binary)) > policy.max_added_lines:
-        findings.append(_pv("", 0, f"PR adds {total} lines, exceeding max_added_lines={policy.max_added_lines}", "max_added_lines"))
+        findings.extend(_pv(p, _first_line(f), f"modified locked path matching {hit!r}", "locked_paths") for f, old_p, new_p in norm_files for p in _touched_paths(f, old_p, new_p) if (hit := next((pat for pat in locked if _match_path(pat, p)), None)))
+    if policy.max_added_lines is not None and (total := sum(len(f.added_lines) for f in files if not f.is_binary)) > policy.max_added_lines: findings.append(_pv("", 0, f"PR adds {total} lines, exceeding max_added_lines={policy.max_added_lines}", "max_added_lines"))
     if policy.required_test_pairings:
         updated = [np for f, _, np in norm_files if np and _has_substantive_delta(f, np)]
         for src_pat, test_pats in policy.required_test_pairings.items():
