@@ -157,7 +157,12 @@ def format_report(report: ScanReport, fmt: str) -> str:
                 if f.line > 0: phys["region"] = {"startLine": f.line}
                 item["locations"] = [{"physicalLocation": phys}]
             results.append(item)
-        return json.dumps({"version": "2.1.0", "$schema": "https://json.schemastore.org/sarif-2.1.0.json", "runs": [{"tool": {"driver": {"name": "assertgate", "version": __version__, "rules": list(rules.values())}}, "results": results}]}, indent=2)
+        driver: dict[str, object] = {"name": "assertgate", "version": __version__, "rules": list(rules.values())}
+        inv: dict[str, object] = {"executionSuccessful": not report.errors}
+        if report.errors:
+            driver["notifications"] = [{"id": "assertgate_error", "shortDescription": {"text": "assertgate scan error"}}]
+            inv["toolExecutionNotifications"] = [{"descriptor": {"id": "assertgate_error"}, "level": "error", "message": {"text": err}} for err in report.errors]
+        return json.dumps({"version": "2.1.0", "$schema": "https://json.schemastore.org/sarif-2.1.0.json", "runs": [{"tool": {"driver": driver}, "invocations": [inv], "results": results}]}, indent=2)
     if fmt == "markdown":
         lines = ["### AssertGate check summary", "", f"Files scanned: `{report.files_scanned}` | Flags: `{len(report.findings)}` | Errors: `{len(report.errors)}`", ""]
         if report.findings:

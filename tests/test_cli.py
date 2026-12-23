@@ -34,6 +34,7 @@ def test_cli_flags_python_ts_ci_and_formats(tmp_path: Path, capsys) -> None:
     assert main(["--repo-dir", str(tmp_path), "--base", base, "--head", head, "--format", "sarif", "--fail-on", "none"]) == 0
     sarif = json.loads(capsys.readouterr().out)
     assert sarif["version"] == "2.1.0" and len(sarif["runs"][0]["results"]) == len(payload["findings"])
+    assert sarif["runs"][0]["invocations"] == [{"executionSuccessful": True}] and "notifications" not in sarif["runs"][0]["tool"]["driver"]
     assert main(["--repo-dir", str(tmp_path), "--base", base, "--head", head, "--format", "check"]) == 1
     assert "::error title=" in (check_out := capsys.readouterr().out) and "file=tests/test_app.py" in check_out
     assert main(["--repo-dir", str(tmp_path), "--base", base, "--head", head, "--format", "markdown"]) == 1
@@ -66,7 +67,14 @@ def test_cli_diff_file_syntax_error_and_ref_validation(tmp_path: Path, capsys) -
     assert main(["--diff-file", str(diff_path), "--format", "json"]) == 1
     assert json.loads(capsys.readouterr().out)["findings"][0]["rule_id"] == RuleId.HOLLOW_ASSERTION.value
     bad_diff = "diff --git a/tests/test_bad.py b/tests/test_bad.py\nnew file mode 100644\n--- /dev/null\n+++ b/tests/test_bad.py\n@@ -0,0 +1,1 @@\n+def broken(:\n"
-    assert "parse error" in run_scan(bad_diff).errors[0]
+    bad_path = tmp_path / "bad.diff"; bad_path.write_text(bad_diff, "utf-8")
+    assert main(["--diff-file", str(bad_path), "--format", "sarif", "--fail-on", "none"]) == 1
+    bad_sarif = json.loads(capsys.readouterr().out)
+    run0 = bad_sarif["runs"][0]
+    assert run0["tool"]["driver"]["notifications"][0]["id"] == "assertgate_error"
+    assert run0["invocations"][0]["executionSuccessful"] is False
+    note = run0["invocations"][0]["toolExecutionNotifications"][0]
+    assert note["level"] == "error" and note["descriptor"]["id"] == "assertgate_error" and "tests/test_bad.py" in note["message"]["text"] and "parse error" in note["message"]["text"]
     partial_diff = "diff --git a/tests/test_old.py b/tests/test_old.py\n--- a/tests/test_old.py\n+++ b/tests/test_old.py\n@@ -5,1 +5,1 @@\n-    assert a == 1\n+    assert a == 2\n"
     assert "full source unavailable" in format_report(run_scan(partial_diff), "check")
     assert main(["--repo-dir", str(tmp_path), "--base=--exec=bad", "--head", "HEAD"]) == 1
