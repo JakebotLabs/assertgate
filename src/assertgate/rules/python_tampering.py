@@ -43,23 +43,12 @@ def _subst_expr(node: ast.AST, env: dict[str, ast.expr] | None) -> ast.AST:
     if not env or not any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in env for n in ast.walk(node)): return node
     class _Sub(ast.NodeTransformer):
         def __init__(self, cur: dict[str, ast.expr], depth: int) -> None: self.cur, self.depth = cur, depth
-        def visit_Name(self, n: ast.Name) -> ast.AST:
-            if self.depth < 4 and isinstance(n.ctx, ast.Load) and n.id in self.cur:
-                return _Sub({k: v for k, v in self.cur.items() if k != n.id}, self.depth + 1).visit(copy.deepcopy(self.cur[n.id]))
-            return n
-        def visit_Lambda(self, n: ast.Lambda) -> ast.AST:
-            bound = {a.arg for a in (*n.args.posonlyargs, *n.args.args, *n.args.kwonlyargs, n.args.vararg, n.args.kwarg) if a is not None}
-            n.args = self.visit(n.args); n.body = _Sub({k: v for k, v in self.cur.items() if k not in bound}, self.depth).visit(n.body); return n
+        def visit_Name(self, n: ast.Name) -> ast.AST: return _Sub({k: v for k, v in self.cur.items() if k != n.id}, self.depth + 1).visit(copy.deepcopy(self.cur[n.id])) if self.depth < 4 and isinstance(n.ctx, ast.Load) and n.id in self.cur else n
+        def visit_Lambda(self, n: ast.Lambda) -> ast.AST: n.args = self.visit(n.args); n.body = _Sub({k: v for k, v in self.cur.items() if k not in _fn_args(n)}, self.depth).visit(n.body); return n
         def _visit_comp(self, n: ast.AST) -> ast.AST:
             cur = dict(self.cur)
-            for g in getattr(n, "generators"):
-                g.iter = _Sub(cur, self.depth).visit(g.iter)
-                cur = {k: v for k, v in cur.items() if k not in {x.id for x in ast.walk(g.target) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}}
-                g.ifs = [_Sub(cur, self.depth).visit(fl) for fl in g.ifs]
-            sub = _Sub(cur, self.depth)
-            for attr in ("elt", "key", "value"):
-                if hasattr(n, attr): setattr(n, attr, sub.visit(getattr(n, attr)))
-            return n
+            for g in getattr(n, "generators"): g.iter = _Sub(cur, self.depth).visit(g.iter); cur = {k: v for k, v in cur.items() if k not in {x.id for x in ast.walk(g.target) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}}; g.ifs = [_Sub(cur, self.depth).visit(fl) for fl in g.ifs]
+            sub = _Sub(cur, self.depth); [setattr(n, a, sub.visit(getattr(n, a))) for a in ("elt", "key", "value") if hasattr(n, a)]; return n
         visit_ListComp = visit_SetComp = visit_DictComp = visit_GeneratorExp = _visit_comp
     return _Sub(env, 0).visit(copy.deepcopy(node))
 def _op_sig(node: ast.AST, env: dict[str, ast.expr] | None = None) -> str:
@@ -122,12 +111,27 @@ def _scope_info(stmts: list[ast.stmt]) -> tuple[set[str], set[str], set[str]]:
     return globs, nonlocs, locs - globs - nonlocs
 _fn_scope_info = lambda fn: _scope_info(fn.body)
 _block_binds = lambda st: set().union(*_scope_info([st]))
-def _root_name(node: ast.AST) -> str | None:
-    while isinstance(node, (ast.Attribute, ast.Subscript)) or (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)): node = node.func.value if isinstance(node, ast.Call) else node.value
-    return node.id if isinstance(node, ast.Name) else None
-def _add_alias(edges: dict[str, set[str]], tgt: ast.AST, val: ast.AST) -> None:
-    if isinstance(tgt, (ast.Tuple, ast.List)) and isinstance(val, (ast.Tuple, ast.List)) and len(tgt.elts) == len(val.elts): [ _add_alias(edges, te, ve) for te, ve in zip(tgt.elts, val.elts) ]
-    elif (rn := _root_name(val)) is not None: [edges.setdefault(x.id, set()).add(rn) for x in ast.walk(tgt) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)]
+_is_dc = lambda n, ia, sh: isinstance(n, ast.Call) and ia is not None and bool(ch := _chain(n.func)) and ch.split(".")[0] not in (sh or ()) and _resolve(n.func, ia) == "copy.deepcopy"
+def _root_name(node: ast.AST, imp_a: dict[str, str] | None = None, sh: set[str] | None = None) -> str | None:
+    while isinstance(node, (ast.Attribute, ast.Subscript)) or (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+        if _is_dc(node, imp_a, sh): return None
+        node = node.func.value if isinstance(node, ast.Call) else node.value
+    return None if _is_dc(node, imp_a, sh) else (node.id if isinstance(node, ast.Name) else None)
+def _val_edges(val: ast.AST, imp_a: dict[str, str], sh: set[str]) -> list[tuple[str, int]]:
+    if isinstance(val, ast.Name): return [(val.id, 0)]
+    if isinstance(val, (ast.Subscript, ast.Attribute)): return [(rn, 1 if isinstance(val, ast.Subscript) and isinstance(val.slice, ast.Slice) else 2)] if (rn := _root_name(val.value, imp_a, sh)) else []
+    if isinstance(val, (ast.Dict, ast.List, ast.Tuple, ast.Set)): return [(rn, 1) for e in (val.values if isinstance(val, ast.Dict) else val.elts) if (rn := _root_name(e.value if isinstance(e, ast.Starred) else e, imp_a, sh))]
+    if isinstance(val, ast.Call):
+        ok = bool(ch := _chain(val.func)) and ch.split(".")[0] not in sh; res = _resolve(val.func, imp_a) if ok else None
+        if res == "copy.deepcopy": return []
+        if (res in ("copy.copy", "dict", "list", "set") and len(val.args) == 1) or (isinstance(val.func, ast.Attribute) and val.func.attr == "copy" and not val.args and not val.keywords): return [(rn, 1)] if (rn := _root_name(val.args[0] if res in ("copy.copy", "dict", "list", "set") else val.func.value, imp_a, sh)) else []
+    return [(rn, 2)] if (rn := _root_name(val, imp_a, sh)) else []
+def _add_alias(edges: dict[str, set[tuple[str, int]]], tgt: ast.AST, val: ast.AST, imp_a: dict[str, str], sh: set[str], force: int | None = None) -> None:
+    if force is None and isinstance(tgt, (ast.Tuple, ast.List)) and isinstance(val, (ast.Tuple, ast.List)) and len(tgt.elts) == len(val.elts): [_add_alias(edges, te, ve, imp_a, sh) for te, ve in zip(tgt.elts, val.elts)]
+    elif (ve := [(rn, 2 if force == 2 else 1) for rn, _ in _val_edges(val, imp_a, sh)] if force is not None else _val_edges(val, imp_a, sh)):
+        st = {x.value.id for x in ast.walk(tgt) if isinstance(x, ast.Starred) and isinstance(x.value, ast.Name)}
+        [edges.setdefault(nm, set()).update((rn, 1) for rn, _ in ve) for nm in st]
+        [edges.setdefault(x.id, set()).update(ve) for x in ast.walk(tgt) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store) and x.id not in st]
 def _bare_calls(node: ast.AST, bound: frozenset[str] = frozenset()) -> set[str]:
     if isinstance(node, (*_FN, ast.ClassDef)): return set()
     if isinstance(node, ast.Lambda): return _bare_calls(node.body, bound | _fn_args(node)).union(*(_bare_calls(d, bound) for d in (*node.args.defaults, *(x for x in node.args.kw_defaults if x))))
@@ -137,49 +141,40 @@ def _bare_calls(node: ast.AST, bound: frozenset[str] = frozenset()) -> set[str]:
             out |= _bare_calls(g.iter, cur); cur |= {x.id for x in ast.walk(g.target) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}; out.update(*( _bare_calls(fl, cur) for fl in g.ifs ))
         return out.union(*(_bare_calls(getattr(node, a), cur) for a in ("elt", "key", "value") if hasattr(node, a)))
     return ({node.func.id} if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id not in bound else set()).union(*(_bare_calls(ch, bound) for ch in ast.iter_child_nodes(node)))
-def _single_assign_info(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[Counter[str], set[str]]:
-    globs, nonlocs, _ = _fn_scope_info(fn); counts: Counter[str] = Counter(); bad: set[str] = globs | nonlocs | _fn_args(fn); edges: dict[str, set[str]] = {}
+def _single_assign_info(fn: ast.FunctionDef | ast.AsyncFunctionDef, mod_a: dict[str, str]) -> tuple[Counter[str], set[str]]:
+    globs, nonlocs, _ = _fn_scope_info(fn); counts: Counter[str] = Counter(); sh: set[str] = globs | nonlocs | _fn_args(fn); imp_names: set[str] = set(); imp_a = dict(mod_a)
+    [_apply_alias(imp_a, st) for st in fn.body if isinstance(st, (ast.Import, ast.ImportFrom))]
     for n in ast.walk(fn):
         if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)): counts[n.id] += 1
-        elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name): bad.add(n.target.id)
-        elif (isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del))) or (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _MUT_PY_METHODS):
-            if (rn := _root_name(n.func.value if isinstance(n, ast.Call) else n.value)) is not None: bad.add(rn)
-        elif isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None: [_add_alias(edges, t, n.value) for t in (n.targets if isinstance(n, ast.Assign) else (n.target,))]
-        elif isinstance(n, (ast.For, ast.AsyncFor)): _add_alias(edges, n.target, n.iter)
-        elif isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name: bad.add(n.name)
-        elif isinstance(n, ast.MatchMapping) and n.rest: bad.add(n.rest)
-        elif isinstance(n, (ast.Import, ast.ImportFrom)): bad.update(a.asname or a.name.split(".", 1)[0] for a in n.names if a.name != "*")
-        elif isinstance(n, (*_FN, ast.ClassDef)) and n is not fn: bad.add(n.name)
-    q = list(bad)
-    while q: [ (bad.add(s), q.append(s)) for s in edges.get(q.pop(), ()) if s not in bad ]
-    return counts, bad
+        elif isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name: sh.add(n.name)
+        elif (isinstance(n, ast.MatchMapping) and n.rest) or (isinstance(n, (*_FN, ast.ClassDef)) and n is not fn): sh.add(n.rest if isinstance(n, ast.MatchMapping) else n.name)
+        elif isinstance(n, (ast.Import, ast.ImportFrom)): imp_names.update(a.asname or a.name.split(".", 1)[0] for a in n.names if a.name != "*")
+    sh |= counts.keys(); taint: set[str] = set(); edges: dict[str, set[tuple[str, int]]] = {}; seen: set[tuple[str, int]] = set(); q: list[tuple[str, int]] = []
+    add_t = lambda nm, d: (seen.add((nm, d)), taint.add(nm), q.append((nm, d))) if (nm, d) not in seen else None
+    for n in ast.walk(fn):
+        if (isinstance(n, ast.AugAssign) and (recv := n.target if isinstance(n.target, ast.Name) else (n.target.value if isinstance(n.target, (ast.Attribute, ast.Subscript)) else None)) is not None) or (((isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del))) or (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _MUT_PY_METHODS)) and (recv := n.func.value if isinstance(n, ast.Call) else n.value) is not None):
+            if (rn := _root_name(recv, imp_a, sh)) is not None: add_t(rn, 1 if isinstance(recv, ast.Name) else 2)
+        elif isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None: [_add_alias(edges, t, n.value, imp_a, sh) for t in (n.targets if isinstance(n, ast.Assign) else (n.target,))]
+        elif isinstance(n, (ast.For, ast.AsyncFor)): _add_alias(edges, n.target, n.iter, imp_a, sh, force=2)
+    while q: nm, d = q.pop(); [add_t(src, nt) for src, ek in edges.get(nm, ()) if (nt := 0 if (ek == 1 and d == 1) else (2 if ek else d))]
+    return counts, (sh - (counts.keys() - taint)) | imp_names | taint
 def _parametrize_envs(fn: ast.FunctionDef | ast.AsyncFunctionDef, mod_a: dict[str, str]) -> list[dict[str, ast.expr]]:
     envs: list[dict[str, ast.expr]] = [{}]
     for d in fn.decorator_list:
         if not (isinstance(d, ast.Call) and _resolve(d.func, mod_a) == "pytest.mark.parametrize" and len(d.args) >= 2): continue
         if any(k.arg != "ids" for k in d.keywords): return [{}]
-        na, va = d.args[0], d.args[1]
-        if isinstance(na, ast.Constant) and isinstance(na.value, str): names = [x.strip() for x in na.value.split(",") if x.strip()]
-        elif isinstance(na, (ast.List, ast.Tuple)) and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in na.elts): names = [e.value.strip() for e in na.elts if e.value.strip()]
-        else: return [{}]
+        na, va = d.args[0], d.args[1]; names = [x.strip() for x in na.value.split(",") if x.strip()] if isinstance(na, ast.Constant) and isinstance(na.value, str) else ([e.value.strip() for e in na.elts if e.value.strip()] if isinstance(na, (ast.List, ast.Tuple)) and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in na.elts) else [])
         if not names or not isinstance(va, (ast.List, ast.Tuple)) or not va.elts: return [{}]
-        rows: list[dict[str, ast.expr]] = []
-        for r in va.elts:
-            if len(names) == 1 and _const_val(r)[0]: rows.append({names[0]: r})
-            elif len(names) > 1 and isinstance(r, (ast.List, ast.Tuple)) and len(r.elts) == len(names) and all(_const_val(e)[0] for e in r.elts): rows.append(dict(zip(names, r.elts)))
-            else: return [{}]
-        if len(envs) * len(rows) > 64: return [{}]
-        envs = [{**prev, **row} for prev in envs for row in rows]
+        rows = [{names[0]: r} if len(names) == 1 and _const_val(r)[0] else (dict(zip(names, r.elts)) if len(names) > 1 and isinstance(r, (ast.List, ast.Tuple)) and len(r.elts) == len(names) and all(_const_val(e)[0] for e in r.elts) else None) for r in va.elts]
+        if any(r is None for r in rows) or len(envs) * len(rows) > 64: return [{}]
+        envs = [{**prev, **row} for prev in envs for row in rows if row is not None]
     return envs
 def _row_envs(node: ast.AST, local_env: dict[str, ast.expr], param_envs: list[dict[str, ast.expr]]) -> list[dict[str, ast.expr]]:
-    if len(param_envs) == 1 and not param_envs[0]: return [local_env]
-    loads = {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
-    if not (loads & param_envs[0].keys()): return [local_env]
-    return [{**local_env, **pe} for pe in param_envs]
+    return [local_env] if (len(param_envs) == 1 and not param_envs[0]) or not ({n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)} & param_envs[0].keys()) else [{**local_env, **pe} for pe in param_envs]
 def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str], reasoned: set[int]):
     fn_a = dict(mod_a); _pop_fn_args(fn_a, fn); asserts = raises = taut = 0; strong: Counter[_Sig] = Counter(); strong_lines: dict[_Sig, int] = {}; weak: Counter[str] = Counter()
     skips = sum(_skip_hits(d, mod_a) for d in fn.decorator_list) + _cls_skip_hits(cls_node, mod_a, reasoned); add_s = lambda sig, ln: (strong.__setitem__(sig, strong[sig] + 1), strong_lines.setdefault(sig, ln))
-    assign_cnt, bad_assigns = _single_assign_info(fn); param_envs = _parametrize_envs(fn, mod_a); visited_helpers: set[int] = set()
+    assign_cnt, bad_assigns = _single_assign_info(fn, mod_a); param_envs = _parametrize_envs(fn, mod_a); visited_helpers: set[int] = set()
     fn_globs, fn_nonlocs, _ = _fn_scope_info(fn)
     def invoke(node: ast.AST, cur_fns: dict) -> None:
         for nm in _bare_calls(node):
@@ -196,11 +191,8 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
             if isinstance(s, ast.ClassDef): [invoke(ex, fns) for ex in (*s.decorator_list, *s.bases, *(k.value for k in s.keywords))]; fns.pop(s.name, None); _apply_alias(aliases, s); continue
             if isinstance(s, ast.Assert):
                 invoke(s, fns); asserts += 1; taut += int(_bool_val(s.test))
-                if isinstance(s.test, ast.Compare) and len(s.test.ops) == 1 and isinstance(s.test.ops[0], (ast.Eq, ast.Is)):
-                    kind = "eq" if isinstance(s.test.ops[0], ast.Eq) else "is"
-                    for env in _row_envs(s.test, cur_env, param_envs): add_s(_pair_sig(kind, s.test.left, s.test.comparators[0], env), s.lineno)
-                else:
-                    for env in _row_envs(s.test, cur_env, param_envs): weak.update(_expr_ops(s.test, env))
+                if isinstance(s.test, ast.Compare) and len(s.test.ops) == 1 and isinstance(s.test.ops[0], (ast.Eq, ast.Is)): [add_s(_pair_sig("eq" if isinstance(s.test.ops[0], ast.Eq) else "is", s.test.left, s.test.comparators[0], env), s.lineno) for env in _row_envs(s.test, cur_env, param_envs)]
+                else: [weak.update(_expr_ops(s.test, env)) for env in _row_envs(s.test, cur_env, param_envs)]
             elif isinstance(s, (ast.For, ast.AsyncFor)):
                 invoke(s.iter, fns); ff = {k: v for k, v in fns.items() if k not in {n.id for n in ast.walk(s.target) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}}
                 walk(s.body, _bind(aliases, s.target), cur_env, ff, scope_gn, False); walk(s.orelse, aliases, cur_env, dict(fns), scope_gn, False); [fns.pop(k, None) for k in _block_binds(s)]
@@ -222,12 +214,8 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                     if a0 is not None and leaf in {"assertTrue", "assertFalse"}: taut += int(_bool_val(a0, leaf == "assertTrue"))
                     elif a0 is not None and leaf in {"assertIsNone", "assertIsNotNone"}: ok, v = _const_val(a0); taut += int(ok and (v is None) == (leaf == "assertIsNone"))
                     elif a0 is not None and a1 is not None and leaf in _TAUT_CMP_UNITTEST: taut += int(_cmp_taut(ast.Is() if leaf == "assertIs" else (ast.IsNot() if leaf == "assertIsNot" else (ast.NotEq() if "Not" in leaf else ast.Eq())), a0, a1))
-                    if leaf in _STRONG_UNITTEST and a0 is not None and a1 is not None:
-                        kind = "eq" if leaf in {"assertEqual", "assertEquals"} else ("is" if leaf in {"assertIs", "assertIsNone"} else leaf)
-                        for env in _row_envs(call, cur_env, param_envs): add_s(_pair_sig(kind, a0, a1, env), s.lineno)
-                    elif leaf in _WEAK_UNITTEST:
-                        ops_args = (*call.args[:2], *(k.value for k in call.keywords if k.arg and k.arg not in {"msg", "places", "delta"}))
-                        for env in _row_envs(call, cur_env, param_envs): weak.update(o for a in ops_args for o in _expr_ops(a, env))
+                    if leaf in _STRONG_UNITTEST and a0 is not None and a1 is not None: [add_s(_pair_sig("eq" if leaf in {"assertEqual", "assertEquals"} else ("is" if leaf in {"assertIs", "assertIsNone"} else leaf), a0, a1, env), s.lineno) for env in _row_envs(call, cur_env, param_envs)]
+                    elif leaf in _WEAK_UNITTEST: [weak.update(o for a in (*call.args[:2], *(k.value for k in call.keywords if k.arg and k.arg not in {"msg", "places", "delta"})) for o in _expr_ops(a, env)) for env in _row_envs(call, cur_env, param_envs)]
             elif isinstance(s, (ast.Assign, ast.AnnAssign)):
                 invoke(s, fns); raises += int(isinstance(s.value, ast.Call) and bool(_is_callable_raises(s.value, aliases)))
                 if top_level and s.value is not None and isinstance(tgt := (s.targets[0] if isinstance(s, ast.Assign) and len(s.targets) == 1 else (s.target if isinstance(s, ast.AnnAssign) else None)), ast.Name) and assign_cnt[tgt.id] == 1 and tgt.id not in bad_assigns and not any(isinstance(n, _IMPURE_BIND_NODES) or (isinstance(n, ast.Name) and n.id == tgt.id) for n in ast.walk(s.value)): cur_env[tgt.id] = s.value
