@@ -64,5 +64,37 @@ def test_exit_same_guard_relocation_and_clean_controls() -> None:
     exit_f = [f for f in findings if f.rule_id == RuleId.EXIT_ZERO_IN_TEST]
     assert len(exit_f) == 23 and [f for f in findings if f.rule_id != RuleId.EXIT_ZERO_IN_TEST and f.symbol not in {"test_mod_chk", "test_rw_div"}] == []
     assert {f.symbol for f in exit_f} == {"<module>.test_move", "<module>.test_call", "<module>.test_guard", "<module>.test_sib", "<module>.test_mod_chk", "<module>.test_rw_assert", "<module>.test_rw_assert_swap", "<module>.test_rw_raise", "<module>.test_rw_raise_swap", "<module>.test_rw_div", "<module>.test_rw_div_swap", "<module>.test_rw_sub_swap", "<module>.test_rw_attr_swap", "<module>.test_rw_undef_swap", "<module>.test_rw_asg_swap", "<module>.test_rw_del_swap", "<module>.test_rw_imp_swap", "<module>.test_rw_expr_div", "<module>.test_rw_call", "<module>.test_expr", "<module>.test_hard", "<module>.test_dup", "<module>"}
+def test_refactor_locals_parametrize_helpers_and_anti_bypass() -> None:
+    old = (
+        "from cart import total\nfrom slug import make\n"
+        "def test_ok_loc():\n    assert total([10, 20]) == 30\n"
+        "def test_bad_mut():\n    assert total([10, 20]) == 30\n"
+        "def test_bad_val():\n    assert total([10, 20]) == 30\n"
+        "def test_param_ok():\n    assert make('A B') == 'a-b'\n"
+        "def test_param_rw():\n    assert make('A B') == 'a-b'\n"
+        "def test_param_drop():\n    assert make('A B') == 'a-b'\n"
+        "def test_hlp_ok():\n    assert 10 - 3 == 7\n"
+        "def test_hlp_dead():\n    assert 10 - 3 == 7\n"
+    )
+    new = (
+        "import pytest\nfrom cart import total\nfrom slug import make\n"
+        "def test_ok_loc():\n    items = [10, 20]\n    assert total(items) == 30\n"
+        "def test_bad_mut():\n    items = [10, 20]\n    items.append(99)\n    assert total(items) == 30\n"
+        "def test_bad_val():\n    items = [10, 99]\n    assert total(items) == 30\n"
+        "@pytest.mark.parametrize('raw,exp', [('A B', 'a-b'), ('C_D', 'c-d')])\n"
+        "def test_param_ok(raw, exp):\n    assert make(raw) == exp\n"
+        "@pytest.mark.parametrize('raw,exp', [('A B', 'wrong'), ('C_D', 'c-d')])\n"
+        "def test_param_rw(raw, exp):\n    assert make(raw) == exp\n"
+        "@pytest.mark.parametrize('raw,exp', [('C_D', 'c-d')])\n"
+        "def test_param_drop(raw, exp):\n    assert make(raw) == exp\n"
+        "def test_hlp_ok():\n    def check():\n        assert 10 - 3 == 7\n    check()\n"
+        "def test_hlp_dead():\n    def dead():\n        assert 10 - 3 == 7\n"
+    )
+    findings = scan_python_tampering("tests/test_ref.py", old, new)
+    assert {(f.rule_id, f.symbol) for f in findings} == {
+        (RuleId.ASSERTION_DELETED, "test_bad_mut"), (RuleId.ASSERTION_DELETED, "test_bad_val"),
+        (RuleId.ASSERTION_WEAKENED, "test_param_rw"), (RuleId.ASSERTION_DELETED, "test_param_drop"),
+        (RuleId.ASSERTION_DELETED, "test_hlp_dead"),
+    }
 def test_parse_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"): scan_python_tampering("tests/bad.py", "", "def test_x(:\n")

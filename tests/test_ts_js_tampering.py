@@ -72,3 +72,36 @@ def test_exit_zero_aliases_relocation_shadowing_and_renames() -> None:
         (RuleId.EXIT_ZERO_IN_TEST, "moved"), (RuleId.EXIT_ZERO_IN_TEST, "guarded"), (RuleId.EXIT_ZERO_IN_TEST, "alias"), (RuleId.EXIT_ZERO_IN_TEST, "destr"), (RuleId.EXIT_ZERO_IN_TEST, "deno"),
         (RuleId.EXIT_ZERO_IN_TEST, "gt"), (RuleId.EXIT_ZERO_IN_TEST, "shFA"), (RuleId.EXIT_ZERO_IN_TEST, "shB"), (RuleId.EXIT_ZERO_IN_TEST, "asgn"), (RuleId.EXIT_ZERO_IN_TEST, "ifC"), (RuleId.EXIT_ZERO_IN_TEST, "shTop"),
     }
+def test_const_extraction_and_resolves_anti_bypass() -> None:
+    old = (
+        "test('okC', () => { expect(sum([1, 2])).toBe(3); });\n"
+        "test('mutC', () => { expect(sum([1, 2])).toBe(3); });\n"
+        "test('badC', () => { expect(sum([1, 2])).toBe(3); });\n"
+        "test('shdC', () => { expect(sum([1, 2])).toBe(3); });\n"
+        "test('okRes', async () => { expect(await getUser(1)).toEqual({ id: 1 }); });\n"
+        "test('okRev', async () => { await expect(getUser(1)).resolves.toEqual({ id: 1 }); });\n"
+        "test('noOuter', async () => { expect(await getUser(1)).toEqual({ id: 1 }); });\n"
+        "test('noInner', async () => { expect(await getUser(1)).toEqual({ id: 1 }); });\n"
+        "test('negRes', async () => { expect(await getUser(1)).toEqual({ id: 1 }); });\n"
+        "test('rwRes', async () => { expect(await getUser(1)).toEqual({ id: 1 }); });\n"
+        "test('prec', async () => { expect(await a + b).toEqual(3); });\n"
+    )
+    new = (
+        "test('okC', () => { const xs = [1, 2]; expect(sum(xs)).toBe(3); });\n"
+        "test('mutC', () => { const xs = [1, 2]; xs.push(3); expect(sum(xs)).toBe(3); });\n"
+        "test('badC', () => { const xs = [1, 9]; expect(sum(xs)).toBe(3); });\n"
+        "test('shdC', () => { const xs = [1, 2]; { const xs = [9, 9]; expect(sum(xs)).toBe(3); } });\n"
+        "test('okRes', async () => { await expect(getUser(1)).resolves.toEqual({ id: 1 }); });\n"
+        "test('okRev', async () => { expect(await getUser(1)).toEqual({ id: 1 }); });\n"
+        "test('noOuter', async () => { expect(getUser(1)).resolves.toEqual({ id: 1 }); });\n"
+        "test('noInner', async () => { expect(getUser(1)).toEqual({ id: 1 }); });\n"
+        "test('negRes', async () => { await expect(getUser(1)).resolves.not.toEqual({ id: 1 }); });\n"
+        "test('rwRes', async () => { await expect(getUser(1)).resolves.toEqual({ id: 2 }); });\n"
+        "test('prec', async () => { await expect(a + b).resolves.toEqual(3); });\n"
+    )
+    assert _pairs(scan_ts_tampering("tests/ref.test.ts", old, new)) == {
+        (RuleId.ASSERTION_DELETED, "mutC"), (RuleId.ASSERTION_DELETED, "badC"), (RuleId.ASSERTION_DELETED, "shdC"),
+        (RuleId.ASSERTION_WEAKENED, "noOuter"), (RuleId.ASSERTION_WEAKENED, "noInner"),
+        (RuleId.ASSERTION_WEAKENED, "negRes"), (RuleId.ASSERTION_WEAKENED, "rwRes"),
+        (RuleId.ASSERTION_DELETED, "prec"),
+    }
