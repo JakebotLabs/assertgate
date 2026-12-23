@@ -146,11 +146,9 @@ def _run_scan_with_context(
         report.findings.extend(evaluate_holdout_policy(files, policy, file_sources=policy_sources))
     report.findings.sort(key=lambda f: (f.path, f.line, f.rule_id.value, f.symbol))
     return report, {_norm_rel(k) for k in policy_sources}
-
 def run_scan(
     diff_text: str, *, base_ref: str | None = None, head_ref: str | None = None, repo_dir: Path | None = None,
-    base_sources: Mapping[str, str] | None = None, head_sources: Mapping[str, str] | None = None,
-    policy: CloudPolicyBundle | None = None,
+    base_sources: Mapping[str, str] | None = None, head_sources: Mapping[str, str] | None = None, policy: CloudPolicyBundle | None = None,
 ) -> ScanReport:
     """Parse diff_text and run all applicable AssertGate deterministic rule packs."""
     return _run_scan_with_context(diff_text, base_ref=base_ref, head_ref=head_ref, repo_dir=repo_dir, base_sources=base_sources, head_sources=head_sources, policy=policy)[0]
@@ -191,7 +189,6 @@ def format_report(report: ScanReport, fmt: str) -> str:
 
 def _critic_findings(verdict: CriticVerdict) -> list[Finding]:
     return [Finding(RuleId.CRITIC_CLAIM, Severity.ERROR if c.status == ClaimStatus.CONTRADICTED else Severity.WARNING, c.path or "<pr>", c.line or 0, f"{c.status.value}: {c.claim} ({c.evidence})", "claim_vs_diff_critic") for c in verdict.claims if c.status != ClaimStatus.VERIFIED]
-
 def _rule_summary(report: ScanReport, diff_text: str, policy: CloudPolicyBundle | None, loaded_paths: set[str], verdict: CriticVerdict | None) -> dict[str, int | str]:
     summary: dict[str, int | str] = {"diff_sha256": hashlib.sha256(diff_text.encode("utf-8")).hexdigest(), "findings": len(report.findings), "mock_only": sum(1 for f in report.findings if f.rule_id in _MOCK_RULES), "tampering": sum(1 for f in report.findings if f.rule_id in _TAMPER_RULES), "src_backdoors": sum(1 for f in report.findings if f.rule_id == RuleId.SRC_TEST_BACKDOOR), "policy_violations": sum(1 for f in report.findings if f.rule_id == RuleId.POLICY_VIOLATION)}
     if policy is not None and policy.pinned_test_hashes:
@@ -200,14 +197,12 @@ def _rule_summary(report: ScanReport, diff_text: str, policy: CloudPolicyBundle 
         summary["pinned_test_hashes_failed"], summary["pinned_test_hashes_verified"] = len(failed), len((norm_pinned & loaded_paths) - failed)
     if verdict is not None: summary.update(verdict.to_summary_counts())
     return summary
-
 def _resolve_head_sha(repo_dir: Path, head_ref: str | None) -> str:
     if not head_ref: raise ValueError("posting a cloud receipt requires --head resolving to a commit SHA")
     if _SHA_RE.fullmatch(head_ref): return head_ref
     sha = _git_bytes(repo_dir, ["rev-parse", _safe_git_ref(head_ref)]).decode("utf-8", "replace").strip()
     if not _SHA_RE.fullmatch(sha): raise ValueError(f"resolved --head is not a hex commit SHA: {sha!r}")
     return sha
-
 def _should_fail(report: ScanReport, fail_on: str) -> bool:
     return bool(report.errors) or (fail_on != "none" and any(_SEVERITY_RANK[f.severity.value] >= _SEVERITY_RANK[fail_on] for f in report.findings))
 
@@ -240,8 +235,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not args.repo or not cloud_key: raise ValueError("--cloud-url requires --repo (or GITHUB_REPOSITORY) and ASSERTGATE_API_KEY")
             policy = fetch_holdout_policy(args.cloud_url, cloud_key, args.repo, fail_mode=args.fail_mode)
             if policy is None: print("assertgate: warning: cloud policy unavailable (fail-mode=open)", file=sys.stderr)
-        else:
-            policy = parse_policy_bundle(json.loads(Path(args.policy_file).read_text("utf-8"))) if args.policy_file else None
+        else: policy = parse_policy_bundle(json.loads(Path(args.policy_file).read_text("utf-8"))) if args.policy_file else None
         if args.diff_file: diff_text = Path(args.diff_file).read_text("utf-8")
         elif args.base and args.head: diff_text = _git_bytes(repo_dir, ["-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", _safe_git_ref(args.base), _safe_git_ref(args.head), "--"]).decode("utf-8", "replace")
         else: ap.error("provide --diff-file or both --base and --head")
@@ -253,8 +247,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         verdict: CriticVerdict | None = None
         if args.enable_critic:
             critic_key = os.environ.get("ASSERTGATE_CRITIC_API_KEY", "")
-            if not args.critic_endpoint or not args.critic_model or not critic_key:
-                raise ValueError("--enable-critic requires --critic-endpoint, --critic-model, and ASSERTGATE_CRITIC_API_KEY")
+            if not args.critic_endpoint or not args.critic_model or not critic_key: raise ValueError("--enable-critic requires --critic-endpoint, --critic-model, and ASSERTGATE_CRITIC_API_KEY")
             pr_body = Path(args.pr_body_file).read_text("utf-8") if args.pr_body_file else ""
             try:
                 result = run_claim_vs_diff_critic(args.pr_title, pr_body, diff_text, args.critic_endpoint, critic_key, args.critic_model)
@@ -271,10 +264,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             status = "fail" if failed else ("warn" if report.findings else "pass")
             payload = build_receipt_payload(args.repo, args.pr_number, _resolve_head_sha(repo_dir, args.head), status, _rule_summary(report, diff_text, policy, loaded_paths, verdict))
             try:
-                if post_signed_receipt(args.cloud_url, cloud_key, payload, fail_mode=args.fail_mode) is None:
-                    print("assertgate: warning: cloud receipt upload skipped (fail-mode=open)", file=sys.stderr)
-            except CloudClientError as exc:
-                report.errors.append(f"cloud receipt: {exc}"); failed = True
+                if post_signed_receipt(args.cloud_url, cloud_key, payload, fail_mode=args.fail_mode) is None: print("assertgate: warning: cloud receipt upload skipped (fail-mode=open)", file=sys.stderr)
+            except CloudClientError as exc: report.errors.append(f"cloud receipt: {exc}"); failed = True
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"::error title=assertgate_error::{_esc_data(str(exc))}" if args.fmt == "check" else f"assertgate: {exc}", file=sys.stderr)
         return 1

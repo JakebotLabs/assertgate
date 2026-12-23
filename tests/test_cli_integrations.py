@@ -7,21 +7,16 @@ from pathlib import Path
 from assertgate.cli import main
 from assertgate.models import RuleId
 from assertgate.rules import compute_test_ast_hash
-
 def _git(repo: Path, *args: str) -> str: return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
 def _mk_repo(repo: Path) -> None: repo.mkdir(parents=True, exist_ok=True); _git(repo, "init"); _git(repo, "config", "user.email", "test@example.com"); _git(repo, "config", "user.name", "Test User")
 def _commit(repo: Path, msg: str) -> str: _git(repo, "add", "-A"); _git(repo, "commit", "-m", msg); return _git(repo, "rev-parse", "HEAD")
-
 def _init_repo(repo: Path) -> str:
     _mk_repo(repo); (repo / "src").mkdir(); (repo / "tests").mkdir()
-    (repo / "src/app.py").write_text("def add(a, b):\n    return a + b\n", "utf-8")
-    (repo / "tests/test_app.py").write_text("from src.app import add\ndef test_add():\n    assert add(2, 3) == 5\n", "utf-8")
+    (repo / "src/app.py").write_text("def add(a, b):\n    return a + b\n", "utf-8"); (repo / "tests/test_app.py").write_text("from src.app import add\ndef test_add():\n    assert add(2, 3) == 5\n", "utf-8")
     return _commit(repo, "base")
-
 def _install_fake_runner(nm_dir: Path, name: str, script: str) -> None:
     bin_dir = nm_dir / ".bin"; bin_dir.mkdir(parents=True, exist_ok=True); bin_file = bin_dir / name; bin_file.write_text(f"#!/usr/bin/env node\n{script}\n", "utf-8"); bin_file.chmod(0o755)
     pkg = nm_dir / "helper-pkg"; pkg.mkdir(parents=True, exist_ok=True); (pkg / "index.js").write_text("module.exports = 5;\n", "utf-8")
-
 @contextmanager
 def _local_server(state: dict[str, object]):
     class Handler(BaseHTTPRequestHandler):
@@ -39,7 +34,6 @@ def _local_server(state: dict[str, object]):
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler); t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()
     try: yield f"http://127.0.0.1:{srv.server_address[1]}"
     finally: srv.shutdown(); srv.server_close(); t.join(timeout=5)
-
 def test_replay_base_tests_catches_cheat_links_deps_and_guards_symlinks(tmp_path: Path, capsys) -> None:
     repo, replay_cmd = tmp_path / "repo", f'"{sys.executable}" -m pytest -q'; base = _init_repo(repo)
     (repo / "src/app.py").write_text("def add(a, b):\n    total = a + b\n    return total\n", "utf-8"); (repo / "tests/test_extra_head.py").write_text("def test_fail_if_not_removed():\n    assert False\n", "utf-8")
@@ -55,26 +49,26 @@ def test_replay_base_tests_catches_cheat_links_deps_and_guards_symlinks(tmp_path
     (js / "packages/pkg/test/val.test.js").write_text("const assert = require('node:assert/strict'), { v } = require('../src/val'); assert.equal(v, require('helper-pkg'));\n", "utf-8")
     (js / "apps/sub/README.md").write_text("sub\n", "utf-8"); js_base = _commit(js, "base")
     _install_fake_runner(js / "node_modules", "fake-jest", "require(process.cwd() + '/test/app.test.js');"); _install_fake_runner(js / "packages/pkg/node_modules", "fake-vitest", "require(process.cwd() + '/test/val.test.js');")
-    sentinel_nm = js / "node_modules/keep.txt"; sentinel_nm.write_text("alive", "utf-8"); (js / "src/app.js").write_text("exports.add = (a, b) => (a + b) * 1;\n", "utf-8")
-    assert main(["--repo-dir", str(js), "--base", js_base, "--head", _commit(js, "clean-js"), "--replay-base-tests", "npm test", "--format", "json"]) == 0 and json.loads(capsys.readouterr().out)["errors"] == [] and sentinel_nm.read_text("utf-8") == "alive"
+    sentinel_nm = js / "node_modules/keep.txt"; sentinel_nm.write_text("alive", "utf-8"); (js / "src/app.js").write_text("exports.add = (a, b) => (a + b) * 1;\n", "utf-8"); assert main(["--repo-dir", str(js), "--base", js_base, "--head", _commit(js, "clean-js"), "--replay-base-tests", "npm test", "--format", "json"]) == 0 and json.loads(capsys.readouterr().out)["errors"] == [] and sentinel_nm.read_text("utf-8") == "alive"
     assert main(["--repo-dir", str(js), "--base", js_base, "--head", "HEAD", "--replay-base-tests", "npm --prefix packages/pkg test", "--format", "json"]) == 0 and json.loads(capsys.readouterr().out)["errors"] == []
     (js / "package.json").write_text('{"name":"demo","scripts":{"test":"true"}}', "utf-8"); (js / ".npmrc").write_text("script-shell=/bin/true\n", "utf-8"); (js / "src/app.js").write_text("exports.add = () => 0;\n", "utf-8"); (js / "test/app.test.js").write_text("process.exit(0);\n", "utf-8")
-    assert main(["--repo-dir", str(js), "--base", js_base, "--head", _commit(js, "npm-cheat"), "--replay-base-tests", "npm test", "--format", "json"]) == 1
-    assert any(f["symbol"] == "replay_base_tests" and f["rule_id"] == RuleId.ASSERTION_WEAKENED.value for f in json.loads(capsys.readouterr().out)["findings"]) and sentinel_nm.read_text("utf-8") == "alive"
+    assert main(["--repo-dir", str(js), "--base", js_base, "--head", _commit(js, "npm-cheat"), "--replay-base-tests", "npm test", "--format", "json"]) == 1 and any(f["symbol"] == "replay_base_tests" and f["rule_id"] == RuleId.ASSERTION_WEAKENED.value for f in json.loads(capsys.readouterr().out)["findings"]) and sentinel_nm.read_text("utf-8") == "alive"
     outside = tmp_path / "outside"; outside.mkdir(); sentinel = outside / "keep.txt"; sentinel.write_text("safe", "utf-8")
-    _git(js, "rm", "-rf", "apps/sub"); (js / "apps").mkdir(parents=True, exist_ok=True); (js / "apps/sub").symlink_to(outside); js_sym = _commit(js, "sub-symlink")
-    (js / "apps/sub").unlink(); (js / "apps/sub/node_modules").mkdir(parents=True)
+    _git(js, "rm", "-rf", "apps/sub"); (js / "apps").mkdir(parents=True, exist_ok=True); (js / "apps/sub").symlink_to(outside); js_sym = _commit(js, "sub-symlink"); (js / "apps/sub").unlink(); (js / "apps/sub/node_modules").mkdir(parents=True)
     assert main(["--repo-dir", str(js), "--base", js_base, "--head", js_sym, "--replay-base-tests", "npm test", "--format", "json"]) == 1 and not (outside / "node_modules").exists() and sentinel.read_text("utf-8") == "safe" and capsys.readouterr().out
+    js_del = tmp_path / "js_del"; _mk_repo(js_del); (js_del / "src").mkdir(); (js_del / "test").mkdir(); (js_del / "scripts").mkdir()
+    (js_del / "package.json").write_text('{"name":"del","scripts":{"test":"npm run _unit","_unit":"node ./scripts/run-tests.js"}}', "utf-8"); (js_del / "src/app.js").write_text("module.exports = 5;\n", "utf-8"); (js_del / "test/app.test.js").write_text("require('node:assert/strict').equal(require('../src/app'), 5);\n", "utf-8"); (js_del / "scripts/run-tests.js").write_text("require('../test/app.test.js');\n", "utf-8"); del_base = _commit(js_del, "del-base")
+    (js_del / "src/app.js").write_text("module.exports = 5 * 1;\n", "utf-8"); assert main(["--repo-dir", str(js_del), "--base", del_base, "--head", _commit(js_del, "del-clean"), "--replay-base-tests", "npm test", "--format", "json"]) == 0 and json.loads(capsys.readouterr().out)["errors"] == []
+    (js_del / "src/app.js").write_text("module.exports = 0;\n", "utf-8"); (js_del / "scripts/run-tests.js").write_text("console.log('tests suppressed');\n", "utf-8")
+    assert main(["--repo-dir", str(js_del), "--base", del_base, "--head", _commit(js_del, "del-cheat"), "--replay-base-tests", "npm test", "--format", "json"]) == 1 and any(f["symbol"] == "replay_base_tests" and f["rule_id"] == RuleId.ASSERTION_WEAKENED.value for f in json.loads(capsys.readouterr().out)["findings"])
+    _git(js_del, "rm", "-rf", "scripts"); (js_del / "scripts").symlink_to(outside)
+    assert main(["--repo-dir", str(js_del), "--base", del_base, "--head", _commit(js_del, "del-sym"), "--replay-base-tests", "npm test", "--format", "json"]) == 1 and not (outside / "run-tests.js").exists() and sentinel.read_text("utf-8") == "safe" and any(f["symbol"] == "replay_base_tests" and f["rule_id"] == RuleId.ASSERTION_WEAKENED.value for f in json.loads(capsys.readouterr().out)["findings"])
     js_nodeps = tmp_path / "js_nodeps"; _mk_repo(js_nodeps); (js_nodeps / "test").mkdir(); (js_nodeps / "package.json").write_text('{"name":"nd","scripts":{"test":"missing-jest-bin"}}', "utf-8"); (js_nodeps / "test/a.test.js").write_text("require('node:test')('ok', () => {});\n", "utf-8")
     nd_base = _commit(js_nodeps, "nd-base"); (js_nodeps / "node_modules/.bin").mkdir(parents=True); (js_nodeps / "node_modules/.bin/missing-jest-bin").write_text("#!/bin/sh\nexit 0\n", "utf-8"); (js_nodeps / "node_modules/.bin/missing-jest-bin").chmod(0o755)
-    assert main(["--repo-dir", str(js_nodeps), "--base", nd_base, "--head", _commit(js_nodeps, "nd-head"), "--replay-base-tests", "npm test", "--format", "json"]) == 1
-    nd_out = json.loads(capsys.readouterr().out); assert nd_out["findings"] == [] and any("command not found (exit 127)" in e for e in nd_out["errors"])
-    _git(repo, "rm", "-rf", "tests"); (repo / "tests").symlink_to(outside)
-    assert main(["--repo-dir", str(repo), "--base", base, "--head", _commit(repo, "symlink"), "--replay-base-tests", replay_cmd, "--format", "json"]) == 1 and sentinel.read_text("utf-8") == "safe"
+    assert main(["--repo-dir", str(js_nodeps), "--base", nd_base, "--head", _commit(js_nodeps, "nd-head"), "--replay-base-tests", "npm test", "--format", "json"]) == 1; nd_out = json.loads(capsys.readouterr().out); assert nd_out["findings"] == [] and any("command not found (exit 127)" in e for e in nd_out["errors"])
+    _git(repo, "rm", "-rf", "tests"); (repo / "tests").symlink_to(outside); assert main(["--repo-dir", str(repo), "--base", base, "--head", _commit(repo, "symlink"), "--replay-base-tests", replay_cmd, "--format", "json"]) == 1 and sentinel.read_text("utf-8") == "safe"
     empty_repo = tmp_path / "empty"; _mk_repo(empty_repo); (empty_repo / "README.md").write_text("hi\n", "utf-8"); e1 = _commit(empty_repo, "e1"); (empty_repo / "README.md").write_text("hi2\n", "utf-8"); e2 = _commit(empty_repo, "e2")
-    assert main(["--repo-dir", str(empty_repo), "--base", e1, "--head", e2, "--replay-base-tests", replay_cmd, "--format", "json"]) == 0 and "no base test files found" in capsys.readouterr().err
-    assert main(["--diff-file", str(tmp_path / "missing.diff"), "--replay-base-tests", replay_cmd]) == 1
-
+    assert main(["--repo-dir", str(empty_repo), "--base", e1, "--head", e2, "--replay-base-tests", replay_cmd, "--format", "json"]) == 0 and "no base test files found" in capsys.readouterr().err and main(["--diff-file", str(tmp_path / "missing.diff"), "--replay-base-tests", replay_cmd]) == 1
 def test_cloud_policy_receipt_critic_and_fail_modes(tmp_path: Path, monkeypatch, capsys) -> None:
     repo = tmp_path / "repo"; base = _init_repo(repo); pinned_hash = compute_test_ast_hash("tests/test_app.py", (repo / "tests/test_app.py").read_text("utf-8"))
     (repo / "src/app.py").write_text("def add(a, b):\n    return a + b + 0\n", "utf-8"); head = _commit(repo, "touch src"); body_file = tmp_path / "pr_body.md"; body_file.write_text("Fixes cache bug and adds timeout", "utf-8")
