@@ -257,8 +257,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError("--enable-critic requires --critic-endpoint, --critic-model, and ASSERTGATE_CRITIC_API_KEY")
             pr_body = Path(args.pr_body_file).read_text("utf-8") if args.pr_body_file else ""
             try:
-                verdict = run_claim_vs_diff_critic(args.pr_title, pr_body, diff_text, args.critic_endpoint, critic_key, args.critic_model)
-                report.findings.extend(_critic_findings(verdict))
+                result = run_claim_vs_diff_critic(args.pr_title, pr_body, diff_text, args.critic_endpoint, critic_key, args.critic_model)
+                if not result.claims:
+                    has_claims = bool(args.pr_title.strip() or pr_body.strip())
+                    raise CriticError("returned no evaluated claims" if has_claims else "no PR claims provided", status=200 if has_claims else None, retryable=False)
+                verdict = result; report.findings.extend(_critic_findings(verdict))
             except CriticError as exc:
                 if args.fail_mode == "open" and exc.retryable: print(f"assertgate: warning: critic unavailable ({exc})", file=sys.stderr)
                 else: report.errors.append(f"critic: {exc}")

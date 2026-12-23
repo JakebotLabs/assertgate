@@ -104,6 +104,9 @@ def test_cloud_policy_receipt_critic_and_fail_modes(tmp_path: Path, monkeypatch,
         assert (rs["critic_claims_verified"], rs["critic_claims_unsupported"], rs["critic_claims_contradicted"]) == (1, 1, 1)
         assert "return a + b + 0" not in str(state["receipt_raw"]) and len(rs["diff_sha256"]) == 64
         assert main(["--repo-dir", str(repo), "--base", base, "--head", head, "--cloud-url", url, "--repo", "acme/demo", "--policy-file", str(body_file)]) == 1
+        state["critic_verdict"] = {"summary": "empty", "claims": []}
+        assert main(["--repo-dir", str(repo), "--base", base, "--head", head, "--enable-critic", "--fail-mode", "open", "--pr-title", "Cache fix", "--critic-endpoint", f"{url}/v1/critic", "--critic-model", "m", "--format", "json"]) == 1 and any("no evaluated claims" in e for e in json.loads(capsys.readouterr().out)["errors"])
+        assert main(["--repo-dir", str(repo), "--base", base, "--head", head, "--enable-critic", "--critic-endpoint", f"{url}/v1/critic", "--critic-model", "m", "--format", "json"]) == 1 and any("no PR claims provided" in e for e in json.loads(capsys.readouterr().out)["errors"])
         state["policy_status"] = state["critic_status"] = 503
         assert main(["--repo-dir", str(repo), "--base", base, "--head", head, "--cloud-url", url, "--repo", "acme/demo"]) == 1
         assert main(["--repo-dir", str(repo), "--base", base, "--head", head, "--cloud-url", url, "--repo", "acme/demo", "--fail-mode", "open",
