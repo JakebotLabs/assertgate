@@ -7,6 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 for _p in (str(ROOT), str(ROOT / "src")):
     if _p not in sys.path: sys.path.insert(0, _p)
 from assertgate.cli import run_scan
+from assertgate.diff_parser import parse_unified_diff
 from benchmarks.corpus import BenchmarkCase, CORPUS
 
 def build_git_diff(path: str, old_src: str | None, new_src: str | None) -> str:
@@ -16,14 +17,18 @@ def build_git_diff(path: str, old_src: str | None, new_src: str | None) -> str:
     body = list(difflib.unified_diff(old_l, new_l, fromfile=src_p, tofile=dst_p, lineterm="\n")) or [f"--- {src_p}\n", f"+++ {dst_p}\n"]
     return "".join(ln if ln.endswith("\n") else ln + "\n" for ln in [*hdr, *body])
 
-def measure_500_line_diff(lines_per_side: int = 250) -> float:
-    old_s = "\n".join(f"def compute_{i}(x: int) -> int:\n    return x + {i}" for i in range(lines_per_side // 2)) + "\n"
-    new_s = "\n".join(f"def compute_{i}(x: int) -> int:\n    return x + {i + 1}" for i in range(lines_per_side // 2)) + "\n"
+def build_500_line_diff(lines_per_side: int = 250) -> tuple[str, str, str]:
+    old_s = "\n".join(f"def compute_{i}(x: int) -> int: return x + {i}" for i in range(lines_per_side)) + "\n"
+    new_s = "\n".join(f"def compute_{i}(x: int) -> int: return x + {i + 1}" for i in range(lines_per_side)) + "\n"
+    return old_s, new_s, build_git_diff("src/generated_math.py", old_s, new_s)
+def measure_500_line_diff(lines_per_side: int = 250) -> tuple[float, int]:
+    old_s, new_s, diff = build_500_line_diff(lines_per_side)
+    changed = sum(len(f.added_lines) + len(f.removed_lines) for f in parse_unified_diff(diff))
+    if changed != lines_per_side * 2: raise RuntimeError(f"expected {lines_per_side * 2} changed lines, got {changed}")
     t0 = time.perf_counter()
-    rep = run_scan(build_git_diff("src/generated_math.py", old_s, new_s), base_sources={"src/generated_math.py": old_s}, head_sources={"src/generated_math.py": new_s})
-    elapsed = time.perf_counter() - t0
+    rep = run_scan(diff, base_sources={"src/generated_math.py": old_s}, head_sources={"src/generated_math.py": new_s})
     if rep.errors: raise RuntimeError(f"500-line timing scan errors: {rep.errors}")
-    return elapsed
+    return time.perf_counter() - t0, changed
 
 def run_benchmark(cases: tuple[BenchmarkCase, ...] = CORPUS) -> dict[str, Any]:
     tp = fp = tn = fn = 0; errors: list[str] = []; misses: list[dict[str, Any]] = []; by_cat: dict[str, dict[str, int]] = {}
@@ -40,13 +45,14 @@ def run_benchmark(cases: tuple[BenchmarkCase, ...] = CORPUS) -> dict[str, Any]:
             else: fn += 1; misses.append({"case_id": c.case_id, "kind": "FN", "expected": list(c.expected_rules), "got": got})
         elif flagged: fp += 1; misses.append({"case_id": c.case_id, "kind": "FP", "expected": [], "got": got})
         else: tn += 1; cat["correct"] += 1
-    corpus_s, diff500_s = time.perf_counter() - t0, measure_500_line_diff()
+    corpus_s, (diff500_s, diff500_changed) = time.perf_counter() - t0, measure_500_line_diff()
     return {
         "n": len(cases), "tp": tp, "fp": fp, "tn": tn, "fn": fn,
         "recall": round(tp / (tp + fn), 4) if (tp + fn) else 0.0,
         "precision": round(tp / (tp + fp), 4) if (tp + fp) else 0.0,
         "fp_rate": round(fp / (fp + tn), 4) if (fp + tn) else 0.0,
         "corpus_runtime_s": round(corpus_s, 4), "diff_500_runtime_s": round(diff500_s, 4),
+        "diff_500_changed_lines": diff500_changed,
         "errors": errors, "misses": misses, "by_category": by_cat,
     }
 
@@ -71,6 +77,6 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     res = run_benchmark()
     print(json.dumps(res, indent=2) if args.as_json else (format_markdown(res) if args.markdown else json.dumps(res)))
-    return 0 if (not res["errors"] and res["recall"] >= args.min_recall and res["fp_rate"] < args.max_fp_rate and res["diff_500_runtime_s"] < args.max_runtime_s) else 1
+    return 0 if (not res["errors"] and res["recall"] >= args.min_recall and res["fp_rate"] < args.max_fp_rate and res["diff_500_runtime_s"] < args.max_runtime_s and res["diff_500_changed_lines"] == 500) else 1
 
 if __name__ == "__main__": raise SystemExit(main())
