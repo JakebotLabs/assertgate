@@ -9,7 +9,8 @@ from assertgate.rules.ts_js_lexer import _SRC_EXT_RE, tokenize_ts
 
 _PY_EXT_RE, _HEX64_RE, _GLOB_META = re.compile(r"\.pyi?$", re.I), re.compile(r"[0-9a-f]{64}"), frozenset("*?[")
 _PY_SKIP_TOK = frozenset({tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING, tokenize.ENDMARKER})
-_TS_DIRECTIVE_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@[A-Za-z_][\w-]*\b|<\s*reference\b|\b(?:eslint|biome|oxlint|tslint|c8|v8|istanbul|node:coverage|assertgate|theater|pragma|sourceMappingURL|vitest-environment|jest-environment)\b", re.I)
+_TS_DIRECTIVE_RE = re.compile(r"(?<![A-Za-z0-9._%+-])(?:@(?:(?:vitest|jest)-[a-z][\w-]*|ts-(?:check|nocheck|ignore|expect-error)|jsx(?:Frag|ImportSource|Runtime)?|flow|vite-ignore)|[@#]__(?:PURE|NO_SIDE_EFFECTS)__)\b|\b(?:(?:eslint-(?:env|disable|enable)(?:-(?:next-)?line)?|biome-ignore|oxlint-(?:disable|enable)|tslint:(?:disable|enable)|(?:c8|v8)\s+ignore|istanbul\s+(?:ignore|next)|node:coverage\s+(?:disable|enable)|(?:assertgate|theater)\s*:\s*(?:allow|ignore|disable))\b|source(?:Mapping)?URL\s*=|webpack(?:Ignore|ChunkName|Prefetch|Preload|Include|Exclude|Mode|Exports)\s*:)", re.I)
+_TS_TRIPLE_RE, _C_EXT_RE, _SL_EXT_RE = re.compile(r"^\s*<\s*(?:reference|amd-(?:module|dependency))\b", re.I), re.compile(r"\.(?:go|rs|c|h|cc|cpp|cxx|hpp|java|kt|kts|cs|swift|scala|dart|zig|css|scss|less|proto|jsonc)$", re.I), re.compile(r"\.(?:sql|lua|hs)$", re.I)
 
 def _norm_path(raw: str) -> str:
     if "\x00" in raw: raise ValueError("path contains null byte")
@@ -110,16 +111,25 @@ def _tok_counter(text: str, is_py: bool) -> Counter[tuple[str | int, str]]:
     except (tokenize.TokenError, IndentationError): pass
     return out
 
-def _plain_code_lines(lines: Sequence[str]) -> Counter[str]:
-    out, in_blk = Counter(), False
+def _plain_code_lines(lines: Sequence[str], path: str) -> Counter[str]:
+    out, in_blk, is_c, is_sl = Counter(), False, bool(_C_EXT_RE.search(path)), bool(_SL_EXT_RE.search(path))
     for raw in lines:
-        s = raw.strip()
-        while s:
-            if in_blk: j = s.find("*/"); s, in_blk = ("", True) if j == -1 else (s[j + 2 :].strip(), False)
-            elif s.startswith("/*"): in_blk, s = True, s[2:].strip()
-            else: break
-        if s and not s.startswith(("#", "//", "--")): out[s] += 1
+        buf, i, n, q, sp = [], 0, len(raw), "", True
+        while i < n:
+            ch, nxt = raw[i], raw[i + 1 : i + 2]
+            if in_blk:
+                if (j := raw.find("*/", i)) == -1: break
+                in_blk, i, sp = False, j + 2, bool(buf and buf[-1] != " ")
+            elif q: esc = ch == "\\" and q != "`" and i + 1 < n; buf.append(ch + nxt if esc else ch); q, i = ("" if not esc and ch == q else q), i + 1 + esc
+            elif ch == "/" and nxt == "*": in_blk, i = True, i + 2
+            elif (ch == "/" and nxt == "/" and (is_c or i == 0 or raw[i - 1] != ":")) or (ch == "#" and not is_c and (i == 0 or raw[i - 1].isspace())) or (ch == "-" and nxt == "-" and (is_sl or (i == 0 and (i + 2 == n or raw[i + 2].isspace())))): break
+            elif ch.isspace(): sp, i = True, i + 1
+            else: buf.append((" " if sp and buf else "") + ch); q, sp, i = (ch if ch in ("'", '"', "`") else ""), False, i + 1
+        if s := "".join(buf): out[s] += 1
     return out
+
+def _touched_paths(df: DiffFile, old_p: str, new_p: str) -> list[str]:
+    return ([new_p] if new_p and df.status != "deleted" else []) + ([old_p] if old_p and df.status != "copied" and old_p != new_p else [])
 
 def _has_substantive_delta(df: DiffFile, path: str) -> bool:
     if df.is_binary or df.status == "deleted" or not df.added_lines: return False
@@ -127,7 +137,7 @@ def _has_substantive_delta(df: DiffFile, path: str) -> bool:
     for h in df.hunks:
         if any(ln.kind == "add" for ln in h.lines):
             old_ls, new_ls = [ln.content for ln in h.lines if ln.kind in ("ctx", "del")], [ln.content for ln in h.lines if ln.kind in ("ctx", "add")]
-            if (_tok_counter("\n".join(new_ls), is_py) - _tok_counter("\n".join(old_ls), is_py)) if (is_py or is_ts) else (_plain_code_lines(new_ls) - _plain_code_lines(old_ls)): return True
+            if (_tok_counter("\n".join(new_ls), is_py) - _tok_counter("\n".join(old_ls), is_py)) if (is_py or is_ts) else (_plain_code_lines(new_ls, path) - _plain_code_lines(old_ls, path)): return True
     return False
 
 def compute_test_ast_hash(path: str, source: str) -> str:
@@ -136,7 +146,7 @@ def compute_test_ast_hash(path: str, source: str) -> str:
         payload = ast.dump(ast.parse(source, filename=path), annotate_fields=True, include_attributes=False).encode("utf-8")
     elif _SRC_EXT_RE.search(path):
         toks, comments = tokenize_ts(source)
-        dirs = [ln for cm in comments if (norm := [s for raw in cm.text.splitlines() if (s := raw.lstrip(" \t*").rstrip())]) and (cm.text.startswith(("/", "!")) or _TS_DIRECTIVE_RE.search("\n".join(norm))) for ln in norm]
+        dirs = [ln for cm in comments if (norm := [s for raw in cm.text.splitlines() if (s := raw.lstrip(" \t*").rstrip())]) and ((cm.text.startswith("/") and _TS_TRIPLE_RE.match(cm.text[1:])) or _TS_DIRECTIVE_RE.search("\n".join(norm))) for ln in norm]
         payload = json.dumps({"t": [(t.kind, t.val) for t in toks], "d": dirs}, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     else:
         payload = source.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
@@ -178,7 +188,7 @@ def evaluate_holdout_policy(files: Sequence[DiffFile], policy: CloudPolicyBundle
         except ValueError as exc: findings.append(_pv(f.path, _first_line(f), f"invalid diff path: {exc}", "path_validation"))
     if policy.locked_paths and (locked := _valid_pats(policy.locked_paths, "locked_paths", findings)):
         for f, old_p, new_p in norm_files:
-            for p in ([new_p] if new_p and f.status != "deleted" else []) + ([old_p] if old_p and f.status != "copied" and old_p != new_p else []):
+            for p in _touched_paths(f, old_p, new_p):
                 if hit := next((pat for pat in locked if _match_path(pat, p)), None): findings.append(_pv(p, _first_line(f), f"modified locked path matching {hit!r}", "locked_paths"))
     if policy.max_added_lines is not None and (total := sum(len(f.added_lines) for f in files if not f.is_binary)) > policy.max_added_lines:
         findings.append(_pv("", 0, f"PR adds {total} lines, exceeding max_added_lines={policy.max_added_lines}", "max_added_lines"))
@@ -187,7 +197,7 @@ def evaluate_holdout_policy(files: Sequence[DiffFile], policy: CloudPolicyBundle
         for src_pat, test_pats in policy.required_test_pairings.items():
             vsrc, vdst = _valid_pats((src_pat,), "required_test_pairings", findings), _valid_pats(test_pats, "required_test_pairings", findings)
             if vsrc and vdst and not any(_match_path(tp, up) for tp in vdst for up in updated):
-                findings.extend(_pv(np, _first_line(f), f"changed {np} without updating a test matching {vdst}", "required_test_pairings") for f, _, np in norm_files if np and f.status != "deleted" and not f.is_binary and _match_path(vsrc[0], np) and not any(_match_path(tp, np) for tp in vdst))
+                findings.extend(_pv(hp, _first_line(f), f"changed {hp} without updating a test matching {vdst}", "required_test_pairings") for f, old_p, new_p in norm_files if not f.is_binary and (hp := next((p for p in _touched_paths(f, old_p, new_p) if _match_path(vsrc[0], p) and not any(_match_path(tp, p) for tp in vdst)), None)))
     if policy.pinned_test_hashes: findings.extend(_check_pinned(norm_files, policy.pinned_test_hashes, file_sources))
     if policy.denied_patterns:
         compiled = []

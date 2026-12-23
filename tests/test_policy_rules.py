@@ -27,26 +27,22 @@ def test_locked_paths_and_globs_renames_and_copies() -> None:
     assert [h.symbol for h in bad_hits] == ["locked_paths", "required_test_pairings", "required_test_pairings"] and all("invalid" in h.message for h in bad_hits)
 
 def test_max_added_lines_and_required_test_pairings() -> None:
-    src_d = "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-x=1\n+x=2\n"
-    src_only = parse_unified_diff("diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1,3 @@\n-x=1\n+x=2\n+y=3\n+z=4\n")
-    hits = evaluate_holdout_policy(src_only, CloudPolicyBundle(max_added_lines=2, required_test_pairings={"src/**": ("tests/**",)}))
+    def d(path: str, body: str) -> str: return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{body}"
+    src_d, pol = d("src/app.py", "@@ -1 +1 @@\n-x=1\n+x=2\n"), CloudPolicyBundle(required_test_pairings={"src/**": ("tests/**",)})
+    hits = evaluate_holdout_policy(parse_unified_diff(d("src/app.py", "@@ -1 +1,3 @@\n-x=1\n+x=2\n+y=3\n+z=4\n")), CloudPolicyBundle(max_added_lines=2, required_test_pairings={"src/**": ("tests/**",)}))
     assert [(h.symbol, h.path) for h in hits] == [("max_added_lines", ""), ("required_test_pairings", "src/app.py")]
     for non_sub in (
-        "diff --git a/tests/test_app.py b/tests/test_app.py\n--- a/tests/test_app.py\n+++ b/tests/test_app.py\n@@ -1,2 +1 @@\n-assert True\n assert 1 == 1\n",
-        "diff --git a/tests/test_app.py b/tests/test_app.py\nnew file mode 100644\n",
-        "diff --git a/tests/test_app.py b/tests/test_app.py\n--- a/tests/test_app.py\n+++ b/tests/test_app.py\n@@ -1 +1,3 @@\n+\n+   \n assert 1 == 1\n",
-        "diff --git a/tests/test_app.py b/tests/test_app.py\n--- a/tests/test_app.py\n+++ b/tests/test_app.py\n@@ -1,2 +1,2 @@\n-assert True\n+# formatting only\n assert 1 == 1\n",
-        "diff --git a/tests/app.test.ts b/tests/app.test.ts\n--- a/tests/app.test.ts\n+++ b/tests/app.test.ts\n@@ -1 +1,5 @@\n+// note\n+/*\n+ * block note\n+ */\n expect(1).toBe(1);\n",
-        "diff --git a/tests/app_test.go b/tests/app_test.go\n--- a/tests/app_test.go\n+++ b/tests/app_test.go\n@@ -1 +1,4 @@\n+/*\n+ note\n+*/\n assertEq(1, 1)\n",
-        "diff --git a/tests/test_app.py b/tests/test_app.py\n--- a/tests/test_app.py\n+++ b/tests/test_app.py\n@@ -1,2 +1,3 @@\n         x = 1\n     return x\n+        # only a comment\n",
+        d("tests/test_app.py", "@@ -1,2 +1 @@\n-assert True\n assert 1 == 1\n"), "diff --git a/tests/test_app.py b/tests/test_app.py\nnew file mode 100644\n", d("tests/test_app.py", "@@ -1 +1,3 @@\n+\n+   \n assert 1 == 1\n"),
+        d("tests/test_app.py", "@@ -1,2 +1,2 @@\n-assert True\n+# formatting only\n assert 1 == 1\n"), d("tests/app.test.ts", "@@ -1 +1,5 @@\n+// note\n+/*\n+ * block note\n+ */\n expect(1).toBe(1);\n"), d("tests/app_test.go", "@@ -1 +1,4 @@\n+/*\n+ note\n+*/\n assertEq(1, 1)\n"),
+        d("tests/app_test.go", "@@ -1 +1 @@\n-assertEq(1, 1)\n+assertEq(1, 1) // formatting only\n"), d("tests/app_test.go", "@@ -1 +1 @@\n-assertEq(1, 1)\n+assertEq(1, /* note */ 1)\n"), d("tests/app_test.sh", "@@ -1 +1 @@\n-check_ok\n+check_ok # note\n"),
+        d("tests/query_test.sql", "@@ -1 +1 @@\n-SELECT 1\n+SELECT 1 -- note\n"), d("tests/test_app.py", "@@ -1,2 +1,3 @@\n         x = 1\n     return x\n+        # only a comment\n"),
     ):
-        assert [(h.symbol, h.path) for h in evaluate_holdout_policy(parse_unified_diff(src_d + non_sub), CloudPolicyBundle(required_test_pairings={"src/**": ("tests/**",)}))] == [("required_test_pairings", "src/app.py")]
-    for good in (
-        "diff --git a/tests/test_app.py b/tests/test_app.py\n--- a/tests/test_app.py\n+++ b/tests/test_app.py\n@@ -1 +1,2 @@\n pass\n+assert x == 2\n",
-        "diff --git a/tests/test_app.py b/tests/test_app.py\n--- a/tests/test_app.py\n+++ b/tests/test_app.py\n@@ -1,2 +1,3 @@\n         x = 1\n     return x\n+        assert x == 2\n",
-    ):
-        assert evaluate_holdout_policy(parse_unified_diff(src_d + good), CloudPolicyBundle(max_added_lines=2, required_test_pairings={"src/**": ("tests/**",)})) == []
-    assert evaluate_holdout_policy(parse_unified_diff("diff --git a/src/app.test.ts b/src/app.test.ts\n--- a/src/app.test.ts\n+++ b/src/app.test.ts\n@@ -1 +1 @@\n-a\n+b\n"), CloudPolicyBundle(required_test_pairings={"src/**": ("**/*.test.ts",)})) == []
+        assert [(h.symbol, h.path) for h in evaluate_holdout_policy(parse_unified_diff(src_d + non_sub), pol)] == [("required_test_pairings", "src/app.py")]
+    goods = (d("tests/test_app.py", "@@ -1 +1,2 @@\n pass\n+assert x == 2\n"), d("tests/test_app.py", "@@ -1,2 +1,3 @@\n         x = 1\n     return x\n+        assert x == 2\n"), d("tests/app_test.go", '@@ -1 +1 @@\n-url := "https://a.test"\n+url := "https://b.test"\n'), d("tests/app_test.rs", "@@ -1 +1,2 @@\n fn f() {}\n+#[test]\n"), d("tests/app_test.txt", "@@ -1 +1 @@\n-run --old\n+run --new\n"))
+    for good in goods: assert evaluate_holdout_policy(parse_unified_diff(src_d + good), CloudPolicyBundle(max_added_lines=2, required_test_pairings={"src/**": ("tests/**",)})) == []
+    del_s, ren_s = "diff --git a/src/app.py b/dev/null\ndeleted file mode 100644\n--- a/src/app.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x=1\n", "diff --git a/src/app.py b/other/app.py\nrename from src/app.py\nrename to other/app.py\n"
+    assert [(h.symbol, h.path) for h in evaluate_holdout_policy(parse_unified_diff(del_s), pol)] == [(h.symbol, h.path) for h in evaluate_holdout_policy(parse_unified_diff(ren_s), pol)] == [("required_test_pairings", "src/app.py")]
+    assert evaluate_holdout_policy(parse_unified_diff(del_s + goods[0]), pol) == [] and evaluate_holdout_policy(parse_unified_diff(d("src/app.test.ts", "@@ -1 +1 @@\n-a\n+b\n")), CloudPolicyBundle(required_test_pairings={"src/**": ("**/*.test.ts",)})) == []
 
 def test_pinned_test_hashes_python_ts_and_tamper_modes() -> None:
     py_orig, py_fmt, py_bad = "def test_sum():\n    assert 1 + 1 == 2\n", "# note\ndef test_sum():\n    assert (1 + 1) == 2  # ok\n", "def test_sum():\n    assert 1 + 1 == 3\n"
@@ -54,7 +50,9 @@ def test_pinned_test_hashes_python_ts_and_tamper_modes() -> None:
     assert compute_test_ast_hash("tests/test_a.py", py_orig) == compute_test_ast_hash("tests/test_a.py", py_fmt) != compute_test_ast_hash("tests/test_a.py", py_bad)
     base_ts = compute_test_ast_hash("tests/a.test.ts", ts_orig)
     assert base_ts == compute_test_ast_hash("tests/a.test.ts", ts_fmt) != compute_test_ast_hash("tests/a.test.ts", ts_bad)
-    for pragma in ("// @vitest-environment node\n", "/*\n * @jest-environment\n * jsdom\n */\n", '/// <reference types="vitest/globals" />\n', "// @ts-nocheck\n", "/* c8 ignore next */\n"):
+    for prose in ("// ask @alice\n", "/** @param x number\n * @returns boolean */\n", "/// ordinary prose\n", "/*! license by @alice */\n", "// mention eslint or c8 in prose\n"):
+        assert compute_test_ast_hash("tests/a.test.ts", prose + ts_orig) == base_ts
+    for pragma in ("// @vitest-environment node\n", "/*\n * @jest-environment\n * jsdom\n */\n", '/// <reference types="vitest/globals" />\n', "// @ts-nocheck\n", "/* c8 ignore next */\n", "// eslint-disable-next-line\n", "/* @jsxImportSource react */\n", "// assertgate: allow: reason\n"):
         assert compute_test_ast_hash("tests/a.test.ts", pragma + ts_orig) != base_ts
     assert compute_test_ast_hash("tests/a.test.ts", "// @vitest-environment node\n" + ts_orig) != compute_test_ast_hash("tests/a.test.ts", "// @vitest-environment jsdom\n" + ts_orig)
     assert compute_test_ast_hash("tests/data.txt", "a\r\nb\n") == hashlib.sha256(b"a\nb\n").hexdigest()
