@@ -11,6 +11,9 @@ license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = []
 
+[project.scripts]
+assertgate = "assertgate.cli:main"
+
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 ts = ["tree-sitter>=0.23", "tree-sitter-typescript>=0.23", "tree-sitter-javascript>=0.23"]
