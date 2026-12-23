@@ -7,8 +7,9 @@ from assertgate.models import CloudPolicyBundle, DiffFile, Finding, RuleId, Seve
 from assertgate.rules.ts_js_lexer import Tok, _SRC_EXT_RE, tokenize_ts
 _PY_EXT_RE, _HEX64_RE, _GLOB_META = re.compile(r"\.pyi?$", re.I), re.compile(r"[0-9a-f]{64}"), frozenset("*?[")
 _PY_SKIP_TOK = frozenset({tokenize.COMMENT, tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING, tokenize.ENDMARKER})
-_NL_SAFE_PREV, _NL_SAFE_NEXT, _NL_UNSAFE_OP, _NL_RESTRICTED_KW = frozenset("([{;,?:"), frozenset(")]};,"), frozenset({"++", "--", "=>", "...", ">", ">>", ">>>"}), frozenset({"return", "throw", "break", "continue", "yield", "async", "type"})
+_NL_SAFE_PREV, _NL_SAFE_NEXT, _NL_UNSAFE_OP, _NL_UNSAFE_NEXT_OP, _NL_RESTRICTED_KW = frozenset("([{;,?:"), frozenset(")]};,"), frozenset({"++", "--", "=>", "...", ">", ">>", ">>>"}), frozenset({"++", "--", "=>", "...", "!", "~"}), frozenset({"return", "throw", "break", "continue", "yield", "async", "type", "debugger"})
 _TS_DIRECTIVE_RE = re.compile(r"(?<![A-Za-z0-9._%+-])(?:@(?:(?:vitest|jest)-[a-z][\w-]*|ts-(?:check|nocheck|ignore|expect-error)|jsx(?:Frag|ImportSource|Runtime)?|flow|vite-ignore)|[@#]__(?:PURE|NO_SIDE_EFFECTS)__)\b|\b(?:(?:eslint-(?:env|disable|enable)(?:-(?:next-)?line)?|biome-ignore|oxlint-(?:disable|enable)|tslint:(?:disable|enable)|(?:c8|v8)\s+ignore|istanbul\s+(?:ignore|next)|node:coverage\s+(?:disable|enable)|(?:assertgate|theater)\s*:\s*(?:allow|ignore|disable))\b|source(?:Mapping)?URL\s*=|webpack(?:Ignore|ChunkName|Prefetch|Preload|Include|Exclude|Mode|Exports)\s*:)", re.I)
+_PY_DIR_RE = re.compile(r"(?:(?:assertgate|theater)\s*:\s*(?:allow|ignore|disable)|type\s*:\s*ignore|(?:flake8|ruff)\s*:\s*noqa|pylint\s*:\s*(?:disable|enable|skip-file)|nosec|nosemgrep)\b|(?:pragma|(?:based)?pyright|mypy)\s*:\s*\S|coding[:=]\s*[-\w.]+|(?:^#|\s#)\s*noqa\b", re.I)
 _TS_TRIPLE_RE, _C_EXT_RE, _SL_EXT_RE = re.compile(r"^\s*<\s*(?:reference|amd-(?:module|dependency))\b", re.I), re.compile(r"\.(?:go|rs|c|h|cc|cpp|cxx|hpp|java|kt|kts|cs|swift|scala|dart|zig|css|scss|less|proto|jsonc)$", re.I), re.compile(r"\.(?:sql|lua|hs)$", re.I)
 def _norm_path(raw: str) -> str:
     if "\x00" in raw: raise ValueError("path contains null byte")
@@ -24,9 +25,8 @@ def _compile_pat(pattern: str) -> tuple[bool, str]:
     if pat and not is_dir and any(c in _GLOB_META for c in pat): _glob_regex(pat)
     return is_dir, pat
 def _check_pat(pattern: str, name: str) -> str:
-    try: _compile_pat(pattern)
+    try: _compile_pat(pattern); return pattern
     except (re.error, ValueError) as exc: raise ValueError(f"invalid {name} pattern {pattern!r}: {exc}") from exc
-    return pattern
 def _valid_pats(patterns: Sequence[str], symbol: str, findings: list[Finding]) -> list[str]:
     ok = []
     for pat in patterns:
@@ -80,30 +80,32 @@ def _match_path(pattern: str, path: str) -> bool:
     try: is_dir, pat = _compile_pat(pattern)
     except (re.error, ValueError): return False
     return bool(pat) and ((path == pat or path.startswith(pat + "/")) if is_dir else (bool(_glob_regex(pat).match(path)) if any(c in _GLOB_META for c in pat) else path == pat))
-def _is_subseq(sub: Sequence[object], seq: Sequence[object]) -> bool:
-    it = iter(seq); return all(item in it for item in sub)
+def _is_subseq(sub: Sequence[object], seq: Sequence[object]) -> bool: it = iter(seq); return all(item in it for item in sub)
 def _py_seq(text: str) -> list[tuple[int | str, str | int]] | None:
     src = text if text.endswith("\n") else text + "\n"
     def _lex(s: str, skip_ln: int) -> list[tuple[int | str, str | int]]:
-        lines, out, start = s.splitlines(), [], True
+        out, start, dep, raw_dep = [], True, 0, []
         for tok in tokenize.generate_tokens(io.StringIO(s).readline):
+            if tok.type in (tokenize.INDENT, tokenize.DEDENT): dep += 1 if tok.type == tokenize.INDENT else -1; continue
             if tok.start[0] <= skip_ln or tok.type in _PY_SKIP_TOK: continue
             if tok.type == tokenize.NEWLINE: out.append(("nl", "")); start = True
             else:
-                if start: out.append(("col", len(lines[tok.start[0] - 1][:tok.start[1]].expandtabs()))); start = False
+                if start: raw_dep.append(len(out)); out.append(("dep", dep)); start = False
                 out.append((tok.type, tok.string))
+        if raw_dep and (base := min(int(out[i][1]) for i in raw_dep)):
+            for i in raw_dep: out[i] = ("dep", int(out[i][1]) - base)
         return out
     try: return _lex(src, 0)
     except IndentationError:
         cands = [(len((ws := ln[: len(ln) - len(ln.lstrip(" \t"))]).expandtabs()), ws) for ln in src.splitlines() if (st := ln.lstrip(" \t")) and not st.startswith("#")]
         if not cands: return None
-        seen = {w: ws for w, ws in cands if w < cands[0][0]}
+        seen = {0: "", **{w: ws for w, ws in cands if w < cands[0][0]}}
         try: return _lex("".join(f"{seen[w]}if 1:\n" for w in sorted(seen)) + src, len(seen))
         except (tokenize.TokenError, IndentationError): return None
     except tokenize.TokenError: return None
 def _needs_nl(prev: Tok, tok: Tok) -> bool:
     if tok.line <= prev.line + prev.val.count("\n") or (prev.kind in ("punc", "op") and prev.val in _NL_SAFE_PREV) or (tok.kind == "punc" and tok.val in _NL_SAFE_NEXT) or (prev.kind == "op" and prev.val not in _NL_UNSAFE_OP): return False
-    return not (((tok.kind == "punc" and tok.val == "." and prev.kind != "num") or (tok.kind == "op" and tok.val == "?.")) and (prev.kind != "id" or prev.val not in _NL_RESTRICTED_KW))
+    return False if not (prev.kind == "id" and prev.val in _NL_RESTRICTED_KW) and ((tok.kind == "op" and tok.val not in _NL_UNSAFE_NEXT_OP) or (tok.kind == "punc" and (tok.val == ":" or (tok.val == "." and prev.kind != "num")))) else True
 def _ts_norm(source: str) -> list[tuple[object, ...]]:
     toks, comments = tokenize_ts(source.replace("\r\n", "\n").replace("\r", "\n"))
     dirs = [(cm.pos, cm.line, cm.end_line, tuple(norm)) for cm in comments if (norm := [s for raw in cm.text.splitlines() if (s := raw.lstrip(" \t*").rstrip())]) and ((cm.text.startswith("/") and _TS_TRIPLE_RE.match(cm.text[1:])) or _TS_DIRECTIVE_RE.search("\n".join(norm)))]
@@ -144,9 +146,16 @@ def _has_substantive_delta(df: DiffFile, path: str) -> bool:
             old_s, new_s = (_py_seq("\n".join(old_ls)), _py_seq("\n".join(new_ls))) if is_py else ((_ts_norm("\n".join(old_ls)), _ts_norm("\n".join(new_ls))) if is_ts else (_plain_code_lines(old_ls, path), _plain_code_lines(new_ls, path)))
             if not _is_subseq([ln for ln in new_ls if ln.strip()], [ln for ln in old_ls if ln.strip()]) if (old_s is None or new_s is None) else not _is_subseq(new_s, old_s): return True
     return False
+def _py_dirs(tree: ast.Module, source: str) -> list[tuple[bool, tuple[int, ...], int, str]]:
+    stmts, out, last_ln = sorted(((n.lineno, n.col_offset, n.end_lineno or n.lineno) for n in ast.walk(tree) if isinstance(n, ast.stmt))), [], 0
+    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+        if tok.type == tokenize.COMMENT and _PY_DIR_RE.search(tok.string):
+            ln = tok.start[0]; out.append((ln == last_ln, tuple(i for i, (sl, _, el) in enumerate(stmts) if sl <= ln <= el), next((i for i, (sl, _, _) in enumerate(stmts) if sl > ln), -1), " ".join(tok.string.split())))
+        elif tok.type not in _PY_SKIP_TOK and tok.type != tokenize.NEWLINE: last_ln = max(last_ln, tok.end[0])
+    return out
 def compute_test_ast_hash(path: str, source: str) -> str:
     """Return lowercase SHA-256 hex digest of a normalized AST or token stream."""
-    if _PY_EXT_RE.search(path): payload = ast.dump(ast.parse(source, filename=path), annotate_fields=True, include_attributes=False).encode("utf-8")
+    if _PY_EXT_RE.search(path): tree = ast.parse(source, filename=path); payload = json.dumps({"a": ast.dump(tree, annotate_fields=True, include_attributes=False), "d": _py_dirs(tree, source)}, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     elif _SRC_EXT_RE.search(path): payload = json.dumps(_ts_norm(source), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     else: payload = source.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
