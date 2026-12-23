@@ -69,6 +69,15 @@ class DiffHunk:
     lines: tuple[DiffLine, ...] = ()
 
 
+@dataclass(frozen=True)
+class CloudPolicyBundle:
+    locked_paths: tuple[str, ...] = ()
+    max_added_lines: int | None = None
+    required_test_pairings: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    pinned_test_hashes: dict[str, str] = field(default_factory=dict)
+    denied_patterns: tuple[str, ...] = ()
+
+
 @dataclass
 class DiffFile:
     old_path: str | None
