@@ -9,9 +9,8 @@ _STRONG_M = frozenset({"toBe", "toEqual", "toStrictEqual", "toMatchObject", "toH
 _NULL_M, _THROWS_M = {"toBeNull": "L:null:None", "toBeUndefined": "L:undef:None"}, frozenset({"toThrow", "toThrowError", "toThrowErrorMatchingSnapshot", "toThrowErrorMatchingInlineSnapshot"})
 _ASSERT_WEAK, _ASSERT_THROWS, _RT_SKIP, _EXIT_ROOTS, _PROC_MODS, _NON_DECL = frozenset({"ok", "notEqual", "notStrictEqual", "notDeepEqual", "notDeepStrictEqual", "match", "doesNotMatch", "ifError"}), frozenset({"throws", "rejects"}), frozenset({"t", "ctx", "context", "this", "test"}), frozenset({"process", "Deno"}), frozenset({"process", "node:process"}), frozenset({".", "?.", "new"})
 _MUT_TS_METHODS = frozenset({"push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin", "set", "delete", "clear", "add"})
-_ASSIGN_OPS = frozenset({"=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??=", "&=", "|=", "^=", "<<=", ">>=", ">>>="})
-_INC_ASSIGN_OPS = _ASSIGN_OPS | {"++", "--"}
-_MUT_KW_OPS = frozenset({"in", "instanceof", "as", "satisfies"})
+_INC_ASSIGN_OPS, _MUT_KW_OPS = frozenset({"=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??=", "&=", "|=", "^=", "<<=", ">>=", ">>>=", "++", "--"}), frozenset({"in", "instanceof", "as", "satisfies"})
+_PRIM_BIN, _PRIM_PRE = frozenset({"===", "!==", "==", "!=", "<", "<=", ">", ">=", "+", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>", ">>>", "in", "instanceof"}), frozenset({"!", "~", "+", "-", "typeof", "void"})
 _Sig, _ExitKey = tuple[str, tuple[str, ...]], tuple[str, tuple[str, ...], str]
 _tok_sig = lambda expr: f"L:{lv[0]}:{lv[1]!r}" if (lv := _lit_val(t := _unwrap(expr))) is not None else "E:" + " ".join(f"{x.kind}:{x.val}" for x in t)
 _pair_sig, _expr_ops = (lambda k, a, b: (k, (a, b) if a <= b else (b, a))), (lambda expr: [_tok_sig(expr)] if _unwrap(expr) else [])
@@ -82,36 +81,55 @@ def _stmt_rhs_end(toks: list[Tok], start: int, be: int, m: dict[int, int], is_ts
     return r
 def _pattern_ids(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool) -> list[str]:
     if s >= e: return []
-    if toks[s].kind == "id": return [toks[s].val]
-    return [nm for ea, eb in (_arg_bounds(toks, s, m[s], m, is_ts) if toks[s].val in ("{", "[") and s in m and m[s] < e else ()) for st in (ea + (ea < eb and toks[ea].val == "..."),) if st < eb for nm in ((_pattern_ids(toks, st + 2, eb, m, is_ts) if st + 1 < eb and toks[st + 1].val == ":" else ([toks[st].val] if toks[st].kind == "id" else [])) if toks[s].val == "{" else _pattern_ids(toks, st, eb, m, is_ts))]
-_rhs_ids = lambda rhs: {x.val for i, x in enumerate(rhs) if x.kind == "id" and _is_bare(rhs, i) and not (i + 1 < len(rhs) and rhs[i + 1].val == ":" and (i == 0 or rhs[i - 1].val in ("{", ","))) and not (i > 0 and rhs[i - 1].val in ("as", "satisfies"))}
+    return [toks[s].val] if toks[s].kind == "id" else [nm for ea, eb in (_arg_bounds(toks, s, m[s], m, is_ts) if toks[s].val in ("{", "[") and s in m and m[s] < e else ()) for st in (ea + (ea < eb and toks[ea].val == "..."),) if st < eb for nm in ((_pattern_ids(toks, st + 2, eb, m, is_ts) if st + 1 < eb and toks[st + 1].val == ":" else ([toks[st].val] if toks[st].kind == "id" else [])) if toks[s].val == "{" else _pattern_ids(toks, st, eb, m, is_ts))]
+def _split_top(rhs: list[Tok], seps: frozenset[str]) -> list[tuple[int, int]]:
+    out, st, d = [], 0, 0
+    for i, x in enumerate(rhs):
+        d += (x.val in "([{") - (x.val in ")]}")
+        if d == 0 and x.val in seps: out.append((st, i)); st = i + 1
+    return [*out, (st, len(rhs))]
+def _rhs_ids(rhs: list[Tok]) -> set[str]:
+    if not (rhs := _unwrap(rhs)): return set()
+    d = qm = qc = 0
+    for i, x in enumerate(rhs):
+        d += (x.val in "([{") - (x.val in ")]}")
+        if d == 0 and x.val == "?": qm, qc = (i if qm < 0 else qm), qc + 1
+        elif d == 0 and x.val == ":" and qm >= 0 and (qc := qc - 1) == 0: return _rhs_ids(rhs[qm + 1 : i]) | _rhs_ids(rhs[i + 1 :])
+    if len(ors := _split_top(rhs, frozenset({"||", "??"}))) > 1: return {nm for a, b in ors for nm in _rhs_ids(rhs[a:b])}
+    if len(ands := _split_top(rhs, frozenset({"&&"}))) > 1: return _rhs_ids(rhs[ands[-1][0] : ands[-1][1]])
+    if rhs[0].val in _PRIM_PRE or len(_split_top(rhs, _PRIM_BIN)) > 1 or (len(rhs) >= 2 and rhs[-1].val == "length" and rhs[-2].val in (".", "?.")): return set()
+    if (d := 0) == 0 and rhs[0].val in ("{", "[") and rhs[-1].val == ("}" if rhs[0].val == "{" else "]") and not any((d := d + (t.val in "([{") - (t.val in ")]}")) == 0 and k < len(rhs) - 1 for k, t in enumerate(rhs)):
+        return {nm for a, b in _split_top(rhs[1:-1], frozenset({","})) for sp in (a < b and rhs[1 + a].val == "...",) for it in (rhs[1 + a + sp : 1 + b],) for c0 in (_split_top(it, frozenset({":"}))[0][1] if rhs[0].val == "{" and not sp else len(it),) for nm in _rhs_ids(it[c0 + 1 :] if c0 < len(it) else it)}
+    return {x.val for i, x in enumerate(rhs) if x.kind == "id" and _is_bare(rhs, i) and not (i > 0 and rhs[i - 1].val in ("as", "satisfies"))}
 def _collect_mutated_ids(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool) -> set[str]:
-    bad: set[str] = set(); const_cnt: Counter[str] = Counter(); edges: dict[str, set[str]] = {}; i = bs
+    rebound: set[str] = set(); heap_mut: set[str] = set(); const_cnt: Counter[str] = Counter(); edges: dict[str, set[str]] = {}; i = bs
     while i < be:
-        t = toks[i]; prev_decl = i > bs and toks[i - 1].kind == "id" and toks[i - 1].val in ("const", "let", "var") and _is_bare(toks, i - 1)
-        if t.val in ("{", "[") and i in m and m[i] < be and prev_decl:
-            q = _skip_type(toks, m[i] + 1, be, m, is_ts, ("=", ";", ",", "of"))
-            if q + 1 < be and toks[q].val in ("=", "of"):
-                rids = _rhs_ids(toks[q + 1 : _stmt_rhs_end(toks, q + 1, be, m, is_ts)])
-                for nm in _pattern_ids(toks, i, m[i] + 1, m, is_ts): edges.setdefault(nm, set()).update(rids); const_cnt[nm] += int(toks[i - 1].val == "const" and toks[q].val == "=")
+        t, prev = toks[i], (toks[i - 1] if i > bs else None); prev_decl = prev is not None and prev.kind == "id" and prev.val in ("const", "let", "var") and _is_bare(toks, i - 1)
+        if t.val in ("{", "[") and i in m and m[i] < be and (prev_decl or prev is None or prev.val not in (":", "|", "&")):
+            lo, hi = i, m[i] + 1
+            while not prev_decl and lo > bs and toks[lo - 1].val == "(" and hi < be and m.get(lo - 1) == hi: lo, hi = lo - 1, hi + 1
+            q = _skip_type(toks, hi, be, m, is_ts, ("=", ";", ",", "of")) if prev_decl else hi
+            if q + 1 < be and (toks[q].val == "=" or (toks[q].val == "of" and (prev_decl or (lo > bs and toks[lo - 1].val == "(")))):
+                rids, is_cd = _rhs_ids(toks[q + 1 : _stmt_rhs_end(toks, q + 1, be, m, is_ts)]), (prev_decl and prev.val == "const" and toks[q].val == "=")
+                for nm in _pattern_ids(toks, i, m[i] + 1, m, is_ts): edges.setdefault(nm, set()).update(rids); const_cnt[nm] += int(is_cd); (None if is_cd else rebound.add(nm))
         elif t.kind == "id" and _is_bare(toks, i):
-            is_cd = prev_decl and toks[i - 1].val == "const"; const_cnt[t.val] += int(is_cd)
-            if (i > bs and (toks[i - 1].val in ("++", "--") or (toks[i - 1].kind == "id" and toks[i - 1].val == "delete" and _is_bare(toks, i - 1)))) or (not is_cd and i + 1 < be and toks[i + 1].val in _INC_ASSIGN_OPS): bad.add(t.val)
+            is_cd, pre_inc = (prev_decl and prev.val == "const"), (prev is not None and prev.val in ("++", "--")); const_cnt[t.val] += int(is_cd)
+            heap_mut.add(t.val) if prev is not None and prev.kind == "id" and prev.val == "delete" and _is_bare(toks, i - 1) else (rebound.add(t.val) if pre_inc or (not is_cd and i + 1 < be and toks[i + 1].val in _INC_ASSIGN_OPS) else None)
             q = _skip_type(toks, i + 1, be, m, is_ts, ("=", ";", ",", "of"))
             if q + 1 < be and toks[q].val in ("=", "of") and (q == i + 1 or prev_decl): edges.setdefault(t.val, set()).update(_rhs_ids(toks[q + 1 : _stmt_rhs_end(toks, q + 1, be, m, is_ts)]))
             j = i + 1
             while j < be:
-                if toks[j].val == "!" and is_ts: j += 1; continue
-                if toks[j].val in (".", "?.") and j + 1 < be and toks[j + 1].kind == "id":
-                    if toks[j + 1].val in _MUT_TS_METHODS and j + 2 < be and toks[j + 2].val == "(": bad.add(t.val); break
-                    j += 2; continue
-                if toks[j].val == "[" and j in m and m[j] < be: j = m[j] + 1; continue
-                break
-            if j > i + 1 and j < be and toks[j].val in _INC_ASSIGN_OPS: bad.add(t.val)
+                if toks[j].val == "!" and is_ts: j += 1
+                elif toks[j].val in (".", "?.") and j + 1 < be and toks[j + 1].kind == "id":
+                    if toks[j + 1].val in _MUT_TS_METHODS and j + 2 < be and toks[j + 2].val == "(": heap_mut.add(t.val); break
+                    j += 2
+                elif toks[j].val == "[" and j in m and m[j] < be: j = m[j] + 1
+                else: break
+            if j > i + 1 and (pre_inc or (j < be and toks[j].val in _INC_ASSIGN_OPS)): heap_mut.add(t.val)
         i += 1
-    bad.update(nm for nm, cnt in const_cnt.items() if cnt > 1); queue = list(bad)
-    while queue: [(bad.add(s), queue.append(s)) for s in edges.get(queue.pop(), ()) if s not in bad]
-    return bad
+    rebound.update(nm for nm, cnt in const_cnt.items() if cnt > 1); queue = list(heap_mut)
+    while queue: [(heap_mut.add(s), queue.append(s)) for s in edges.get(queue.pop(), ()) if s not in heap_mut]
+    return rebound | heap_mut
 def _is_simple_await_operand(toks: list[Tok]) -> bool:
     if not toks: return False
     d = 0
@@ -140,10 +158,8 @@ def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: b
         if t.kind == "id" and t.val == "const" and depth == 0 and _is_bare(toks, i) and i + 1 < be and toks[i + 1].kind == "id":
             nm, q = toks[i + 1].val, _skip_type(toks, i + 2, be, m, is_ts, ("=", ";", ","))
             if q + 1 < be and toks[q].val == "=" and nm not in mutated:
-                re_ = _stmt_rhs_end(toks, q + 1, be, m, is_ts)
-                rhs = toks[q + 1 : re_]
-                if rhs and (re_ >= be or toks[re_].val != ",") and _extract_cb(toks, q + 1, re_, m, is_ts, True) is None and not any(x.val == nm or x.val in ("expect", "assert", "sinon") for x in rhs if x.kind == "id"):
-                    local_env[nm] = rhs
+                re_ = _stmt_rhs_end(toks, q + 1, be, m, is_ts); rhs = toks[q + 1 : re_]
+                if rhs and (re_ >= be or toks[re_].val != ",") and _extract_cb(toks, q + 1, re_, m, is_ts, True) is None and not any(x.val == nm or x.val in ("expect", "assert", "sinon") for x in rhs if x.kind == "id"): local_env[nm] = rhs
         if t.kind == "id" and t.val in _RT_SKIP and _is_bare(toks, i) and i + 3 < be and toks[i + 1].val == "." and toks[i + 2].val in ("skip", "fixme", "todo") and toks[i + 3].val == "(" and i + 3 in m and m[i + 3] < be:
             args = split_args(toks, i + 3, m[i + 3], m, is_ts=is_ts)
             if not any(_extract_cb(toks, ai, bi, m, is_ts) for ai, bi in _arg_bounds(toks, i + 3, m[i + 3], m, is_ts)): skips += int(not args or (len(args[0]) == 1 and unquote_str(args[0][0]) is not None) or (lv := _lit_val(args[0])) is None or _is_truthy(lv))
@@ -158,19 +174,11 @@ def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: b
                     taut += int((prop not in _MOCK_MATCHERS) and _is_hollow_expect(actual, prop, margs, neg)); raises += int(is_rej or (prop in _THROWS_M and not neg))
                     if not (prop in _THROWS_M and not neg):
                         asserts += 1
-                        eff_a = _subst_toks(_unwrap(actual), local_env)
-                        eff_m = [_subst_toks(a, local_env) for a in margs]
+                        eff_a, eff_m = _subst_toks(_unwrap(actual), local_env), [_subst_toks(a, local_env) for a in margs]
                         alt_a = [Tok("id", "await", eff_a[0].line, eff_a[0].pos), *eff_a] if awaited_expect and is_res and not neg and _is_simple_await_operand(eff_a) and not (eff_a and eff_a[0].kind == "id" and eff_a[0].val == "await") else None
-                        if not neg and prop in _NULL_M:
-                            sig = _pair_sig("eq", _tok_sig(eff_a), _NULL_M[prop]); add_s(sig, t.line)
-                            if alt_a is not None: alt_s = _pair_sig("eq", _tok_sig(alt_a), _NULL_M[prop]); equiv_res[alt_s] += 1; res_alt_of[sig] = alt_s
-                        elif not neg and prop in _STRONG_M and len(eff_m) == 1:
-                            kind = "eq" if prop in _EQ_MATCHERS else prop; sig = _pair_sig(kind, _tok_sig(eff_a), _tok_sig(eff_m[0])); add_s(sig, t.line)
-                            if alt_a is not None: alt_s = _pair_sig(kind, _tok_sig(alt_a), _tok_sig(eff_m[0])); equiv_res[alt_s] += 1; res_alt_of[sig] = alt_s
-                        elif not neg and prop in _STRONG_M:
-                            sig = (prop, tuple(_tok_sig(x) for x in [eff_a, *eff_m])); add_s(sig, t.line)
-                            if alt_a is not None: alt_s = (prop, tuple(_tok_sig(x) for x in [alt_a, *eff_m])); equiv_res[alt_s] += 1; res_alt_of[sig] = alt_s
-                        else: weak.update(_expr_ops(eff_a) + [o for a in eff_m for o in _expr_ops(a)])
+                        sig = _pair_sig("eq", _tok_sig(eff_a), _NULL_M[prop]) if not neg and prop in _NULL_M else (_pair_sig("eq" if prop in _EQ_MATCHERS else prop, _tok_sig(eff_a), _tok_sig(eff_m[0])) if not neg and prop in _STRONG_M and len(eff_m) == 1 else ((prop, tuple(_tok_sig(x) for x in [eff_a, *eff_m])) if not neg and prop in _STRONG_M else None))
+                        alt_s = None if sig is None or alt_a is None else (_pair_sig("eq", _tok_sig(alt_a), _NULL_M[prop]) if prop in _NULL_M else (_pair_sig("eq" if prop in _EQ_MATCHERS else prop, _tok_sig(alt_a), _tok_sig(eff_m[0])) if len(eff_m) == 1 else (prop, tuple(_tok_sig(x) for x in [alt_a, *eff_m]))))
+                        (add_s(sig, t.line), (None if alt_s is None else (equiv_res.__setitem__(alt_s, equiv_res[alt_s] + 1), res_alt_of.__setitem__(sig, alt_s)))) if sig is not None else weak.update(_expr_ops(eff_a) + [o for a in eff_m for o in _expr_ops(a)])
                     break
                 k += 2
             if matched: continue
@@ -272,9 +280,7 @@ def scan_ts_tampering(path: str, old_src: str, new_src: str) -> list[Finding]:
         if nsk > osk: out.append(Finding(RuleId.SKIP_ADDED, Severity.ERROR, path, nhln, f"skip/only/todo added: {osk} -> {nsk}", nq))
         added_s, added_w, added_taut, weak_hit = ns - os_, nw - ow, nt > ot, False
         added_nl = {o: nsl[s] for s in added_s for o in s[1] if o.startswith("E:")}
-        for s in n_eq:
-            for o in s[1]:
-                if o.startswith("E:"): added_nl.setdefault(o, nhln)
+        [added_nl.setdefault(o, nhln) for s in n_eq for o in s[1] if o.startswith("E:")]
         avail_eq, avail_add = Counter(n_eq), Counter(added_s)
         for ms in (os_ - ns).elements():
             if avail_eq[ms] > 0: avail_eq[ms] -= 1; continue
