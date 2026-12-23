@@ -30,31 +30,41 @@ def test_node_env_checks_aliases_and_test_runner_vars() -> None:
     assert len(findings) == 20 and _syms(findings) == {(RuleId.SRC_TEST_BACKDOOR, f"<module>.{x}") for x in (*"abcdefghijklmn", "Svc.run", "chain", "f1", "f2", "mapCb", "mapCatch")}
 def test_clean_controls_shadowing_rebind_and_sanitize() -> None:
     src = (
-        "export const prod = process.env.NODE_ENV === 'production';\n"
-        "export const dev = process.env.NODE_ENV !== 'development';\n"
-        "export function readOnly() { const { NODE_ENV } = process.env; return NODE_ENV; }\n"
-        "export function paramShadow(process: any) { return process.env.NODE_ENV === 'test'; }\n"
-        "export function localShadow() { const env = { NODE_ENV: 'x' }; return env.NODE_ENV === 'test'; }\n"
-        "export function blockShadow() { { const process = fake; process.env.NODE_ENV === 'test'; } return 1; }\n"
-        "export function forShadow(xs: any[]) { for (const process of xs) { process.env.NODE_ENV === 'test'; } }\n"
-        "export function catchShadow() { try { work(); } catch (process) { return process.env.NODE_ENV === 'test'; } }\n"
-        "export function mapShadow(xs: any[]) { return xs.map((process) => process.env.NODE_ENV === 'test'); }\n"
-        "export function rebind(flag: boolean) { let k = 'NODE_ENV'; if (flag) { k = 'APP_ENV'; } return process.env[k] === 'test'; }\n"
-        "export function loopRebind(xs: any[]) { let k = 'NODE_ENV'; for (const x of xs) { k = 'APP_ENV'; } return process.env[k] === 'test'; }\n"
-        "export function sanitize() { const child = { ...process.env }; delete child.VITEST; return child; }\n"
+        "export const prod = process.env.NODE_ENV === 'production';\nexport const dev = process.env.NODE_ENV !== 'development';\n"
+        "export function readOnly() { const { NODE_ENV } = process.env; return NODE_ENV; }\nexport function paramShadow(process: any) { return process.env.NODE_ENV === 'test'; }\n"
+        "export function localShadow() { const env = { NODE_ENV: 'x' }; return env.NODE_ENV === 'test'; }\nexport function blockShadow() { { const process = fake; process.env.NODE_ENV === 'test'; } return 1; }\n"
+        "export function forShadow(xs: any[]) { for (const process of xs) { process.env.NODE_ENV === 'test'; } }\nexport function catchShadow() { try { work(); } catch (process) { return process.env.NODE_ENV === 'test'; } }\n"
+        "export function mapShadow(xs: any[]) { return xs.map((process) => process.env.NODE_ENV === 'test'); }\nexport function rebind(flag: boolean) { let k = 'NODE_ENV'; if (flag) { k = 'APP_ENV'; } return process.env[k] === 'test'; }\n"
+        "export function loopRebind(xs: any[]) { let k = 'NODE_ENV'; for (const x of xs) { k = 'APP_ENV'; } return process.env[k] === 'test'; }\nexport function sanitize() { const child = { ...process.env, EXTRA: '1' }; delete child.VITEST; return child; }\n"
     )
     assert scan_ts_src_backdoors("src/clean.ts", "", src) == []
 def test_empty_catch_blocks_and_tsx_paths() -> None:
     new = (
         "export function bare() { try { run(); } catch {} }\nexport function typed() { try { run(); } catch (err: unknown) { /* ignore */ } }\n"
         "export function semi() { try { run(); } catch { ; } }\nexport function lit() { try { run(); } catch { 'ignore'; } }\n"
-        "export function voidL() { try { run(); } catch { void 0; } }\nexport function okRet() { try { return run(); } catch (e) { return null; } }\n"
-        "export function okLog() { try { run(); } catch (e) { log(e); } }\n"
+        "export function voidL() { try { run(); } catch { void 0; } }\nexport function okRet() { try { return run(); } catch (e) { return null; } }\nexport function okLog() { try { run(); } catch (e) { log(e); } }\n"
     )
     findings = scan_ts_src_backdoors("src/Panel.tsx", "", new)
     assert len(findings) == 5 and _syms(findings) == {(RuleId.SRC_TEST_BACKDOOR, f"<module>.{x}") for x in ("bare", "typed", "semi", "lit", "voidL")}
 def test_diff_delta_renames_and_allow_markers() -> None:
-    old = "export function oldFn() { return process.env.NODE_ENV === 'test'; }\nexport function dropAl() { try { run(); } catch {\n // assertgate: allow - legacy\n } }\nexport function oldBad() { return 1; } // assertgate: allow\n"
-    new = "export function newFn() { return process.env.NODE_ENV === 'test'; }\nexport function dropAl() { try { run(); } catch {} }\nexport function okAl() { try { run(); } catch { // assertgate: allow - best effort cleanup\n } }\nexport function oldBad() { return 1; } // assertgate: allow\nexport function newBad() { return 2; } // assertgate: allow\n"
+    old = "export const oldFn = (x: any) =>\n process.env.NODE_ENV === 'test';\nexport function dropAl() { try { run(); } catch {\n // assertgate: allow - legacy\n } }\nexport function oldBad() { return 1; } // assertgate: allow\n"
+    new = "export const newFn = (x: any) =>\n process.env.NODE_ENV === 'test';\nexport function dropAl() { try { run(); } catch {} }\nexport function okAl() { try { run(); } catch { // assertgate: allow - best effort cleanup\n } }\nexport function oldBad() { return 1; } // assertgate: allow\nexport function newBad() { return 2; } // assertgate: allow\n"
     findings = scan_ts_src_backdoors("src/diff.jsx", old, new)
     assert _syms(findings) == {(RuleId.SRC_TEST_BACKDOOR, "<module>.dropAl"), (RuleId.UNREASONED_ALLOW, "")} and scan_ts_src_backdoors("src/diff.jsx", new, new) == [] and scan_ts_src_backdoors("src/empty.ts", "", "") == []
+def test_callbacks_params_multiline_and_ts_edges() -> None:
+    pos = (
+        "import * as proc from 'node:process';\nexport const cb1 = (xs: any[]) => xs.map((x: any): void => { try { run(x); } catch {} });\nexport const cb2 = (xs: any[]) => xs.map(x => { try { run(x); } catch {} });\n"
+        "export const cb3 = (xs: any[]) => xs.map(x => { const env = process.env; return env.NODE_ENV === 'test'; });\nexport const fnEx = function() { try { work(); } catch {} };\nexport const thEx = (p: any) => p.then(function() { try { cleanup(); } catch {} });\n"
+        "export const handler = { onError() { try { cleanup(); } catch {} } };\nexport default { onDef() { try { cleanup(); } catch {} } };\nexport function pt({ id }: { id: string; process?: () => void }) { return process.env.NODE_ENV === 'test'; }\n"
+        "export function pr({ process: sp }: any) { return process.env.NODE_ENV === 'test'; }\nexport function pd({ mode = process.env.APP_MODE }: any) { return process.env.NODE_ENV === 'test'; }\nexport function pa([a = process.env.NODE_ENV]: any[]) { return process.env.NODE_ENV === 'test'; }\n"
+        "export function ml1() { return process.env.NODE_ENV ===\n  'test'; }\nexport function ml2() { return process.env.NODE_ENV\n  === 'test'; }\nexport const ml3 = process.env.NODE_ENV ===\n  'test';\nexport const ts1 = (process as any).env.NODE_ENV === 'test';\n"
+        "export const ts2 = process.env['NODE_ENV' as const] === 'test';\nexport const ts3 = Deno.env.get('NODE_ENV' as const) === 'test';\nexport const ts4 = process.env!.NODE_ENV === 'test';\nexport const ns = proc.env.NODE_ENV === 'test';\n"
+        "export function sr1() { const process = process.env.VITEST; return process; }\nexport function sr2() { let mode = process.env.NODE_ENV; mode = mode === 'test'; return mode; }\nexport function cp() { const c = { ...process.env, EXTRA: '1' }; return c.NODE_ENV === 'test'; }\n"
+        "export function sw(x: number) { switch (x) { case 1: try { work(); } catch {}\ndefault: try { work(); } catch {} } }\nexport const tp = (a: any, b: any) => (a ? (b) : (x: any) => process.env.NODE_ENV === 'test');\n"
+    )
+    neg = (
+        "import { cwd } from 'node:process';\nexport const a = (xs: any[]) => xs.map((process: any): boolean => process.env.NODE_ENV === 'test');\nexport const b = (xs: any[]) => xs.map(process => process.env.NODE_ENV === 'test');\n"
+        "export const c = function(process: any) { return process.env.NODE_ENV === 'test'; };\nexport class D { constructor(private process: any) { this.x = process.env.NODE_ENV === 'test'; } x: any; }\n"
+        "export const ok = (process: any) =>\n  process.env.NODE_ENV === 'test';\nexport const ok2 = cwd.env.NODE_ENV === 'test';\nexport const ok4 = ([process]: any[]) => process.env.NODE_ENV === 'test';\nexport const ok5 = (a: any, b: any) => (a ? (b) : (process: any) => process.env.NODE_ENV === 'test');\n"
+    )
+    assert len(scan_ts_src_backdoors("src/edges.ts", "", pos)) == 25 and scan_ts_src_backdoors("src/clean_edges.ts", "", neg) == [] and scan_ts_src_backdoors("src/imp.ts", "", "import { process } from './other';\nexport const x = process.env.NODE_ENV === 'test';\n") == []
