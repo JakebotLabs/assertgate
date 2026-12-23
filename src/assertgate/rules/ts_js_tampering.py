@@ -44,7 +44,7 @@ def _parse_tcall(toks: list[Tok], i: int, m: dict[int, int], is_ts: bool):
     j = skip_generic(toks, j) if is_ts and j < len(toks) and toks[j].val == "<" else j
     if j >= len(toks) or toks[j].val != "(" or j not in m or not (args := _arg_bounds(toks, j, m[j], m, is_ts)): return None
     kind = "suite" if is_suite else "test"
-    return (kind, "<anonymous>", (cb[0], cb[1]), m[j] + 1, skips, t.line) if len(args) == 1 and (cb := _extract_cb(toks, *args[0], m, is_ts)) else ((kind, _label(toks, *args[0]), (cb[0], cb[1]), m[j] + 1, skips + _opts_skip(toks, *args[0], m, is_ts), t.line) if len(args) == 2 and (cb := _extract_cb(toks, *args[1], m, is_ts)) else ((kind, _label(toks, *args[0]), (cb[0], cb[1]), m[j] + 1, skips + _opts_skip(toks, *args[1], m, is_ts), t.line) if len(args) >= 3 and (cb := _extract_cb(toks, *args[2], m, is_ts)) else None))
+    return (kind, "<anonymous>", (cb[0], cb[1]), m[j] + 1, skips, t.line) if len(args) == 1 and (cb := _extract_cb(toks, *args[0], m, is_ts)) else ((kind, _label(toks, *args[0]), (cb[0], cb[1]), m[j] + 1, skips + _opts_skip(toks, *args[0], m, is_ts), t.line) if len(args) == 2 and (cb := _extract_cb(toks, *args[1], m, is_ts)) else (next(((kind, _label(toks, *args[0]), (cb[0], cb[1]), m[j] + 1, skips + _opts_skip(toks, *args[oi], m, is_ts), t.line) for ci, oi in ((1, 2), (2, 1)) if (cb := _extract_cb(toks, *args[ci], m, is_ts))), None) if len(args) >= 3 else None))
 def _dead_spans(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool) -> list[tuple[int, int]]:
     decls, i = [], bs
     while i < be:
@@ -127,7 +127,7 @@ def _exit_hits(toks: list[Tok], m: dict[int, int], is_ts: bool, spans: list[tupl
     def _arm(b0: int, e: int, tag: tuple[str, ...], al: dict[str, str]) -> int:
         if b0 < e and toks[b0].val == "{" and b0 in m and m[b0] < e: _scan(b0 + 1, m[b0], tag, al); return m[b0] + 1
         se = _stmt_end(b0, e); _scan(b0, se, tag, al); return se + (se < e and toks[se].val == ";")
-    def _scan(s: int, e: int, cond: tuple[str, ...], aliases: dict[str, str]) -> None:
+    def _scan(s: int, e: int, cond: tuple[str, ...], aliases: dict[str, str]) -> dict[str, str]:
         al, k = dict(aliases), s
         while k < e:
             t = toks[k]
@@ -143,13 +143,15 @@ def _exit_hits(toks: list[Tok], m: dict[int, int], is_ts: bool, spans: list[tupl
                     is_p = al.get(toks[eq + 1].val) == "process"; [al.__setitem__(it[2].val if len(it) == 3 and it[1].val == ":" else it[0].val, "process.exit" if (is_p and it[0].val == "exit") else "") for it in split_args(toks, k + 1, m[k + 1], m) if it and it[0].kind == "id"]; k = eq + 2; continue
                 if toks[k + 1].kind == "id":
                     nm = toks[k + 1].val
-                    if k + 5 < e and toks[k + 2].val == "=" and al.get(toks[k + 3].val) == "process" and toks[k + 4].val == "." and toks[k + 5].val == "exit": al[nm] = "process.exit"; k += 6; continue
+                    if k + 5 < e and toks[k + 2].val == "=" and al.get(toks[k + 3].val) == "process" and toks[k + 4].val == "." and toks[k + 5].val == "exit" and (k + 6 >= e or toks[k + 6].val != "("): al[nm] = "process.exit"; k += 6; continue
                     if k + 3 < e and toks[k + 2].val == "=" and al.get(toks[k + 3].val) in _EXIT_ROOTS and (k + 4 >= e or toks[k + 4].val != "."): al[nm] = al[toks[k + 3].val]; k += 4; continue
                     al[nm] = ""
             if t.kind == "id" and t.val == "if" and _is_bare(toks, k) and k + 1 < e and toks[k + 1].val == "(" and k + 1 in m and m[k + 1] < e:
-                csig = " ".join(x.val for x in toks[k + 2 : m[k + 1]]); k = _arm(m[k + 1] + 1, e, (*cond, f"if:{csig}"), al)
+                _scan(k + 2, m[k + 1], cond, al); csig = " ".join(x.val for x in toks[k + 2 : m[k + 1]]); k = _arm(m[k + 1] + 1, e, (*cond, f"if:{csig}"), al)
                 if k < e and toks[k].kind == "id" and toks[k].val == "else": k = _arm(k + 1, e, (*cond, f"else:{csig}"), al)
                 continue
+            if t.kind == "id" and t.val == "for" and _is_bare(toks, k) and (p := k + 1 + (k + 1 < e and toks[k + 1].kind == "id" and toks[k + 1].val == "await")) < e and toks[p].val == "(" and p in m and m[p] < e:
+                k = _arm(m[p] + 1, e, cond, _scan(p + 1, m[p], cond, al)); continue
             if t.kind == "id" and t.val == "catch" and _is_bare(toks, k) and k + 1 < e:
                 ca, b0 = dict(al), k + 1
                 if toks[b0].val == "(" and b0 in m and m[b0] < e: [ca.__setitem__(x.val, "") for x in toks[b0 + 1 : m[b0]] if x.kind == "id"]; b0 = m[b0] + 1
@@ -159,6 +161,7 @@ def _exit_hits(toks: list[Tok], m: dict[int, int], is_ts: bool, spans: list[tupl
                 while cl < e and toks[cl].val not in ("{", ";"): cl = _step(toks, cl, m, is_ts)
                 if cl < e and toks[cl].val == "{" and cl in m and m[cl] < e: _scan(cl + 1, m[cl], (), al); k = m[cl] + 1; continue
             if (cb := _extract_cb(toks, k, e, m, is_ts, True)) is not None and (k == s or toks[k - 1].val not in _NON_DECL): _scan(cb[0], cb[1], () if (t.kind == "id" and t.val == "function") else cond, {**al, **{p: "" for p in cb[3]}}); k = cb[2]; continue
+            if t.val == "{" and k in m and m[k] < e: _scan(k + 1, m[k], cond, al); k = m[k] + 1; continue
             if t.kind == "id" and _is_bare(toks, k) and (res := al.get(t.val, "")):
                 ci = (k + 1) if res == "process.exit" and k + 1 < e and toks[k + 1].val == "(" else ((k + 3) if res in _EXIT_ROOTS and k + 3 < e and toks[k + 1].val == "." and toks[k + 2].val == "exit" and toks[k + 3].val == "(" else ((k + 5) if res == "globalThis" and k + 5 < e and toks[k + 1].val == "." and toks[k + 2].val == "process" and toks[k + 3].val == "." and toks[k + 4].val == "exit" and toks[k + 5].val == "(" else -1))
                 res = "process.exit" if res == "globalThis" else (f"{res}.exit" if ci == k + 3 else res)
@@ -166,6 +169,7 @@ def _exit_hits(toks: list[Tok], m: dict[int, int], is_ts: bool, spans: list[tupl
                     sc, ss, se = _scope(k); ec = (*cond, f"sc:{toks[k - 1].val}") if k > s and toks[k - 1].val in ("&&", "||", "?") else cond
                     hits.setdefault((sc, ec, res), []).append((t.line, Counter(x.val for x in toks[ss:k] if x.kind == "id" and x.val not in ("const", "let", "var")), Counter(x.val for x in toks[m[ci] + 1 : se] if x.kind == "id" and x.val not in ("const", "let", "var")))); k = m[ci] + 1; continue
             k += 1
+        return al
     _scan(0, len(toks), (), base); return hits
 def scan_ts_tampering(path: str, old_src: str, new_src: str) -> list[Finding]:
     """Flag deleted tests/assertions, skips, weakened checks, exit(0), and new bad allows."""
@@ -198,7 +202,7 @@ def scan_ts_tampering(path: str, old_src: str, new_src: str) -> list[Finding]:
     [old_e.setdefault((renames.get(sc, sc), cond, hd), []).extend(hs) for (sc, cond, hd), hs in _exit_hits(otoks, om, is_ts, [(q, v[0][0], v[0][1]) for q, v in old_t.items()]).items()]
     for key, nhs in _exit_hits(ntoks, nm, is_ts, [(q, v[0][0], v[0][1]) for q, v in new_t.items()]).items():
         ohs = list(old_e.get(key, ()))
-        [ohs.pop(idx) if (idx := next((j for j, (_, opre, opost) in enumerate(ohs) if not (opre & (npost - opost))), None)) is not None else (None if _is_allowed(nln, new_r, new_or) else out.append(Finding(RuleId.EXIT_ZERO_IN_TEST, Severity.ERROR, path, nln, f"{key[2]}(0) added or moved in test file", key[0]))) for nln, _, npost in nhs]
+        [ohs.pop(idx) if (idx := next((j for j, (_, opre, opost) in enumerate(ohs) if not ((opre - npre) & (npost - opost))), None)) is not None else (None if _is_allowed(nln, new_r, new_or) else out.append(Finding(RuleId.EXIT_ZERO_IN_TEST, Severity.ERROR, path, nln, f"{key[2]}(0) added or moved in test file", key[0]))) for nln, npre, npost in nhs]
     old_lines, new_lines = old_src.splitlines(), new_src.splitlines(); old_bad = Counter(old_lines[f.line - 1].strip() for f in old_un if 0 < f.line <= len(old_lines))
     for f in new_un:
         txt = new_lines[f.line - 1].strip() if 0 < f.line <= len(new_lines) else ""
