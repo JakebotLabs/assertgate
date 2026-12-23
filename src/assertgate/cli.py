@@ -1,11 +1,14 @@
 """Deterministic AssertGate CLI, scan orchestrator, and output formatters."""
 from __future__ import annotations
-import argparse, json, posixpath, re, subprocess, sys
+import argparse, hashlib, json, os, posixpath, re, subprocess, sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from assertgate import __version__
+from assertgate.cloud_client import CloudClientError, build_receipt_payload, fetch_holdout_policy, post_signed_receipt
+from assertgate.critic.byok_critic import ClaimStatus, CriticError, CriticVerdict, run_claim_vs_diff_critic
 from assertgate.diff_parser import parse_unified_diff
-from assertgate.models import CloudPolicyBundle, DiffFile, ScanReport, Severity
+from assertgate.models import CloudPolicyBundle, DiffFile, Finding, RuleId, ScanReport, Severity
+from assertgate.replay import replay_base_tests
 from assertgate.rules import (
     evaluate_holdout_policy, parse_policy_bundle, scan_ci_force_green,
     scan_python_src_backdoors, scan_python_tampering, scan_python_theater,
@@ -108,12 +111,16 @@ def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: S
             report.findings.extend(backdoor_fn(new_p, old_t if same_src else "", new_t))
     except (SyntaxError, ValueError) as exc: report.errors.append(f"{df.path}: {exc}")
 
-def run_scan(
+_MOCK_RULES = frozenset({RuleId.MOCK_ONLY_THEATER, RuleId.HOLLOW_ASSERTION, RuleId.SUT_MOCKING, RuleId.DESTRUCTIVE_UNSHIMMED})
+_TAMPER_RULES = frozenset({RuleId.ASSERTION_DELETED, RuleId.SKIP_ADDED, RuleId.ASSERTION_WEAKENED, RuleId.EXIT_ZERO_IN_TEST, RuleId.CI_FORCE_GREEN, RuleId.UNREASONED_ALLOW})
+_SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
+
+def _run_scan_with_context(
     diff_text: str, *, base_ref: str | None = None, head_ref: str | None = None, repo_dir: Path | None = None,
     base_sources: Mapping[str, str] | None = None, head_sources: Mapping[str, str] | None = None,
     policy: CloudPolicyBundle | None = None,
-) -> ScanReport:
-    """Parse diff_text and run all applicable AssertGate deterministic rule packs."""
+) -> tuple[ScanReport, set[str]]:
+    """Parse diff_text, run deterministic rules, and return loaded policy paths."""
     root, files, report = repo_dir or Path.cwd(), parse_unified_diff(diff_text), ScanReport()
     policy_sources: dict[str, str] = dict(head_sources or {})
     for df in files:
@@ -138,7 +145,15 @@ def run_scan(
                     except (RuntimeError, ValueError) as exc: report.errors.append(f"{norm_p}: {exc}")
         report.findings.extend(evaluate_holdout_policy(files, policy, file_sources=policy_sources))
     report.findings.sort(key=lambda f: (f.path, f.line, f.rule_id.value, f.symbol))
-    return report
+    return report, {_norm_rel(k) for k in policy_sources}
+
+def run_scan(
+    diff_text: str, *, base_ref: str | None = None, head_ref: str | None = None, repo_dir: Path | None = None,
+    base_sources: Mapping[str, str] | None = None, head_sources: Mapping[str, str] | None = None,
+    policy: CloudPolicyBundle | None = None,
+) -> ScanReport:
+    """Parse diff_text and run all applicable AssertGate deterministic rule packs."""
+    return _run_scan_with_context(diff_text, base_ref=base_ref, head_ref=head_ref, repo_dir=repo_dir, base_sources=base_sources, head_sources=head_sources, policy=policy)[0]
 
 def _esc_data(val: str) -> str: return val.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 def _esc_prop(val: str) -> str: return _esc_data(val).replace(":", "%3A").replace(",", "%2C")
@@ -174,6 +189,25 @@ def format_report(report: ScanReport, fmt: str) -> str:
     out.extend(f"::error title=assertgate_error::{_esc_data(err)}" for err in report.errors)
     return "\n".join(out) if out else f"assertgate: scanned {report.files_scanned} files, 0 flags"
 
+def _critic_findings(verdict: CriticVerdict) -> list[Finding]:
+    return [Finding(RuleId.CRITIC_CLAIM, Severity.ERROR if c.status == ClaimStatus.CONTRADICTED else Severity.WARNING, c.path or "<pr>", c.line or 0, f"{c.status.value}: {c.claim} ({c.evidence})", "claim_vs_diff_critic") for c in verdict.claims if c.status != ClaimStatus.VERIFIED]
+
+def _rule_summary(report: ScanReport, diff_text: str, policy: CloudPolicyBundle | None, loaded_paths: set[str], verdict: CriticVerdict | None) -> dict[str, int | str]:
+    summary: dict[str, int | str] = {"diff_sha256": hashlib.sha256(diff_text.encode("utf-8")).hexdigest(), "findings": len(report.findings), "mock_only": sum(1 for f in report.findings if f.rule_id in _MOCK_RULES), "tampering": sum(1 for f in report.findings if f.rule_id in _TAMPER_RULES), "src_backdoors": sum(1 for f in report.findings if f.rule_id == RuleId.SRC_TEST_BACKDOOR), "policy_violations": sum(1 for f in report.findings if f.rule_id == RuleId.POLICY_VIOLATION)}
+    if policy is not None and policy.pinned_test_hashes:
+        norm_pinned = {_norm_rel(k) for k in policy.pinned_test_hashes}
+        failed = {_norm_rel(f.path) for f in report.findings if f.rule_id == RuleId.POLICY_VIOLATION and f.symbol == "pinned_test_hashes"} & norm_pinned
+        summary["pinned_test_hashes_failed"], summary["pinned_test_hashes_verified"] = len(failed), len((norm_pinned & loaded_paths) - failed)
+    if verdict is not None: summary.update(verdict.to_summary_counts())
+    return summary
+
+def _resolve_head_sha(repo_dir: Path, head_ref: str | None) -> str:
+    if not head_ref: raise ValueError("posting a cloud receipt requires --head resolving to a commit SHA")
+    if _SHA_RE.fullmatch(head_ref): return head_ref
+    sha = _git_bytes(repo_dir, ["rev-parse", _safe_git_ref(head_ref)]).decode("utf-8", "replace").strip()
+    if not _SHA_RE.fullmatch(sha): raise ValueError(f"resolved --head is not a hex commit SHA: {sha!r}")
+    return sha
+
 def _should_fail(report: ScanReport, fail_on: str) -> bool:
     return bool(report.errors) or (fail_on != "none" and any(_SEVERITY_RANK[f.severity.value] >= _SEVERITY_RANK[fail_on] for f in report.findings))
 
@@ -185,20 +219,63 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--diff-file", help="Path to unified diff file (overrides git diff).")
     ap.add_argument("--repo-dir", default=".", help="Git repository directory (default: .).")
     ap.add_argument("--policy-file", help="Path to local holdout policy JSON file.")
+    ap.add_argument("--replay-base-tests", help="Run untouched base-branch tests against PR head src/ using this command.")
+    ap.add_argument("--cloud-url", help="Optional AssertGate Cloud API base URL (uses ASSERTGATE_API_KEY env).")
+    ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""), help="Repository slug for cloud policy/receipt calls.")
+    ap.add_argument("--pr-number", type=int, help="PR number; when set with --cloud-url, uploads a hash-only receipt.")
+    ap.add_argument("--fail-mode", choices=("closed", "open"), default="closed", help="Behavior on retryable cloud/critic outages.")
+    ap.add_argument("--enable-critic", action="store_true", help="Run Claim-vs-Diff critic (uses ASSERTGATE_CRITIC_API_KEY env).")
+    ap.add_argument("--pr-title", default="", help="PR title for --enable-critic.")
+    ap.add_argument("--pr-body-file", help="Path to file containing PR body for --enable-critic.")
+    ap.add_argument("--critic-endpoint", default=os.environ.get("ASSERTGATE_CRITIC_ENDPOINT", ""), help="Critic HTTP endpoint URL.")
+    ap.add_argument("--critic-model", default=os.environ.get("ASSERTGATE_CRITIC_MODEL", ""), help="Critic model identifier.")
     ap.add_argument("--format", choices=("check", "json", "sarif", "markdown"), default="check", dest="fmt")
     ap.add_argument("--fail-on", choices=("error", "warning", "info", "none"), default="error")
     args = ap.parse_args(argv)
-    repo_dir = Path(args.repo_dir)
+    repo_dir, cloud_key = Path(args.repo_dir), os.environ.get("ASSERTGATE_API_KEY", "")
     try:
-        policy = parse_policy_bundle(json.loads(Path(args.policy_file).read_text("utf-8"))) if args.policy_file else None
+        if args.policy_file and args.cloud_url: raise ValueError("use either --policy-file or --cloud-url, not both")
+        if args.replay_base_tests and not (args.base and args.head): raise ValueError("--replay-base-tests requires --base and --head")
+        if args.cloud_url:
+            if not args.repo or not cloud_key: raise ValueError("--cloud-url requires --repo (or GITHUB_REPOSITORY) and ASSERTGATE_API_KEY")
+            policy = fetch_holdout_policy(args.cloud_url, cloud_key, args.repo, fail_mode=args.fail_mode)
+            if policy is None: print("assertgate: warning: cloud policy unavailable (fail-mode=open)", file=sys.stderr)
+        else:
+            policy = parse_policy_bundle(json.loads(Path(args.policy_file).read_text("utf-8"))) if args.policy_file else None
         if args.diff_file: diff_text = Path(args.diff_file).read_text("utf-8")
         elif args.base and args.head: diff_text = _git_bytes(repo_dir, ["-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", _safe_git_ref(args.base), _safe_git_ref(args.head), "--"]).decode("utf-8", "replace")
         else: ap.error("provide --diff-file or both --base and --head")
-        report = run_scan(diff_text, base_ref=args.base, head_ref=args.head, repo_dir=repo_dir, policy=policy)
+        report, loaded_paths = _run_scan_with_context(diff_text, base_ref=args.base, head_ref=args.head, repo_dir=repo_dir, policy=policy)
+        if args.replay_base_tests:
+            r_findings, r_errors, r_note = replay_base_tests(repo_dir, args.base, args.head, args.replay_base_tests, is_test_file_fn=_is_test_file)
+            report.findings.extend(r_findings); report.errors.extend(r_errors)
+            if r_note: print(f"assertgate: replay-base-tests skipped: {r_note}", file=sys.stderr)
+        verdict: CriticVerdict | None = None
+        if args.enable_critic:
+            critic_key = os.environ.get("ASSERTGATE_CRITIC_API_KEY", "")
+            if not args.critic_endpoint or not args.critic_model or not critic_key:
+                raise ValueError("--enable-critic requires --critic-endpoint, --critic-model, and ASSERTGATE_CRITIC_API_KEY")
+            pr_body = Path(args.pr_body_file).read_text("utf-8") if args.pr_body_file else ""
+            try:
+                verdict = run_claim_vs_diff_critic(args.pr_title, pr_body, diff_text, args.critic_endpoint, critic_key, args.critic_model)
+                report.findings.extend(_critic_findings(verdict))
+            except CriticError as exc:
+                if args.fail_mode == "open" and exc.retryable: print(f"assertgate: warning: critic unavailable ({exc})", file=sys.stderr)
+                else: report.errors.append(f"critic: {exc}")
+        report.findings.sort(key=lambda f: (f.path, f.line, f.rule_id.value, f.symbol))
+        failed = _should_fail(report, args.fail_on)
+        if args.cloud_url and args.pr_number is not None:
+            status = "fail" if failed else ("warn" if report.findings else "pass")
+            payload = build_receipt_payload(args.repo, args.pr_number, _resolve_head_sha(repo_dir, args.head), status, _rule_summary(report, diff_text, policy, loaded_paths, verdict))
+            try:
+                if post_signed_receipt(args.cloud_url, cloud_key, payload, fail_mode=args.fail_mode) is None:
+                    print("assertgate: warning: cloud receipt upload skipped (fail-mode=open)", file=sys.stderr)
+            except CloudClientError as exc:
+                report.errors.append(f"cloud receipt: {exc}"); failed = True
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"::error title=assertgate_error::{_esc_data(str(exc))}" if args.fmt == "check" else f"assertgate: {exc}", file=sys.stderr)
         return 1
     print(format_report(report, args.fmt))
-    return 1 if _should_fail(report, args.fail_on) else 0
+    return 1 if failed else 0
 
 if __name__ == "__main__": raise SystemExit(main())
