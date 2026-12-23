@@ -24,6 +24,7 @@ class RuleId(str, Enum):
     UNREASONED_ALLOW = "unreasoned_allow"
     DESTRUCTIVE_UNSHIMMED = "destructive_unshimmed"
     POLICY_VIOLATION = "policy_violation"
+    CRITIC_CLAIM = "claim_vs_diff_critic"
 
 @dataclass(frozen=True)
 class Finding:
