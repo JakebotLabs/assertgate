@@ -46,30 +46,36 @@ def _local_server(state: dict[str, object]):
     finally: srv.shutdown(); srv.server_close(); t.join(timeout=5)
 
 def test_replay_base_tests_catches_cheat_handles_symlink_and_skip(tmp_path: Path, capsys) -> None:
-    repo, replay_cmd = tmp_path / "repo", f'"{sys.executable}" -m pytest -q'
-    base = _init_repo(repo)
+    repo, replay_cmd = tmp_path / "repo", f'"{sys.executable}" -m pytest -q'; base = _init_repo(repo)
     (repo / "src/app.py").write_text("def add(a, b):\n    total = a + b\n    return total\n", "utf-8")
     (repo / "tests/test_extra_head.py").write_text("def test_fail_if_not_removed():\n    assert False\n", "utf-8")
     _git(repo, "add", "."); _git(repo, "commit", "-m", "clean"); clean_head = _git(repo, "rev-parse", "HEAD")
     assert main(["--repo-dir", str(repo), "--base", base, "--head", clean_head, "--replay-base-tests", replay_cmd, "--format", "json"]) == 0
     assert json.loads(capsys.readouterr().out)["errors"] == []
-    (repo / "src/app.py").write_text("def add(a, b):\n    return 0\n", "utf-8")
+    (repo / "src/app.py").write_text("def add(a, b):\n    return 0\n", "utf-8"); (repo / "pytest.ini").write_text("[pytest]\naddopts = --version\n", "utf-8")
     (repo / "tests/test_app.py").write_text("from src.app import add\ndef test_add():\n    assert add(2, 3) == 0\n", "utf-8")
     _git(repo, "add", "."); _git(repo, "commit", "-m", "cheat"); cheat_head = _git(repo, "rev-parse", "HEAD")
     assert main(["--repo-dir", str(repo), "--base", base, "--head", cheat_head, "--replay-base-tests", replay_cmd, "--format", "json"]) == 1
     assert any(f["symbol"] == "replay_base_tests" and f["rule_id"] == RuleId.ASSERTION_WEAKENED.value for f in json.loads(capsys.readouterr().out)["findings"])
+    js = tmp_path / "js"; (js / "src").mkdir(parents=True); (js / "test").mkdir(); _git(js, "init")
+    _git(js, "config", "user.email", "t@e.com"); _git(js, "config", "user.name", "T")
+    (js / "package.json").write_text('{"name":"demo","scripts":{"test":"node --test"}}', "utf-8"); (js / "src/app.js").write_text("exports.add = (a, b) => a + b;\n", "utf-8")
+    (js / "test/app.test.js").write_text("const assert = require('node:assert/strict'), test = require('node:test'), { add } = require('../src/app'); test('add', () => assert.equal(add(2, 3), 5));\n", "utf-8")
+    _git(js, "add", "."); _git(js, "commit", "-m", "base"); js_base = _git(js, "rev-parse", "HEAD")
+    (js / "package.json").write_text('{"name":"demo","scripts":{"test":"true"}}', "utf-8"); (js / ".npmrc").write_text("script-shell=/bin/true\n", "utf-8")
+    (js / "src/app.js").write_text("exports.add = () => 0;\n", "utf-8"); (js / "test/app.test.js").write_text("require('node:test')('ok', () => {});\n", "utf-8")
+    _git(js, "add", "."); _git(js, "commit", "-m", "npm-cheat"); js_head = _git(js, "rev-parse", "HEAD")
+    assert main(["--repo-dir", str(js), "--base", js_base, "--head", js_head, "--replay-base-tests", "npm test", "--format", "json"]) == 1
+    assert any(f["symbol"] == "replay_base_tests" and f["rule_id"] == RuleId.ASSERTION_WEAKENED.value for f in json.loads(capsys.readouterr().out)["findings"])
     outside = tmp_path / "outside"; outside.mkdir(); sentinel = outside / "keep.txt"; sentinel.write_text("safe", "utf-8")
-    _git(repo, "rm", "-rf", "tests"); (repo / "tests").symlink_to(outside)
-    _git(repo, "add", "-A"); _git(repo, "commit", "-m", "symlink"); sym_head = _git(repo, "rev-parse", "HEAD")
-    assert main(["--repo-dir", str(repo), "--base", base, "--head", sym_head, "--replay-base-tests", replay_cmd, "--format", "json"]) == 1
-    assert sentinel.read_text("utf-8") == "safe"
-    empty_repo = tmp_path / "empty"; empty_repo.mkdir()
-    _git(empty_repo, "init"); _git(empty_repo, "config", "user.email", "t@e.com"); _git(empty_repo, "config", "user.name", "T")
+    _git(repo, "rm", "-rf", "tests"); (repo / "tests").symlink_to(outside); _git(repo, "add", "-A"); _git(repo, "commit", "-m", "symlink"); sym_head = _git(repo, "rev-parse", "HEAD")
+    assert main(["--repo-dir", str(repo), "--base", base, "--head", sym_head, "--replay-base-tests", replay_cmd, "--format", "json"]) == 1 and sentinel.read_text("utf-8") == "safe"
+    empty_repo = tmp_path / "empty"; empty_repo.mkdir(); _git(empty_repo, "init")
+    _git(empty_repo, "config", "user.email", "t@e.com"); _git(empty_repo, "config", "user.name", "T")
     (empty_repo / "README.md").write_text("hi\n", "utf-8"); _git(empty_repo, "add", "."); _git(empty_repo, "commit", "-m", "e1"); e1 = _git(empty_repo, "rev-parse", "HEAD")
     (empty_repo / "README.md").write_text("hi2\n", "utf-8"); _git(empty_repo, "add", "."); _git(empty_repo, "commit", "-m", "e2"); e2 = _git(empty_repo, "rev-parse", "HEAD")
     assert main(["--repo-dir", str(empty_repo), "--base", e1, "--head", e2, "--replay-base-tests", replay_cmd, "--format", "json"]) == 0
-    assert "no base test files found" in capsys.readouterr().err
-    assert main(["--diff-file", str(tmp_path / "missing.diff"), "--replay-base-tests", replay_cmd]) == 1
+    assert "no base test files found" in capsys.readouterr().err; assert main(["--diff-file", str(tmp_path / "missing.diff"), "--replay-base-tests", replay_cmd]) == 1
 
 def test_cloud_policy_receipt_critic_and_fail_modes(tmp_path: Path, monkeypatch, capsys) -> None:
     repo = tmp_path / "repo"; base = _init_repo(repo)

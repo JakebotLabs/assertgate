@@ -8,6 +8,7 @@ from assertgate.models import Finding, RuleId, Severity
 DEFAULT_REPLAY_TIMEOUT = 120.0
 _BAD_REF_RE = re.compile(r"[\s:\x00-\x1f\x7f]")
 _TEST_SCOPE_DIRS = frozenset({"tests", "test", "__tests__", "__fixtures__", "fixtures", "__mocks__"})
+_RUNNER_CONFIG_RE = re.compile(r"^(?:package\.json|\.npmrc|\.yarnrc(?:\.ya?ml)?|pnpm-workspace\.yaml|pyproject\.toml|\.?pytest\.ini|setup\.cfg|tox\.ini|noxfile\.py|makefile|gnumakefile|justfile|deno\.jsonc?|bunfig\.toml|tsconfig(?:\.[^/]+)?\.json|babel\.config\.[^/]+|\.babelrc(?:\.[^/]+)?|(?:jest|vitest|vite|ava|playwright|cypress|karma|rollup|esbuild|tsup|webpack)\.config\.[^/]+|vitest\.workspace\.[^/]+|(?:jest|vitest)\.setup\.[^/]+|karma\.conf\.[^/]+|\.mocharc(?:\.[^/]+)?|\.taprc(?:\.[^/]+)?|setuptests?\.[cm]?[jt]sx?)$", re.I)
 
 def _check_ref(ref: str) -> str:
     if not ref or ref.startswith("-") or _BAD_REF_RE.search(ref): raise ValueError(f"invalid git ref: {ref!r}")
@@ -21,6 +22,9 @@ def _check_rel_path(path: str) -> str:
 def _in_test_scope(path: str, is_test_file_fn: Callable[[str], bool]) -> bool:
     parts = path.lower().split("/")
     return bool(set(parts[:-1]) & _TEST_SCOPE_DIRS) or parts[-1] == "conftest.py" or is_test_file_fn(path)
+
+def _in_replay_scope(path: str, is_test_file_fn: Callable[[str], bool]) -> bool:
+    return _in_test_scope(path, is_test_file_fn) or bool(_RUNNER_CONFIG_RE.fullmatch(path.lower().rsplit("/", 1)[-1]))
 
 def _list_tree(repo_dir: Path, ref: str) -> list[str]:
     proc = subprocess.run(["git", "-C", str(repo_dir), "ls-tree", "-r", "-z", "--name-only", _check_ref(ref)], capture_output=True, check=False, timeout=30)
@@ -50,14 +54,15 @@ def replay_base_tests(
     repo_dir: Path, base_ref: str, head_ref: str, cmd: str,
     *, is_test_file_fn: Callable[[str], bool], timeout: float = DEFAULT_REPLAY_TIMEOUT,
 ) -> tuple[list[Finding], list[str], str | None]:
-    """Run base_ref test files untouched inside a detached head_ref worktree."""
+    """Run base_ref tests and runner configs untouched inside a detached head_ref worktree."""
     try:
         clean_base, clean_head = _check_ref(base_ref), _check_ref(head_ref)
         if not isinstance(cmd, str) or not cmd.strip(): raise ValueError("replay command must be non-empty")
         if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0: raise ValueError("replay timeout must be positive and finite")
-        base_tests = [p for p in _list_tree(repo_dir, clean_base) if _in_test_scope(p, is_test_file_fn)]
-        if not base_tests: return [], [], "no base test files found"
-        head_tests = [p for p in _list_tree(repo_dir, clean_head) if _in_test_scope(p, is_test_file_fn)]
+        base_tree = _list_tree(repo_dir, clean_base)
+        if not any(_in_test_scope(p, is_test_file_fn) for p in base_tree): return [], [], "no base test files found"
+        base_restore = [p for p in base_tree if _in_replay_scope(p, is_test_file_fn)]
+        head_remove = [p for p in _list_tree(repo_dir, clean_head) if _in_replay_scope(p, is_test_file_fn)]
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
         return [], [f"replay-base-tests failed: {exc}"], None
     with tempfile.TemporaryDirectory(prefix="assertgate-replay-") as tmp:
@@ -66,9 +71,9 @@ def replay_base_tests(
             add = subprocess.run(["git", "-C", str(repo_dir), "worktree", "add", "--detach", str(wt_dir), clean_head], capture_output=True, check=False, timeout=60)
             if add.returncode != 0: raise RuntimeError(add.stderr.decode("utf-8", "replace").strip() or f"worktree add exit {add.returncode}")
             wt_added = True
-            for rel in head_tests: _remove_rel(wt_dir, rel)
-            for rel in base_tests: _prepare_target(wt_dir, rel)
-            restore = subprocess.run(["git", "-C", str(wt_dir), "checkout", clean_base, "--pathspec-from-file=-", "--pathspec-file-nul"], input="\0".join(base_tests).encode("utf-8"), capture_output=True, check=False, timeout=60)
+            for rel in head_remove: _remove_rel(wt_dir, rel)
+            for rel in base_restore: _prepare_target(wt_dir, rel)
+            restore = subprocess.run(["git", "-C", str(wt_dir), "checkout", clean_base, "--pathspec-from-file=-", "--pathspec-file-nul"], input="\0".join(base_restore).encode("utf-8"), capture_output=True, check=False, timeout=60)
             if restore.returncode != 0: raise RuntimeError(restore.stderr.decode("utf-8", "replace").strip() or f"checkout base tests exit {restore.returncode}")
             proc = subprocess.run(cmd, cwd=wt_dir, shell=True, capture_output=True, text=True, timeout=timeout, check=False)
             if proc.returncode != 0:
