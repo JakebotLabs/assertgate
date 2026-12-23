@@ -15,7 +15,7 @@ _TEST_EXT_RE, _SRC_EXT_RE, _TS_EXT_RE = re.compile(r"\.(?:test|spec)\.[cm]?[jt]s
 _JSX_NAME_RE, _JSX_TXT_RE, _SKIP_DIR_SEGS, _NOISE_STEM_RE = re.compile(r"[A-Za-z_$][\w$-]*(?::[A-Za-z_$][\w$-]*|(?:\.[A-Za-z_$][\w$-]*)*)"), re.compile(r"[^<{}>]+"), frozenset({"__tests__", "tests", "test", "src"}), re.compile(r"[-_]")
 _OPEN_CLOSE, _CLOSERS, _TYPE_SEP_OPS, _GEN_FOLLOW_PUNC, _GEN_FOLLOW_OPS, _GEN_FOLLOW_KW, _TYPE_CTX_KW = {"(": ")", "[": "]", "{": "}"}, frozenset(")]}"), frozenset({"&", "|", "?", "=>"}), frozenset(",)]};:."), frozenset({"?.", "&&", "||", "??", "===", "!==", "==", "!=", "|", "&", "=", "?", "/"}), frozenset({"as", "satisfies", "extends", "implements", "instanceof", "in"}), frozenset({"as", "satisfies", "extends", "implements", ":"})
 _PREFIX_KW, _PREFIX_PUNC, _POSTFIX_OPS, _GEN_IN_OPS, _GEN_ADJ_KW = (_REGEX_KW - {"break", "continue", "debugger"}) | {"as", "satisfies", "keyof"}, frozenset("([{,;:"), frozenset(("++", "--")), _TYPE_SEP_OPS | {"<", ">", ">>", ">>>", "-"}, frozenset({"extends", "is", "in", "keyof", "typeof", "readonly", "infer", "unique", "asserts", "new", "abstract", "const", "out"})
-Tok, Comment = NamedTuple("Tok", [("kind", str), ("val", str), ("line", int)]), NamedTuple("Comment", [("line", int), ("end_line", int), ("text", str), ("line_only", bool)])
+Tok, Comment = NamedTuple("Tok", [("kind", str), ("val", str), ("line", int), ("pos", int)]), NamedTuple("Comment", [("line", int), ("end_line", int), ("text", str), ("line_only", bool), ("pos", int)])
 def _paren_kw(toks: list[Tok]) -> str:
     if not toks or toks[-1].kind != "id": return ""
     if len(toks) >= 2 and toks[-1].val == "await" and toks[-2].kind == "id" and toks[-2].val == "for": return "for" if len(toks) < 3 or toks[-3].val not in (".", "?.") else ""
@@ -23,10 +23,10 @@ def _paren_kw(toks: list[Tok]) -> str:
 def _is_for_of_prev(toks: list[Tok]) -> bool: return bool(toks and (toks[-1].val in ("]", "}") or (toks[-1].kind == "id" and (toks[-1].val not in _NON_LHS_KW or (len(toks) >= 2 and toks[-2].val in (".", "?."))))))
 def _scan_cm(src: str, i: int, ln: int, lc: bool, cms: list[Comment]) -> tuple[int, int] | None:
     n = len(src)
-    if src.startswith("//", i): end = n if (j := src.find("\n", i + 2)) == -1 else j; cms.append(Comment(ln, ln, src[i + 2 : end], not lc)); return end, ln
+    if src.startswith("//", i): end = n if (j := src.find("\n", i + 2)) == -1 else j; cms.append(Comment(ln, ln, src[i + 2 : end], not lc, i)); return end, ln
     if src.startswith("/*", i):
         j = src.find("*/", i + 2); raw = src[i + 2 : n if j == -1 else j]; eln, af = ln + raw.count("\n"), n if j == -1 else j + 2
-        tail = src[af : n if (nl := src.find("\n", af)) == -1 else nl]; cms.append(Comment(ln, eln, raw, (not lc) and (not tail.strip()))); return af, eln
+        tail = src[af : n if (nl := src.find("\n", af)) == -1 else nl]; cms.append(Comment(ln, eln, raw, (not lc) and (not tail.strip()), i)); return af, eln
     return None
 def _skip_jsx_targs(src: str, j: int, ln: int, cms: list[Comment]) -> tuple[int, int] | None:
     n, d, bd, p, cl = len(src), 1, 0, j + 1, ln
@@ -50,7 +50,7 @@ def _skip_jsx_targs(src: str, j: int, ln: int, cms: list[Comment]) -> tuple[int,
 def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
     """Lex TS/JS/JSX/TSX source into code tokens and comments with 1-based line numbers."""
     toks, comments, failed_jsx, n = [], [], set(), len(source)
-    def _emit(kind: str, val: str, ln: int, st: int, en: int) -> None: toks.append(Tok(kind, val, ln))
+    def _emit(kind: str, val: str, ln: int, st: int, en: int) -> None: toks.append(Tok(kind, val, ln, st))
     def _ws_cm(j: int, ln: int, lc: bool) -> tuple[int, int, bool]:
         while j < n:
             if source[j] in " \t\r\f\v": j += 1

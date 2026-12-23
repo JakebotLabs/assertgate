@@ -1,59 +1,44 @@
 """Deterministic out-of-repo holdout policy evaluation for AssertGate."""
 from __future__ import annotations
 import ast, hashlib, io, json, posixpath, re, tokenize
-from collections import Counter
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from assertgate.models import CloudPolicyBundle, DiffFile, Finding, RuleId, Severity
-from assertgate.rules.ts_js_lexer import _SRC_EXT_RE, tokenize_ts
-
+from assertgate.rules.ts_js_lexer import Tok, _SRC_EXT_RE, tokenize_ts
 _PY_EXT_RE, _HEX64_RE, _GLOB_META = re.compile(r"\.pyi?$", re.I), re.compile(r"[0-9a-f]{64}"), frozenset("*?[")
-_PY_SKIP_TOK = frozenset({tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING, tokenize.ENDMARKER})
+_PY_SKIP_TOK = frozenset({tokenize.COMMENT, tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING, tokenize.ENDMARKER})
+_NL_SAFE_PREV, _NL_SAFE_NEXT, _NL_UNSAFE_OP, _NL_RESTRICTED_KW = frozenset("([{;,?:"), frozenset(")]};,"), frozenset({"++", "--", "=>", "...", ">", ">>", ">>>"}), frozenset({"return", "throw", "break", "continue", "yield", "async", "type"})
 _TS_DIRECTIVE_RE = re.compile(r"(?<![A-Za-z0-9._%+-])(?:@(?:(?:vitest|jest)-[a-z][\w-]*|ts-(?:check|nocheck|ignore|expect-error)|jsx(?:Frag|ImportSource|Runtime)?|flow|vite-ignore)|[@#]__(?:PURE|NO_SIDE_EFFECTS)__)\b|\b(?:(?:eslint-(?:env|disable|enable)(?:-(?:next-)?line)?|biome-ignore|oxlint-(?:disable|enable)|tslint:(?:disable|enable)|(?:c8|v8)\s+ignore|istanbul\s+(?:ignore|next)|node:coverage\s+(?:disable|enable)|(?:assertgate|theater)\s*:\s*(?:allow|ignore|disable))\b|source(?:Mapping)?URL\s*=|webpack(?:Ignore|ChunkName|Prefetch|Preload|Include|Exclude|Mode|Exports)\s*:)", re.I)
 _TS_TRIPLE_RE, _C_EXT_RE, _SL_EXT_RE = re.compile(r"^\s*<\s*(?:reference|amd-(?:module|dependency))\b", re.I), re.compile(r"\.(?:go|rs|c|h|cc|cpp|cxx|hpp|java|kt|kts|cs|swift|scala|dart|zig|css|scss|less|proto|jsonc)$", re.I), re.compile(r"\.(?:sql|lua|hs)$", re.I)
-
 def _norm_path(raw: str) -> str:
     if "\x00" in raw: raise ValueError("path contains null byte")
     norm = posixpath.normpath(raw.replace("\\", "/")) if raw else ""
     return "" if norm == "." else (norm if norm.startswith("..") else norm.lstrip("/"))
-
-def _pv(path: str, line: int, msg: str, symbol: str) -> Finding:
-    return Finding(RuleId.POLICY_VIOLATION, Severity.ERROR, path, line, msg, symbol)
-
-def _first_line(df: DiffFile) -> int:
-    return df.added_lines[0][0] if df.added_lines else 0
-
+def _pv(path: str, line: int, msg: str, symbol: str) -> Finding: return Finding(RuleId.POLICY_VIOLATION, Severity.ERROR, path, line, msg, symbol)
+def _first_line(df: DiffFile) -> int: return df.added_lines[0][0] if df.added_lines else 0
 def _str_tuple(raw: object, name: str) -> tuple[str, ...]:
-    if not isinstance(raw, (list, tuple)) or not all(isinstance(x, str) and x.strip() for x in raw):
-        raise ValueError(f"{name} must be a list of non-empty strings")
+    if not isinstance(raw, (list, tuple)) or not all(isinstance(x, str) and x.strip() for x in raw): raise ValueError(f"{name} must be a list of non-empty strings")
     return tuple(x.strip() for x in raw)
-
 def _compile_pat(pattern: str) -> tuple[bool, str]:
-    raw_pat = pattern.replace("\\", "/")
-    is_dir = raw_pat.endswith("/")
-    pat = _norm_path(raw_pat.rstrip("/") if is_dir else raw_pat)
+    raw_pat = pattern.replace("\\", "/"); is_dir = raw_pat.endswith("/"); pat = _norm_path(raw_pat.rstrip("/") if is_dir else raw_pat)
     if pat and not is_dir and any(c in _GLOB_META for c in pat): _glob_regex(pat)
     return is_dir, pat
-
 def _check_pat(pattern: str, name: str) -> str:
     try: _compile_pat(pattern)
     except (re.error, ValueError) as exc: raise ValueError(f"invalid {name} pattern {pattern!r}: {exc}") from exc
     return pattern
-
 def _valid_pats(patterns: Sequence[str], symbol: str, findings: list[Finding]) -> list[str]:
     ok = []
     for pat in patterns:
         try: _compile_pat(pat); ok.append(pat)
         except (re.error, ValueError) as exc: findings.append(_pv("", 0, f"invalid {symbol} pattern {pat!r}: {exc}", symbol))
     return ok
-
 def parse_policy_bundle(raw: Mapping[str, object]) -> CloudPolicyBundle:
     """Validate and deserialize a JSON holdout policy payload into CloudPolicyBundle."""
     if not isinstance(raw, Mapping): raise ValueError("policy must be a JSON object")
     locked = tuple(_check_pat(p, "locked_paths") for p in _str_tuple(raw["locked_paths"], "locked_paths")) if "locked_paths" in raw else ()
     max_added = raw.get("max_added_lines")
-    if max_added is not None and (not isinstance(max_added, int) or isinstance(max_added, bool) or max_added < 0):
-        raise ValueError("max_added_lines must be a non-negative integer")
+    if max_added is not None and (not isinstance(max_added, int) or isinstance(max_added, bool) or max_added < 0): raise ValueError("max_added_lines must be a non-negative integer")
     pairings: dict[str, tuple[str, ...]] = {}
     if "required_test_pairings" in raw:
         if not isinstance(rp := raw["required_test_pairings"], Mapping): raise ValueError("required_test_pairings must be a mapping")
@@ -66,8 +51,7 @@ def parse_policy_bundle(raw: Mapping[str, object]) -> CloudPolicyBundle:
     if "pinned_test_hashes" in raw:
         if not isinstance(ph := raw["pinned_test_hashes"], Mapping): raise ValueError("pinned_test_hashes must be a mapping")
         for path, digest in ph.items():
-            if not isinstance(path, str) or not path.strip() or not isinstance(digest, str) or not _HEX64_RE.fullmatch(digest):
-                raise ValueError("pinned_test_hashes requires non-empty paths and 64-char lowercase hex SHA-256")
+            if not isinstance(path, str) or not path.strip() or not isinstance(digest, str) or not _HEX64_RE.fullmatch(digest): raise ValueError("pinned_test_hashes requires non-empty paths and 64-char lowercase hex SHA-256")
             if not (norm := _norm_path(path.strip())) or norm.startswith(".."): raise ValueError(f"invalid pinned test path: {path!r}")
             if norm in pinned and pinned[norm] != digest: raise ValueError(f"conflicting pinned hashes for {norm!r}")
             pinned[norm] = digest
@@ -76,45 +60,67 @@ def parse_policy_bundle(raw: Mapping[str, object]) -> CloudPolicyBundle:
         try: re.compile(pat)
         except re.error as exc: raise ValueError(f"invalid denied_patterns regex {pat!r}: {exc}") from exc
     return CloudPolicyBundle(locked, max_added, pairings, pinned, denied)
-
 @lru_cache(maxsize=256)
 def _glob_regex(pattern: str) -> re.Pattern[str]:
     out, i, n = ["^"], 0, len(pattern)
     while i < n:
         ch = pattern[i]
         if ch == "*" and i + 1 < n and pattern[i + 1] == "*":
-            is_dir = i + 2 < n and pattern[i + 2] == "/"
-            out.append("(?:.*/)?" if is_dir else ".*"); i += 3 if is_dir else 2
+            is_dir = i + 2 < n and pattern[i + 2] == "/"; out.append("(?:.*/)?" if is_dir else ".*"); i += 3 if is_dir else 2
         elif ch in "*?": out.append("[^/]*" if ch == "*" else "[^/]"); i += 1
         elif ch == "[":
-            j = i + 1 + (i + 1 < n and pattern[i + 1] in "!^")
-            j += j < n and pattern[j] == "]"
+            j = i + 1 + (i + 1 < n and pattern[i + 1] in "!^"); j += j < n and pattern[j] == "]"
             while j < n and pattern[j] != "]": j += 1
             if j >= n: out.append(re.escape(ch)); i += 1
             else: body = pattern[i + 1 : j].replace("\\", "\\\\"); out.append(f"[{'^' + body[1:] if body.startswith('!') else body}]"); i = j + 1
         else: out.append(re.escape(ch)); i += 1
     return re.compile("".join(out) + "$")
-
 def _match_path(pattern: str, path: str) -> bool:
     if not path: return False
     try: is_dir, pat = _compile_pat(pattern)
     except (re.error, ValueError): return False
-    if not pat: return False
-    return (path == pat or path.startswith(pat + "/")) if is_dir else (bool(_glob_regex(pat).match(path)) if any(c in _GLOB_META for c in pat) else path == pat)
-
-def _tok_counter(text: str, is_py: bool) -> Counter[tuple[str | int, str]]:
-    if not is_py: return Counter((t.kind, t.val) for t in tokenize_ts(text)[0])
-    out: Counter[tuple[str | int, str]] = Counter()
-    try:
-        for tok in tokenize.generate_tokens(io.StringIO("\n".join(ln.lstrip() for ln in text.splitlines())).readline):
-            if tok.type not in _PY_SKIP_TOK: out[(tok.type, tok.string)] += 1
-    except (tokenize.TokenError, IndentationError): pass
+    return bool(pat) and ((path == pat or path.startswith(pat + "/")) if is_dir else (bool(_glob_regex(pat).match(path)) if any(c in _GLOB_META for c in pat) else path == pat))
+def _is_subseq(sub: Sequence[object], seq: Sequence[object]) -> bool:
+    it = iter(seq); return all(item in it for item in sub)
+def _py_seq(text: str) -> list[tuple[int | str, str | int]] | None:
+    src = text if text.endswith("\n") else text + "\n"
+    def _lex(s: str, skip_ln: int) -> list[tuple[int | str, str | int]]:
+        lines, out, start = s.splitlines(), [], True
+        for tok in tokenize.generate_tokens(io.StringIO(s).readline):
+            if tok.start[0] <= skip_ln or tok.type in _PY_SKIP_TOK: continue
+            if tok.type == tokenize.NEWLINE: out.append(("nl", "")); start = True
+            else:
+                if start: out.append(("col", len(lines[tok.start[0] - 1][:tok.start[1]].expandtabs()))); start = False
+                out.append((tok.type, tok.string))
+        return out
+    try: return _lex(src, 0)
+    except IndentationError:
+        cands = [(len((ws := ln[: len(ln) - len(ln.lstrip(" \t"))]).expandtabs()), ws) for ln in src.splitlines() if (st := ln.lstrip(" \t")) and not st.startswith("#")]
+        if not cands: return None
+        seen = {w: ws for w, ws in cands if w < cands[0][0]}
+        try: return _lex("".join(f"{seen[w]}if 1:\n" for w in sorted(seen)) + src, len(seen))
+        except (tokenize.TokenError, IndentationError): return None
+    except tokenize.TokenError: return None
+def _needs_nl(prev: Tok, tok: Tok) -> bool:
+    if tok.line <= prev.line + prev.val.count("\n") or (prev.kind in ("punc", "op") and prev.val in _NL_SAFE_PREV) or (tok.kind == "punc" and tok.val in _NL_SAFE_NEXT) or (prev.kind == "op" and prev.val not in _NL_UNSAFE_OP): return False
+    return not (((tok.kind == "punc" and tok.val == "." and prev.kind != "num") or (tok.kind == "op" and tok.val == "?.")) and (prev.kind != "id" or prev.val not in _NL_RESTRICTED_KW))
+def _ts_norm(source: str) -> list[tuple[object, ...]]:
+    toks, comments = tokenize_ts(source.replace("\r\n", "\n").replace("\r", "\n"))
+    dirs = [(cm.pos, cm.line, cm.end_line, tuple(norm)) for cm in comments if (norm := [s for raw in cm.text.splitlines() if (s := raw.lstrip(" \t*").rstrip())]) and ((cm.text.startswith("/") and _TS_TRIPLE_RE.match(cm.text[1:])) or _TS_DIRECTIVE_RE.search("\n".join(norm)))]
+    out, ti, di, prev = [], 0, 0, None
+    while ti < len(toks) or di < len(dirs):
+        if di < len(dirs) and (ti >= len(toks) or dirs[di][0] < toks[ti].pos):
+            _, cl, ce, dlines = dirs[di]; di += 1
+            out.append(("dir", dlines, prev is not None and cl == prev.line + prev.val.count("\n"), min(toks[ti].line - ce, 2) if ti < len(toks) else -1))
+        else:
+            tok = toks[ti]; ti += 1
+            if prev is not None and _needs_nl(prev, tok): out.append(("nl", ""))
+            out.append((tok.kind, tok.val)); prev = tok
     return out
-
-def _plain_code_lines(lines: Sequence[str], path: str) -> Counter[str]:
-    out, in_blk, is_c, is_sl = Counter(), False, bool(_C_EXT_RE.search(path)), bool(_SL_EXT_RE.search(path))
+def _plain_code_lines(lines: Sequence[str], path: str) -> list[str]:
+    out, in_blk, is_c, is_sl, mq = [], False, bool(_C_EXT_RE.search(path)), bool(_SL_EXT_RE.search(path)), ""
     for raw in lines:
-        buf, i, n, q, sp = [], 0, len(raw), "", True
+        buf, i, n, q, sp, was_mq = [], 0, len(raw), mq, not mq, bool(mq)
         while i < n:
             ch, nxt = raw[i], raw[i + 1 : i + 2]
             if in_blk:
@@ -125,38 +131,29 @@ def _plain_code_lines(lines: Sequence[str], path: str) -> Counter[str]:
             elif (ch == "/" and nxt == "/" and (is_c or i == 0 or raw[i - 1] != ":")) or (ch == "#" and not is_c and (i == 0 or raw[i - 1].isspace())) or (ch == "-" and nxt == "-" and (is_sl or (i == 0 and (i + 2 == n or raw[i + 2].isspace())))): break
             elif ch.isspace(): sp, i = True, i + 1
             else: buf.append((" " if sp and buf else "") + ch); q, sp, i = (ch if ch in ("'", '"', "`") else ""), False, i + 1
-        if s := "".join(buf): out[s] += 1
+        mq = q if q == "`" else ""
+        if (s := "".join(buf)) or was_mq: out.append(("\x00" + s) if was_mq else s)
     return out
-
-def _touched_paths(df: DiffFile, old_p: str, new_p: str) -> list[str]:
-    return ([new_p] if new_p and df.status != "deleted" else []) + ([old_p] if old_p and df.status != "copied" and old_p != new_p else [])
-
+def _touched_paths(df: DiffFile, old_p: str, new_p: str) -> list[str]: return ([new_p] if new_p and df.status != "deleted" else []) + ([old_p] if old_p and df.status != "copied" and old_p != new_p else [])
 def _has_substantive_delta(df: DiffFile, path: str) -> bool:
     if df.is_binary or df.status == "deleted" or not df.added_lines: return False
     is_py, is_ts = bool(_PY_EXT_RE.search(path)), bool(_SRC_EXT_RE.search(path))
     for h in df.hunks:
         if any(ln.kind == "add" for ln in h.lines):
             old_ls, new_ls = [ln.content for ln in h.lines if ln.kind in ("ctx", "del")], [ln.content for ln in h.lines if ln.kind in ("ctx", "add")]
-            if (_tok_counter("\n".join(new_ls), is_py) - _tok_counter("\n".join(old_ls), is_py)) if (is_py or is_ts) else (_plain_code_lines(new_ls, path) - _plain_code_lines(old_ls, path)): return True
+            old_s, new_s = (_py_seq("\n".join(old_ls)), _py_seq("\n".join(new_ls))) if is_py else ((_ts_norm("\n".join(old_ls)), _ts_norm("\n".join(new_ls))) if is_ts else (_plain_code_lines(old_ls, path), _plain_code_lines(new_ls, path)))
+            if not _is_subseq([ln for ln in new_ls if ln.strip()], [ln for ln in old_ls if ln.strip()]) if (old_s is None or new_s is None) else not _is_subseq(new_s, old_s): return True
     return False
-
 def compute_test_ast_hash(path: str, source: str) -> str:
     """Return lowercase SHA-256 hex digest of a normalized AST or token stream."""
-    if _PY_EXT_RE.search(path):
-        payload = ast.dump(ast.parse(source, filename=path), annotate_fields=True, include_attributes=False).encode("utf-8")
-    elif _SRC_EXT_RE.search(path):
-        toks, comments = tokenize_ts(source)
-        dirs = [ln for cm in comments if (norm := [s for raw in cm.text.splitlines() if (s := raw.lstrip(" \t*").rstrip())]) and ((cm.text.startswith("/") and _TS_TRIPLE_RE.match(cm.text[1:])) or _TS_DIRECTIVE_RE.search("\n".join(norm))) for ln in norm]
-        payload = json.dumps({"t": [(t.kind, t.val) for t in toks], "d": dirs}, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    else:
-        payload = source.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
+    if _PY_EXT_RE.search(path): payload = ast.dump(ast.parse(source, filename=path), annotate_fields=True, include_attributes=False).encode("utf-8")
+    elif _SRC_EXT_RE.search(path): payload = json.dumps(_ts_norm(source), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    else: payload = source.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
-
 def _verify_hash(path: str, source: str, expected: str, line: int) -> Finding | None:
     try: actual = compute_test_ast_hash(path, source)
     except (SyntaxError, ValueError) as exc: return _pv(path, line, f"pinned test file could not be parsed: {exc}", "pinned_test_hashes")
     return None if actual == expected else _pv(path, line, f"pinned test hash mismatch: expected {expected[:12]}, got {actual[:12]}", "pinned_test_hashes")
-
 def _check_pinned(norm_files: list[tuple[DiffFile, str, str]], pinned_raw: Mapping[str, str], file_sources: Mapping[str, str] | None) -> list[Finding]:
     findings, sources, pinned, checked = [], {}, {}, set()
     for raw_p, src in (file_sources or {}).items():
@@ -179,7 +176,6 @@ def _check_pinned(norm_files: list[tuple[DiffFile, str, str]], pinned_raw: Mappi
             elif err := _verify_hash(new_p, sources[new_p], pinned[new_p], _first_line(f)): findings.append(err)
     findings.extend(err for p, exp in pinned.items() if p not in checked and p in sources and (err := _verify_hash(p, sources[p], exp, 0)))
     return findings
-
 def evaluate_holdout_policy(files: Sequence[DiffFile], policy: CloudPolicyBundle, file_sources: Mapping[str, str] | None = None) -> list[Finding]:
     """Evaluate out-of-repo holdout policy rules; in-repo allow markers never bypass."""
     findings, norm_files = [], []
