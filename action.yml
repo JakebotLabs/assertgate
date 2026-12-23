@@ -6,7 +6,7 @@ branding:
   color: "gray-dark"
 inputs:
   base:
-    description: "Base git ref (defaults to PR base SHA or HEAD~1)."
+    description: "Base git ref (defaults to PR base SHA, push before SHA, or HEAD~1)."
     default: ""
   head:
     description: "Head git ref (defaults to PR head SHA or HEAD)."
@@ -103,74 +103,80 @@ runs:
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
         EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        EVENT_BASE_REF: ${{ github.event.pull_request.base.ref }}
+        EVENT_BEFORE_SHA: ${{ github.event.before }}
         EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
         EVENT_PR_TITLE: ${{ github.event.pull_request.title }}
       run: |
         python - <<'PY'
-        import json, os, secrets, subprocess, sys
+        import json, os, re, secrets, subprocess, sys
         from assertgate.cli import format_report
         from assertgate.models import Finding, RuleId, ScanReport, Severity
-
         def emit_outputs(status: str, count: int, summary_md: str) -> None:
             if out_path := os.environ.get("GITHUB_OUTPUT"):
                 delim = f"EOF_{secrets.token_hex(8)}"
-                while delim in summary_md:
-                    delim = f"EOF_{secrets.token_hex(8)}"
-                with open(out_path, "a", encoding="utf-8", newline="") as fh:
-                    fh.write(f"status={status}\nfindings_count={count}\nsummary_markdown<<{delim}\n{summary_md}\n{delim}\n")
+                while delim in summary_md: delim = f"EOF_{secrets.token_hex(8)}"
+                with open(out_path, "a", encoding="utf-8", newline="") as fh: fh.write(f"status={status}\nfindings_count={count}\nsummary_markdown<<{delim}\n{summary_md}\n{delim}\n")
             if sum_path := os.environ.get("GITHUB_STEP_SUMMARY"):
-                with open(sum_path, "a", encoding="utf-8", newline="") as fh:
-                    fh.write(summary_md + "\n")
-
+                with open(sum_path, "a", encoding="utf-8", newline="") as fh: fh.write(summary_md + "\n")
         def fail_early(msg: str) -> int:
             esc = msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
             print(f"::error title=assertgate_error::{esc}", file=sys.stderr)
             emit_outputs("fail", 0, f"### AssertGate check summary\n\n- Error: {msg}")
             return 1
-
+        def _git(repo: str, *cmd: str) -> subprocess.CompletedProcess[str]:
+            try: return subprocess.run(["git", "-C", repo, *cmd], capture_output=True, text=True, timeout=60, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+            except subprocess.TimeoutExpired: return subprocess.CompletedProcess(cmd, 124, "", "git timed out")
+        def _has_commit(repo: str, ref: str) -> bool: return _git(repo, "cat-file", "-e", f"{ref}^{{commit}}").returncode == 0
+        def _ensure_ref(repo: str, ref: str, fallback: str = "") -> None:
+            if not ref or ref.startswith("-") or re.search(r"[\s:\x00-\x1f\x7f]", ref) or _has_commit(repo, ref): return
+            res: subprocess.CompletedProcess[str] | None = None
+            if m := re.fullmatch(r"HEAD(?:~([1-9]\d*)|(\^+))", ref):
+                if _git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() != "true": return
+                depth, hp = (int(m[1]) if m[1] else len(m[2])), _git(repo, "rev-parse", "HEAD")
+                cur = hp.stdout.strip() if hp.returncode == 0 else ""
+                res = _git(repo, "fetch", "--no-tags", f"--deepen={depth}", "--", "origin", *([cur] if cur else []))
+                if not _has_commit(repo, ref) and cur: res = _git(repo, "fetch", "--no-tags", f"--deepen={depth}", "origin")
+            else:
+                targets = [f"refs/heads/{ref[7:]}:refs/remotes/origin/{ref[7:]}"] if ref.startswith("origin/") else [ref, *([fallback] if fallback else [])]
+                for target in targets:
+                    if target.startswith("-") or re.search(r"[\s\x00-\x1f\x7f]", target): continue
+                    res = _git(repo, "fetch", "--no-tags", "--depth=1", "--", "origin", target)
+                    if _has_commit(repo, ref): return
+            if not _has_commit(repo, ref):
+                detail = ((res.stderr or res.stdout).strip() if res else "invalid ref") or "commit still missing"
+                print(f"assertgate: warning: could not fetch {ref!r} from origin ({detail}); use actions/checkout fetch-depth: 0 if history is missing", file=sys.stderr)
         env = os.environ
-        fmt = (env.get("INPUT_FORMAT") or "check").strip()
-        if fmt not in ("check", "json", "sarif", "markdown"):
-            raise SystemExit(fail_early(f"invalid format input: {fmt!r}"))
-        critic_flag = (env.get("INPUT_ENABLE_CRITIC") or "false").strip().lower()
-        if critic_flag not in ("true", "false"):
-            raise SystemExit(fail_early(f"invalid enable-critic input: {critic_flag!r}"))
-        diff_file = (env.get("INPUT_DIFF_FILE") or "").strip()
-        base = (env.get("INPUT_BASE") or "").strip() or ("" if diff_file else ((env.get("EVENT_BASE_SHA") or "").strip() or "HEAD~1"))
-        head = (env.get("INPUT_HEAD") or "").strip() or ("" if diff_file else ((env.get("EVENT_HEAD_SHA") or "").strip() or "HEAD"))
-        cloud_url = (env.get("INPUT_CLOUD_URL") or "").strip()
-        pr_num = (env.get("INPUT_PR_NUMBER") or "").strip() or ((env.get("EVENT_PR_NUMBER") or "").strip() if cloud_url else "")
-        args = [f"--repo-dir={env.get('INPUT_REPO_DIR') or '.'}", f"--fail-mode={(env.get('INPUT_FAIL_MODE') or 'closed').strip()}", f"--fail-on={(env.get('INPUT_FAIL_ON') or 'error').strip()}", "--format=json"]
-        for flag, val in (("--diff-file", diff_file), ("--base", base), ("--head", head), ("--policy-file", (env.get("INPUT_POLICY_FILE") or "").strip()), ("--replay-base-tests", env.get("INPUT_REPLAY_BASE_TESTS") or ""), ("--cloud-url", cloud_url), ("--repo", (env.get("INPUT_REPO") or "").strip()), ("--pr-number", pr_num)):
-            if val:
-                args.append(f"{flag}={val}")
+        get = lambda k: (env.get(k) or "").strip()
+        fmt, critic_flag = get("INPUT_FORMAT") or "check", (get("INPUT_ENABLE_CRITIC") or "false").lower()
+        if fmt not in ("check", "json", "sarif", "markdown"): raise SystemExit(fail_early(f"invalid format input: {fmt!r}"))
+        if critic_flag not in ("true", "false"): raise SystemExit(fail_early(f"invalid enable-critic input: {critic_flag!r}"))
+        diff_file, repo_dir, cloud_url = get("INPUT_DIFF_FILE"), env.get("INPUT_REPO_DIR") or ".", get("INPUT_CLOUD_URL")
+        ev_base_sha, ev_head_sha, ev_base_ref, ev_pr = get("EVENT_BASE_SHA"), get("EVENT_HEAD_SHA"), get("EVENT_BASE_REF"), get("EVENT_PR_NUMBER")
+        ev_before = "" if (b := get("EVENT_BEFORE_SHA")) == "0" * 40 else b
+        base, head = get("INPUT_BASE") or ("" if diff_file else (ev_base_sha or ev_before or "HEAD~1")), get("INPUT_HEAD") or ("" if diff_file else (ev_head_sha or "HEAD"))
+        _ensure_ref(repo_dir, base, f"refs/heads/{ev_base_ref}" if ev_base_ref and base == ev_base_sha else "")
+        _ensure_ref(repo_dir, head, f"refs/pull/{ev_pr}/head" if ev_pr.isdigit() and head == ev_head_sha else "")
+        args = [f"--repo-dir={repo_dir}", f"--fail-mode={get('INPUT_FAIL_MODE') or 'closed'}", f"--fail-on={get('INPUT_FAIL_ON') or 'error'}", "--format=json"]
+        pairs = [("--diff-file", diff_file), ("--base", base), ("--head", head), ("--policy-file", get("INPUT_POLICY_FILE")), ("--replay-base-tests", env.get("INPUT_REPLAY_BASE_TESTS") or ""), ("--cloud-url", cloud_url), ("--repo", get("INPUT_REPO")), ("--pr-number", get("INPUT_PR_NUMBER") or (ev_pr if cloud_url else ""))]
         if critic_flag == "true":
             args.append("--enable-critic")
-            for flag, val in (("--pr-title", env.get("INPUT_PR_TITLE") or env.get("EVENT_PR_TITLE") or ""), ("--pr-body-file", (env.get("INPUT_PR_BODY_FILE") or "").strip()), ("--critic-endpoint", (env.get("INPUT_CRITIC_ENDPOINT") or "").strip()), ("--critic-model", (env.get("INPUT_CRITIC_MODEL") or "").strip())):
-                if val:
-                    args.append(f"{flag}={val}")
+            pairs.extend([("--pr-title", env.get("INPUT_PR_TITLE") or env.get("EVENT_PR_TITLE") or ""), ("--pr-body-file", get("INPUT_PR_BODY_FILE")), ("--critic-endpoint", get("INPUT_CRITIC_ENDPOINT")), ("--critic-model", get("INPUT_CRITIC_MODEL"))])
+        args.extend(f"{flag}={val}" for flag, val in pairs if val)
         proc = subprocess.run([sys.executable, "-m", "assertgate", *args], capture_output=True, text=True)
-        if proc.stderr:
-            sys.stderr.write(proc.stderr)
+        if proc.stderr: sys.stderr.write(proc.stderr)
         report: ScanReport | None = None
         try:
             data = json.loads(proc.stdout) if proc.stdout.strip() else None
             if isinstance(data, dict) and isinstance(data.get("findings"), list) and isinstance(data.get("errors"), list):
-                findings = [Finding(RuleId(f["rule_id"]), Severity(f["severity"]), f["path"], int(f["line"]), f["message"], f.get("symbol", "")) for f in data["findings"]]
-                report = ScanReport(findings=findings, files_scanned=int(data.get("files_scanned", 0)), errors=[str(e) for e in data["errors"]])
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
-            report = None
+                report = ScanReport(findings=[Finding(RuleId(f["rule_id"]), Severity(f["severity"]), f["path"], int(f["line"]), f["message"], f.get("symbol", "")) for f in data["findings"]], files_scanned=int(data.get("files_scanned", 0)), errors=[str(e) for e in data["errors"]])
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError): report = None
         if report is None:
-            if proc.stdout:
-                sys.stdout.write(proc.stdout)
+            if proc.stdout: sys.stdout.write(proc.stdout)
             err_lines = ((proc.stderr or proc.stdout).strip() or f"assertgate exited with code {proc.returncode}").splitlines()
-            quoted = "\n".join(f"> {ln}" for ln in err_lines)
-            emit_outputs("fail", 0, f"### AssertGate check summary\n\nScan failed before producing a report (exit `{proc.returncode}`).\n\n{quoted}")
+            emit_outputs("fail", 0, f"### AssertGate check summary\n\nScan failed before producing a report (exit `{proc.returncode}`).\n\n" + "\n".join(f"> {ln}" for ln in err_lines))
             raise SystemExit(proc.returncode or 1)
         print(format_report(report, fmt))
-        md = format_report(report, "markdown")
-        count = len(report.findings)
-        status = "fail" if proc.returncode != 0 else ("warn" if count > 0 else "pass")
-        emit_outputs(status, count, md)
+        emit_outputs("fail" if proc.returncode != 0 else ("warn" if report.findings else "pass"), len(report.findings), format_report(report, "markdown"))
         raise SystemExit(proc.returncode)
         PY
