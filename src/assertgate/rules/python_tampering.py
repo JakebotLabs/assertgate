@@ -319,49 +319,45 @@ def _poll_if_ok(node: ast.AST, kw_names: set[str], ret_vars: set[str], allowed: 
     code, called = ev(node)
     if code != 2 or not (used <= called) or any(ev_none(node, {k}) < 0 for k in (kw_names if len(kw_names) > 1 else ())): return -1
     return nv if (nv := ev_none(node, kw_names)) in (0, 1) else -1
-def _one_shot(stmts: list[ast.stmt], none_if: dict[int, int], in_loop: bool = False, old_s: list[ast.stmt] | tuple[ast.stmt, ...] = (), w_ctx: tuple[dict[str, str], dict[str, str], set[str], frozenset[str]] | None = None) -> str | None:
+def _ret_hits(nd: ast.AST, old_ret: str) -> int: return 1 if ast.dump(nd) == old_ret else sum(_ret_hits(ch, old_ret) for ch in ast.iter_child_nodes(nd))
+def _os_merge(rb: tuple[str, int] | None, ro: tuple[str, int] | None) -> tuple[str, int] | None:
+    if rb is None or ro is None or (rb[0] == "ret" and rb[1] != 1) or (ro[0] == "ret" and ro[1] != 1): return None
+    if rb == ro: return rb
+    if "brk" in (rb[0], ro[0]): return None
+    return rb if rb[0] == "fall" and ro[0] == "ret" else (ro if rb[0] == "ret" and ro[0] == "fall" else None)
+def _one_shot(stmts: list[ast.stmt], none_if: dict[int, int], old_ret: str, ret_vars: set[str], in_loop: bool = False, old_s: list[ast.stmt] | tuple[ast.stmt, ...] = (), w_ctx: tuple[dict[str, str], dict[str, str], set[str], frozenset[str]] | None = None, ev: int = 0) -> tuple[str, int] | None:
     for i, s in enumerate(stmts):
-        if isinstance(s, ast.Return): return "ret"
-        if isinstance(s, (ast.Raise, ast.Continue, ast.Match)): return None
-        if isinstance(s, ast.Break): return "brk" if in_loop else None
-        if isinstance(s, (*_FN, ast.ClassDef, ast.For, ast.AsyncFor)):
-            if any(id(n) in none_if or (isinstance(s, (ast.For, ast.AsyncFor)) and isinstance(n, ast.Raise)) for n in ast.walk(s)): return None
+        if isinstance(s, ast.Return): ev += 0 if s.value is None or (isinstance(s.value, ast.Name) and s.value.id in ret_vars) else _ret_hits(s.value, old_ret); return ("ret", ev) if ev == 1 else None
+        if isinstance(s, (ast.Raise, ast.Continue, ast.Match, ast.Try, ast.TryStar, *_FN, ast.ClassDef)): return None
+        if isinstance(s, ast.Break): return ("brk", ev) if in_loop else None
+        if isinstance(s, (ast.For, ast.AsyncFor)):
+            if any(id(n) in none_if or ast.dump(n) == old_ret or isinstance(n, (ast.Try, ast.TryStar, ast.With, ast.AsyncWith, ast.Raise, ast.Match, ast.Return, ast.Call, ast.NamedExpr, *_FN, ast.ClassDef)) for n in ast.walk(s)): return None
             continue
         if isinstance(s, ast.If):
-            if id(s) in none_if: r = _one_shot(s.body if none_if[id(s)] else s.orelse, none_if, in_loop)
-            else:
-                rb, ro = _one_shot(s.body, none_if, in_loop), (_one_shot(s.orelse, none_if, in_loop) if s.orelse else "fall")
-                if rb is None or ro is None or (rb != ro and "brk" in (rb, ro)): return None
-                r = rb if rb == ro else "fall"
+            if id(s) in none_if: r = _one_shot(s.body if none_if[id(s)] else s.orelse, none_if, old_ret, ret_vars, in_loop, ev=ev)
+            else: ev += _ret_hits(s.test, old_ret); r = _os_merge(_one_shot(s.body, none_if, old_ret, ret_vars, in_loop, ev=ev), _one_shot(s.orelse, none_if, old_ret, ret_vars, in_loop, ev=ev) if s.orelse else ("fall", ev))
         elif isinstance(s, (ast.With, ast.AsyncWith)):
             if in_loop or w_ctx is None or i != len(stmts) - 1 or i != len(old_s) - 1 or type(ow := old_s[i]) is not type(s) or [ast.dump(x) for x in old_s[:i]] != [ast.dump(x) for x in stmts[:i]] or [ast.dump(it) for it in ow.items] != [ast.dump(it) for it in s.items]: return None
             oa, na, mrb, sb0 = w_ctx; sb = set(sb0); ok_n = lambda nd: not any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in sb and (not oa.get(n.id) or oa.get(n.id) != na.get(n.id) or n.id in mrb) for n in ast.walk(nd))
             for ps in stmts[:i]:
                 if not ok_n(ps): return None
-                sb.update(_block_binds(ps))
+                sb.update(_block_binds(ps)); ev += _ret_hits(ps, old_ret)
             for it in s.items:
                 if not ok_n(it.context_expr): return None
-                sb.update(n.id for n in ast.walk(it.optional_vars) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)) if it.optional_vars is not None else None
-            r = _one_shot(s.body, none_if, False, ow.body, (oa, na, mrb, frozenset(sb)))
+                sb.update(n.id for n in ast.walk(it.optional_vars) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)) if it.optional_vars is not None else None; ev += _ret_hits(it.context_expr, old_ret)
+            r = _one_shot(s.body, none_if, old_ret, ret_vars, False, ow.body, (oa, na, mrb, frozenset(sb)), ev)
         elif isinstance(s, ast.While):
-            cv = _const_val(s.test)
-            if cv[0] and not cv[1]: r = _one_shot(s.orelse, none_if, in_loop)
-            elif (rb := _one_shot(s.body, none_if, True)) not in ("ret", "brk"): return None
-            elif cv[0]: r = "ret" if rb == "ret" else "fall"
+            ev += _ret_hits(s.test, old_ret); cv = _const_val(s.test)
+            if cv[0] and not cv[1]: r = _one_shot(s.orelse, none_if, old_ret, ret_vars, in_loop, ev=ev)
+            elif (rb := _one_shot(s.body, none_if, old_ret, ret_vars, True, ev=ev)) is None or rb[0] not in ("ret", "brk") or (rb[0] == "ret" and rb[1] != 1): return None
+            elif cv[0]: r = rb if rb[0] == "ret" else ("fall", rb[1])
             else:
-                ro = _one_shot(s.orelse, none_if, in_loop) if s.orelse else "fall"
-                r = None if ro is None or (ro == "brk" and rb != "brk") else (rb if rb == ro else "fall")
-        elif isinstance(s, (ast.Try, ast.TryStar)):
-            rf = _one_shot(s.finalbody, none_if, in_loop) if s.finalbody else "fall"
-            if rf != "fall": r = rf
-            else:
-                rb = _one_shot(s.body, none_if, in_loop)
-                main = (_one_shot(s.orelse, none_if, in_loop) if s.orelse else "fall") if rb == "fall" else rb
-                ps = [main, *(_one_shot(h.body, none_if, in_loop) for h in s.handlers)]
-                r = None if any(p is None for p in ps) else ("ret" if all(p == "ret" for p in ps) else ("brk" if all(p == "brk" for p in ps) else ("fall" if all(p in ("ret", "fall") for p in ps) else None)))
-        else: continue
-        if r != "fall": return r
-    return "fall"
+                ro = _one_shot(s.orelse, none_if, old_ret, ret_vars, in_loop, ev=ev) if s.orelse else ("fall", ev)
+                r = None if ro is None or (ro[0] == "ret" and ro[1] != 1) or (ro[0] == "brk" and rb[0] != "brk") else (ro if rb[0] == "ret" else (ro if ro == rb or (ro[0] == "fall" and ro[1] == rb[1]) else None))
+        else: ev += _ret_hits(s, old_ret); continue
+        if r is None or r[0] != "fall": return r
+        ev = r[1]
+    return ("fall", ev)
 def _scope_ret_info(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[Counter[str], dict[str, ast.expr], set[str], list[ast.Return]]:
     globs, nonlocs, _ = _fn_scope_info(fn); blocked = globs | nonlocs | _fn_args(fn)
     cnt: Counter[str] = Counter(); vals: dict[str, ast.expr] = {}; rets: list[ast.Return] = []
@@ -419,7 +415,7 @@ def _is_pure_poll_guard(oh: ast.FunctionDef | ast.AsyncFunctionDef, nh: ast.Func
             none_if[id(n)] = nv
     for n in ast.walk(mod):
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and ((n.id in kw_names and id(n) not in allowed) or (n.id in ret_vars and id(n) not in allowed_rv)): return False
-    return _one_shot(nh.body, none_if, False, oh.body, (old_a, new_a, mod_rb, frozenset(_fn_args(oh)))) == "ret"
+    return _one_shot(nh.body, none_if, next(iter(old_rets)), ret_vars, False, oh.body, (old_a, new_a, mod_rb, frozenset(_fn_args(oh)))) == ("ret", 1)
 def _helper_poll_kw_assigns(old_tree: ast.Module, new_tree: ast.Module, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, old_a: dict[str, str], new_a: dict[str, str]) -> set[str]:
     ohs, nhs = _module_helpers(old_tree), _module_helpers(new_tree)
     if not (common := ohs.keys() & nhs.keys()): return set()
