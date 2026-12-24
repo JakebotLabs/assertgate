@@ -223,6 +223,219 @@ def _stable_call_fixtures(ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.
         first_assert = next((j for j in range(i + 1, len(nfn.body)) if _has_assert_using(nfn.body[j], nm)), len(nfn.body))
         if any(ast.dump(nfn.body[j]) in old_calls and any(isinstance(n, ast.Call) and _uses_name(n, nm) for n in ast.walk(nfn.body[j])) for j in range(last_setup + 1, first_assert)): out.add(nm)
     return out
+_PATCH_CALLS = frozenset({"unittest.mock.patch", "unittest.mock.patch.object", "mock.patch", "mock.patch.object"})
+_unwrap_call = lambda val: (val.value if isinstance(val, ast.Await) else val) if isinstance(val.value if isinstance(val, ast.Await) else val, ast.Call) else None
+_single_target_name = lambda s: (t if isinstance(t := (s.targets[0] if isinstance(s, ast.Assign) and len(s.targets) == 1 else (s.target if isinstance(s, ast.AnnAssign) else None)), ast.Name) else None) if isinstance(s, (ast.Assign, ast.AnnAssign)) and s.value is not None else None
+def _patch_targets(items: list[ast.withitem], aliases: dict[str, str], shadowed: set[str]) -> list[tuple[str, str]] | None:
+    targets: list[tuple[str, str]] = []
+    for it in items:
+        cx = it.context_expr
+        if not isinstance(cx, ast.Call) or any(isinstance(a, ast.Starred) for a in cx.args) or any(k.arg is None for k in cx.keywords) or not (ch := _chain(cx.func)) or ch.split(".", 1)[0] in shadowed or (res := _resolve(cx.func, aliases)) not in _PATCH_CALLS: return None
+        kw = {k.arg: k.value for k in cx.keywords if k.arg}; is_obj = res.endswith(".object"); arg = (cx.args[1] if len(cx.args) > 1 else kw.get("attribute")) if is_obj else (cx.args[0] if cx.args else kw.get("target"))
+        if not isinstance(arg, ast.Constant) or not isinstance(arg.value, str) or not arg.value: return None
+        targets.append((f"{bc}.{arg.value}" if is_obj and (base := cx.args[0] if cx.args else kw.get("target")) is not None and (bc := _chain(base)) else arg.value, arg.value.rsplit(".", 1)[-1]))
+    return targets
+def _mod_rebound(tree: ast.Module, skip_imports: bool = False) -> tuple[bool, set[str]]:
+    rebound: set[str] = set(); star = False
+    def walk_top(node: ast.AST) -> None:
+        nonlocal star
+        if isinstance(node, (*_FN, ast.ClassDef, ast.Lambda)): return
+        if isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names): star = True
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)) and (rn := _root_name(node.value)): rebound.add(rn)
+        [walk_top(ch) for ch in ast.iter_child_nodes(node)]
+    for s in tree.body: (None if isinstance(s, (*_FN, ast.ClassDef)) else walk_top(s)); rebound.update(_block_binds(s) - {s.name} if isinstance(s, _FN) else (() if skip_imports and isinstance(s, (ast.Import, ast.ImportFrom)) else _block_binds(s)))
+    return star, rebound
+def _with_patch_wrapped_assigns(new_tree: ast.Module, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, old_a: dict[str, str], new_a: dict[str, str]) -> set[str]:
+    ocnt, obad = _single_assign_info(ofn, old_a); ncnt, nbad = _single_assign_info(nfn, new_a); old_top = {t.id: ast.dump(s.value) for s in ofn.body if (t := _single_target_name(s)) is not None and s.value is not None and _unwrap_call(s.value) is not None}
+    if not old_top or (mr := _mod_rebound(new_tree, True))[0]: return set()
+    globs, nonlocs, locs = _fn_scope_info(nfn); shadowed = mr[1] | globs | nonlocs | locs | _fn_args(nfn) | {n.id for n in ast.walk(nfn) if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))}; out: set[str] = set()
+    def walk_with(stmts: list[ast.stmt], patched: list[tuple[str, str]]) -> None:
+        for s in stmts:
+            if isinstance(s, (ast.With, ast.AsyncWith)) and (pts := _patch_targets(s.items, new_a, shadowed)) is not None: walk_with(s.body, [*patched, *pts])
+            elif (t := _single_target_name(s)) is not None and s.value is not None and (call := _unwrap_call(s.value)) is not None and ocnt[nm := t.id] == 1 and nm not in obad and ncnt[nm] == 1 and nm not in nbad and old_top.get(nm) == ast.dump(s.value) and not any(lf == (cch.rsplit(".", 1)[-1] if (cch := _chain(call.func)) else None) or full == cch or ((cres := _resolve(call.func, new_a)) is not None and full == cres) for full, lf in patched): out.add(nm)
+    [walk_with(s.body, pts) for s in nfn.body if isinstance(s, (ast.With, ast.AsyncWith)) and (pts := _patch_targets(s.items, new_a, shadowed)) is not None]
+    return out
+def _module_helpers(tree: ast.Module) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    star, rebound = _mod_rebound(tree); cnt: Counter[str] = Counter(); defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    [defs.__setitem__(s.name, s) or cnt.__setitem__(s.name, cnt[s.name] + 1) for s in (() if star else tree.body) if isinstance(s, _FN) and not s.name.startswith("test_")]
+    return {k: v for k, v in defs.items() if cnt[k] == 1 and k not in rebound}
+_is_none_const, _is_pure_lambda = (lambda node: isinstance(node, ast.Constant) and node.value is None), (lambda node: isinstance(node, ast.Lambda) and not any(isinstance(n, (ast.Call, ast.NamedExpr, ast.Yield, ast.YieldFrom, ast.Await)) or (isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))) for n in ast.walk(node.body)))
+_param_defaults_map = lambda args: (dict(zip((p := args.posonlyargs + args.args) and [a.arg for a in p], [None] * (len(p) - len(args.defaults)) + list(args.defaults))), {a.arg: d for a, d in zip(args.kwonlyargs, args.kw_defaults)})
+def _added_none_params_ok(oh: ast.FunctionDef | ast.AsyncFunctionDef, nh: ast.FunctionDef | ast.AsyncFunctionDef, extra: set[str]) -> bool:
+    oa, na = oh.args, nh.args; op_n, np_n = [a.arg for a in oa.args], [a.arg for a in na.args]
+    if (oa.vararg.arg if oa.vararg else None) != (na.vararg.arg if na.vararg else None) or (oa.kwarg.arg if oa.kwarg else None) != (na.kwarg.arg if na.kwarg else None) or [a.arg for a in oa.posonlyargs] != [a.arg for a in na.posonlyargs] or np_n[: len(op_n)] != op_n: return False
+    op_d, ok_d = _param_defaults_map(oa); np_d, nk_d = _param_defaults_map(na); sd = lambda a, b: (a is None) == (b is None) and (a is None or ast.dump(a) == ast.dump(b)); ex_p = np_n[len(op_n) :]; ex_all = ex_p + [k for k in nk_d if k not in ok_d]
+    return not any(not sd(op_d[k], np_d[k]) for k in op_d) and not any(k not in nk_d or not sd(ok_d[k], nk_d[k]) for k in ok_d) and set(ex_all) == extra and len(ex_all) == len(extra) and all(_is_none_const(np_d[k] if k in ex_p else nk_d[k]) for k in extra)
+def _poll_if_ok(node: ast.AST, kw_names: set[str], ret_vars: set[str], allowed: set[int], allowed_rv: set[int]) -> int:
+    used: set[str] = set()
+    def ev(n: ast.AST) -> tuple[int, set[str]]:
+        if isinstance(n, ast.BoolOp) and isinstance(n.op, (ast.And, ast.Or)): stop, rs = int(isinstance(n.op, ast.Or)), [ev(v) for v in n.values]; return (-1, set()) if any(c < 0 for c, _ in rs) else ((stop, set()) if any(c == stop for c, _ in rs) else ((2, cs) if (cs := set().union(*(s for c, s in rs if c == 2))) else (1 - stop, set())))
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not): c, s = ev(n.operand); return (-1, set()) if c < 0 else ((2, s) if c == 2 else (1 - c, set()))
+        if isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.ops[0], (ast.Is, ast.IsNot)) and (nm := n.left if isinstance(n.left, ast.Name) and n.left.id in kw_names and _is_none_const(n.comparators[0]) else (n.comparators[0] if isinstance(n.comparators[0], ast.Name) and n.comparators[0].id in kw_names and _is_none_const(n.left) else None)) is not None: allowed.add(id(nm)); used.add(nm.id); return int(isinstance(n.ops[0], ast.IsNot)), set()
+        if isinstance(n, ast.Name) and n.id in kw_names: allowed.add(id(n)); used.add(n.id); return 1, set()
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in kw_names and len(n.args) == 1 and not n.keywords and isinstance(n.args[0], ast.Name) and n.args[0].id in ret_vars: allowed.add(id(n.func)); allowed_rv.add(id(n.args[0])); used.add(n.func.id); return 2, {n.func.id}
+        return -1, set()
+    def ev_none(n: ast.AST, ns: set[str]) -> int:
+        if isinstance(n, ast.BoolOp) and isinstance(n.op, (ast.And, ast.Or)):
+            stop, unk = int(isinstance(n.op, ast.Or)), False
+            for v in n.values:
+                if (c := ev_none(v, ns)) < 0 or c == stop: return c
+                unk |= c == 2
+            return 2 if unk else 1 - stop
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not): return c if (c := ev_none(n.operand, ns)) in (-1, 2) else 1 - c
+        if isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.ops[0], (ast.Is, ast.IsNot)): nm = n.left if isinstance(n.left, ast.Name) and n.left.id in kw_names else n.comparators[0]; return int(isinstance(n.ops[0], ast.Is) == (isinstance(nm, ast.Name) and nm.id in ns))
+        return int(n.id not in ns) if isinstance(n, ast.Name) and n.id in kw_names else ((-1 if n.func.id in ns else 2) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in kw_names else -1)
+    code, called = ev(node); return nv if code == 2 and used <= called and not any(ev_none(node, {k}) < 0 for k in (kw_names if len(kw_names) > 1 else ())) and (nv := ev_none(node, kw_names)) in (0, 1) else -1
+def _ret_hits(nd: ast.AST, old_ret: str) -> int: return 1 if ast.dump(nd) == old_ret else sum(_ret_hits(ch, old_ret) for ch in ast.iter_child_nodes(nd))
+def _os_merge(rb: tuple[str, int] | None, ro: tuple[str, int] | None) -> tuple[str, int] | None:
+    if rb is None or ro is None or (rb[0] == "ret" and rb[1] != 1) or (ro[0] == "ret" and ro[1] != 1) or "brk" in (rb[0], ro[0]): return None
+    return rb if rb == ro or (rb[0] == "fall" and ro[0] == "ret") else (ro if rb[0] == "ret" and ro[0] == "fall" else None)
+_ALIAS_CALLS, _MUT_FN_LEAVES = frozenset({"copy", "deepcopy", "dict", "list", "set", "tuple", "getattr", "vars", "iter", "next", "get", "setdefault", "pop"}), frozenset({"setattr", "delattr", "__setattr__", "__delattr__"})
+_is_dyn_ns = lambda nd: isinstance(nd, ast.Call) and isinstance(nd.func, ast.Name) and nd.func.id in {"globals", "locals"}
+def _mut_root(node: ast.AST) -> str | None:
+    while isinstance(node, (ast.Attribute, ast.Subscript)) or (isinstance(node, ast.Call) and (isinstance(node.func, ast.Attribute) or (isinstance(node.func, ast.Name) and node.func.id in _ALIAS_CALLS and bool(node.args)))): node = node.func.value if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) else (node.args[0] if isinstance(node, ast.Call) else node.value)
+    return node.id if isinstance(node, ast.Name) else None
+def _expr_hits(node: ast.AST, t: set[str], b: set[str]) -> bool:
+    if isinstance(node, ast.Name): return node.id in t
+    if isinstance(node, (ast.Attribute, ast.Subscript)): return (bool(b) and _mut_root(node.value) in b) or _expr_hits(node.value, t, b)
+    if isinstance(node, (ast.Starred, ast.Await, ast.NamedExpr)): return _expr_hits(node.value, t, b)
+    if isinstance(node, _COMPS): return any(_expr_hits(x, t, b) for x in (*(g.iter for g in node.generators), *(getattr(node, a) for a in ("elt", "value") if hasattr(node, a))))
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict, ast.BoolOp, ast.IfExp)): return any(_expr_hits(e, t, b) for e in (node.values if isinstance(node, (ast.Dict, ast.BoolOp)) else ((node.body, node.orelse) if isinstance(node, ast.IfExp) else node.elts)))
+    return isinstance(node, ast.Call) and (_is_dyn_ns(node) or (isinstance(node.func, ast.Attribute) and (_expr_hits(node.func.value, t, b) or (bool(b) and _mut_root(node.func.value) in b))) or ((isinstance(node.func, ast.Lambda) or (bool(ch := _chain(node.func)) and ch.rsplit(".", 1)[-1] in _ALIAS_CALLS)) and any(_expr_hits(a, t, b) for a in (*node.args, *(k.value for k in node.keywords)))))
+def _alias_closure(seeds: set[str] | frozenset[str], items: tuple[ast.AST, ...], b0: set[str] | frozenset[str] = ()) -> tuple[set[str], set[str]]:
+    t, b, changed = set(seeds), set(b0), bool(seeds or b0)
+    def bind(tgt: ast.AST, val: ast.AST) -> bool:
+        if isinstance(tgt, (ast.Tuple, ast.List)) and isinstance(val, (ast.Tuple, ast.List)) and len(tgt.elts) == len(val.elts) and not any(isinstance(e, ast.Starred) for e in (*tgt.elts, *val.elts)): return any([bind(te, ve) for te, ve in zip(tgt.elts, val.elts)])
+        if isinstance(tgt, ast.Name) and isinstance(val, ast.Name) and val.id in b and tgt.id not in t and tgt.id not in b: b.add(tgt.id); return True
+        if not _expr_hits(val, t, b): return False
+        if isinstance(tgt, (ast.Attribute, ast.Subscript)): return (rn := _mut_root(tgt)) is not None and rn not in t and rn not in b and (b.add(rn) is None)
+        nms = {x.id for x in ast.walk(tgt) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}; added = bool(nms - t); t.update(nms); return added
+    while changed:
+        changed = False
+        for it in items:
+            for n in ([it] if isinstance(it, ast.withitem) else ast.walk(it)):
+                if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None: changed |= any([bind(tg, n.value) for tg in (n.targets if isinstance(n, ast.Assign) else (n.target,))])
+                elif isinstance(n, ast.NamedExpr): changed |= bind(n.target, n.value)
+                elif isinstance(n, (ast.For, ast.AsyncFor)): changed |= bind(n.target, n.iter) or (bool(b) and _mut_root(n.iter) in b and bind(n.target, ast.Subscript(value=n.iter, slice=ast.Constant(0))))
+                elif isinstance(n, ast.withitem) and n.optional_vars is not None: changed |= bind(n.optional_vars, n.context_expr)
+                elif isinstance(n, ast.Match) and _expr_hits(n.subject, t, b): nms = {nm for mc in n.cases for pn in ast.walk(mc.pattern) if (nm := (getattr(pn, "name", None) if isinstance(pn, (ast.MatchAs, ast.MatchStar)) else (pn.rest if isinstance(pn, ast.MatchMapping) else None)))}; changed |= bool(nms - t); t.update(nms)
+                elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _MUT_PY_METHODS and (rn := _mut_root(n.func.value)) is not None and rn not in t and rn not in b and any(_expr_hits(a, t, b) for a in (*n.args, *(k.value for k in n.keywords))): b.add(rn); changed = True
+    return t, b
+_is_box_mut = lambda nd, b: (mr := _mut_root(nd)) in b and isinstance(nd, (ast.Attribute, ast.Subscript, ast.Call))
+def _has_mut(nodes: tuple[ast.AST, ...] | list[ast.AST], t: set[str], b: set[str]) -> bool:
+    return any((isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del)) and (_mut_root(n.value) in t or _is_box_mut(n.value, b) or any(_is_dyn_ns(x) for x in ast.walk(n.value)))) or (isinstance(n, ast.Call) and ((isinstance(n.func, ast.Attribute) and n.func.attr in _MUT_PY_METHODS and (_mut_root(n.func.value) in t or any(_is_dyn_ns(x) for x in ast.walk(n.func.value)))) or (bool(ch := _chain(n.func)) and ch.rsplit(".", 1)[-1] in _MUT_FN_LEAVES and ((isinstance(n.func, ast.Attribute) and _mut_root(n.func.value) in t) or (bool(n.args) and (_mut_root(n.args[0]) in t or _is_box_mut(n.args[0], b) or any(_is_dyn_ns(x) for x in ast.walk(n.args[0])))))))) for st in nodes for n in ast.walk(st))
+def _ref_binds_ok(stmts: list[ast.stmt], old_s: list[ast.stmt] | tuple[ast.stmt, ...], w_ctx: tuple[dict[str, str], dict[str, str], set[str], frozenset[str], frozenset[str], tuple[ast.AST, ...], tuple[ast.AST, ...]]) -> bool:
+    oa, na, mrb, sb, rn, ms, pre = w_ctx; tail = [*stmts, *old_s]; fn_locs = set().union(*_scope_info(tail))
+    if any(nm not in sb and (oa.get(nm) != na.get(nm) or nm in mrb) for nm in rn) or (rn & fn_locs) or any(isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name) and n.target.id in rn for st in tail for n in ast.walk(st)): return False
+    tm, bm = _alias_closure(rn - sb, ms)
+    if _has_mut(ms, tm, bm): return False
+    tf, bf = _alias_closure(rn | ((tm - sb) - fn_locs), (*pre, *tail), (bm - sb) - fn_locs); return not _has_mut(tail, tf, bf)
+def _one_shot(stmts: list[ast.stmt], none_if: dict[int, int], old_ret: str, ret_vars: set[str], in_loop: bool = False, old_s: list[ast.stmt] | tuple[ast.stmt, ...] = (), w_ctx: tuple[dict[str, str], dict[str, str], set[str], frozenset[str], frozenset[str], tuple[ast.AST, ...], tuple[ast.AST, ...]] | None = None, ev: int = 0) -> tuple[str, int] | None:
+    matched_w = w_ctx is not None and not in_loop and bool(stmts) and len(stmts) == len(old_s) and isinstance(stmts[-1], (ast.With, ast.AsyncWith)) and type(old_s[-1]) is type(stmts[-1]) and [ast.dump(x) for x in old_s[:-1]] == [ast.dump(x) for x in stmts[:-1]] and [ast.dump(it) for it in old_s[-1].items] == [ast.dump(it) for it in stmts[-1].items]
+    if w_ctx is not None and not matched_w:
+        if not _ref_binds_ok(stmts, old_s, w_ctx): return None
+        w_ctx = None
+    for i, s in enumerate(stmts):
+        if isinstance(s, ast.Return): ev += 0 if s.value is None or (isinstance(s.value, ast.Name) and s.value.id in ret_vars) else _ret_hits(s.value, old_ret); return ("ret", ev) if ev == 1 and (w_ctx is None or _ref_binds_ok(stmts[:-1], old_s[:-1], w_ctx)) else None
+        if isinstance(s, (ast.Raise, ast.Continue, ast.Match, ast.Try, ast.TryStar, *_FN, ast.ClassDef)): return None
+        if isinstance(s, ast.Break): return ("brk", ev) if in_loop else None
+        if isinstance(s, (ast.For, ast.AsyncFor)):
+            if any(id(n) in none_if or ast.dump(n) == old_ret or isinstance(n, (ast.Try, ast.TryStar, ast.With, ast.AsyncWith, ast.Raise, ast.Match, ast.Return, ast.Call, ast.NamedExpr, *_FN, ast.ClassDef)) for n in ast.walk(s)): return None
+            continue
+        if isinstance(s, ast.If):
+            if id(s) in none_if: r = _one_shot(s.body if none_if[id(s)] else s.orelse, none_if, old_ret, ret_vars, in_loop, ev=ev)
+            else: ev += _ret_hits(s.test, old_ret); r = _os_merge(_one_shot(s.body, none_if, old_ret, ret_vars, in_loop, ev=ev), _one_shot(s.orelse, none_if, old_ret, ret_vars, in_loop, ev=ev) if s.orelse else ("fall", ev))
+        elif isinstance(s, (ast.With, ast.AsyncWith)):
+            if not matched_w or w_ctx is None or i != len(stmts) - 1: return None
+            oa, na, mrb, sb0, rn, ms, pre = w_ctx; sb = set(sb0); ow = old_s[i]; ok_n = lambda nd: not any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in sb and (not oa.get(n.id) or oa.get(n.id) != na.get(n.id) or n.id in mrb) for n in ast.walk(nd))
+            for ps in stmts[:i]:
+                if not ok_n(ps): return None
+                sb.update(_block_binds(ps)); ev += _ret_hits(ps, old_ret)
+            for it in s.items:
+                if not ok_n(it.context_expr): return None
+                sb.update(n.id for n in ast.walk(it.optional_vars) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)) if it.optional_vars is not None else None; ev += _ret_hits(it.context_expr, old_ret)
+            r = _one_shot(s.body, none_if, old_ret, ret_vars, False, ow.body, (oa, na, mrb, frozenset(sb), rn, ms, (*pre, *stmts[:i], *(it for it in s.items if it.optional_vars is not None))), ev)
+        elif isinstance(s, ast.While):
+            ev += _ret_hits(s.test, old_ret); cv = _const_val(s.test)
+            if cv[0] and not cv[1]: r = _one_shot(s.orelse, none_if, old_ret, ret_vars, in_loop, ev=ev)
+            elif (rb := _one_shot(s.body, none_if, old_ret, ret_vars, True, ev=ev)) is None or rb[0] not in ("ret", "brk") or (rb[0] == "ret" and rb[1] != 1): return None
+            elif cv[0]: r = rb if rb[0] == "ret" else ("fall", rb[1])
+            else:
+                ro = _one_shot(s.orelse, none_if, old_ret, ret_vars, in_loop, ev=ev) if s.orelse else ("fall", ev)
+                r = None if ro is None or (ro[0] == "ret" and ro[1] != 1) or (ro[0] == "brk" and rb[0] != "brk") else (ro if rb[0] == "ret" else (ro if ro == rb or (ro[0] == "fall" and ro[1] == rb[1]) else None))
+        else: ev += _ret_hits(s, old_ret); continue
+        if r is None or r[0] != "fall": return r if (w_ctx is None or _ref_binds_ok(stmts[:-1], old_s[:-1], w_ctx)) else None
+        ev = r[1]
+    return ("fall", ev)
+def _scope_ret_info(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[Counter[str], dict[str, ast.expr], set[str], list[ast.Return]]:
+    globs, nonlocs, _ = _fn_scope_info(fn); blocked = globs | nonlocs | _fn_args(fn)
+    cnt: Counter[str] = Counter(); vals: dict[str, ast.expr] = {}; rets: list[ast.Return] = []
+    def walk(node: ast.AST) -> None:
+        if isinstance(node, (*_FN, ast.ClassDef)): blocked.add(node.name); return
+        if isinstance(node, (ast.Import, ast.ImportFrom)): blocked.update(a.asname or a.name.split(".", 1)[0] for a in node.names if a.name != "*"); return
+        if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name: blocked.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest: blocked.add(node.rest)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)): cnt[node.id] += 1
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and (t := _single_target_name(node)) is not None and node.value is not None: vals[t.id] = node.value
+        elif isinstance(node, ast.Return): rets.append(node)
+        for ch in ast.iter_child_nodes(node): walk(ch)
+    for st in fn.body: walk(st)
+    return cnt, vals, blocked, rets
+def _has_exit(stmts: list[ast.stmt], raise_escapes: bool = False) -> bool:
+    def rec(n: ast.AST, in_loop: bool) -> bool:
+        if (isinstance(n, ast.Break) and not in_loop) or (raise_escapes and isinstance(n, ast.Raise)): return True
+        if isinstance(n, (*_FN, ast.ClassDef, ast.Lambda)): return False
+        if isinstance(n, (ast.For, ast.AsyncFor, ast.While)): return any(rec(x, True) for x in n.body) or any(rec(x, in_loop) for x in n.orelse)
+        return any(rec(ch, in_loop) for ch in ast.iter_child_nodes(n))
+    return any(rec(s, False) for s in stmts)
+def _no_fallthrough(stmts: list[ast.stmt], allow_raise: bool = True) -> bool:
+    for s in stmts:
+        if isinstance(s, ast.Return) or (allow_raise and isinstance(s, ast.Raise)): return True
+        if isinstance(s, ast.If) and s.orelse and _no_fallthrough(s.body, allow_raise) and _no_fallthrough(s.orelse, allow_raise): return True
+        if isinstance(s, (ast.With, ast.AsyncWith)) and _no_fallthrough(s.body, False): return True
+        if isinstance(s, (ast.For, ast.AsyncFor, ast.While)) and not _has_exit(s.body, not allow_raise) and ((isinstance(s, ast.While) and (cv := _const_val(s.test))[0] and bool(cv[1])) or _no_fallthrough(s.orelse, allow_raise)): return True
+        if isinstance(s, (ast.Try, ast.TryStar)) and (_no_fallthrough(s.finalbody, allow_raise) or (all(_no_fallthrough(h.body, allow_raise) for h in s.handlers) and (_no_fallthrough(s.body, allow_raise) or (bool(s.orelse) and _no_fallthrough(s.orelse, allow_raise))))): return True
+    return False
+def _is_pure_poll_guard(oh: ast.FunctionDef | ast.AsyncFunctionDef, nh: ast.FunctionDef | ast.AsyncFunctionDef, kw_names: set[str], old_a: dict[str, str], new_a: dict[str, str], mod_rb: set[str], mod_s: tuple[ast.AST, ...]) -> bool:
+    ocnt, ovals, oblocked, o_rets = _scope_ret_info(oh); store_cnt, assign_val, nblocked, n_rets = _scope_ret_info(nh)
+    if not o_rets or not n_rets or not _no_fallthrough(oh.body) or not _no_fallthrough(nh.body): return False
+    o_ret_ids = {id(r.value) for r in o_rets if r.value is not None}
+    o_bad = {n.id for n in ast.walk(ast.Module(body=oh.body, type_ignores=[])) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and id(n) not in o_ret_ids}
+    pure_bind = lambda nm, av: not any(isinstance(n, _IMPURE_BIND_NODES) or (isinstance(n, ast.Name) and n.id == nm) for n in ast.walk(av))
+    old_rets: dict[str, ast.expr] = {}
+    for r in o_rets:
+        if (v := r.value) is None: return False
+        if isinstance(v, ast.Name) and (v.id in oblocked or ocnt[v.id] > 0):
+            if v.id in oblocked or v.id in o_bad or ocnt[v.id] != 1 or (av := ovals.get(v.id)) is None or not pure_bind(v.id, av): return False
+            old_rets[ast.dump(av)] = av
+        else: old_rets[ast.dump(v)] = v
+    if len(old_rets) != 1: return False
+    old_ret, old_ex = next(iter(old_rets.items())); old_rn = frozenset(n.id for n in ast.walk(old_ex) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load))
+    ret_vars: set[str] = set(); allowed_rv: set[int] = set()
+    for r in n_rets:
+        if (v := r.value) is None: return False
+        if isinstance(v, ast.Name) and v.id not in nblocked and store_cnt[v.id] == 1 and (av := assign_val.get(v.id)) is not None and pure_bind(v.id, av) and ast.dump(av) in old_rets: ret_vars.add(v.id); allowed_rv.add(id(v))
+        elif ast.dump(v) not in old_rets: return False
+    allowed: set[int] = set(); none_if: dict[int, int] = {}; mod = ast.Module(body=nh.body, type_ignores=[])
+    for n in ast.walk(mod):
+        if isinstance(n, ast.If) and any(isinstance(x, ast.Name) and x.id in kw_names for x in ast.walk(n.test)):
+            if (nv := _poll_if_ok(n.test, kw_names, ret_vars, allowed, allowed_rv)) < 0 or any(not isinstance(st, (ast.Return, ast.Break, ast.Continue, ast.Pass)) for st in (*n.body, *n.orelse)): return False
+            none_if[id(n)] = nv
+    if any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and ((n.id in kw_names and id(n) not in allowed) or (n.id in ret_vars and id(n) not in allowed_rv)) for n in ast.walk(mod)): return False
+    return _one_shot(nh.body, none_if, old_ret, ret_vars, False, oh.body, (old_a, new_a, mod_rb, frozenset(_fn_args(oh)), old_rn, mod_s, ())) == ("ret", 1)
+def _helper_poll_kw_assigns(old_tree: ast.Module, new_tree: ast.Module, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, old_a: dict[str, str], new_a: dict[str, str]) -> set[str]:
+    ohs, nhs = _module_helpers(old_tree), _module_helpers(new_tree)
+    if not (common := ohs.keys() & nhs.keys()): return set()
+    mod_rb, mod_s = _mod_rebound(old_tree, True)[1] | _mod_rebound(new_tree, True)[1], tuple(s for s in new_tree.body if not isinstance(s, (*_FN, ast.ClassDef))); ocnt, obad = _single_assign_info(ofn, old_a); ncnt, nbad = _single_assign_info(nfn, new_a)
+    osh, nsh = _fn_args(ofn) | set().union(*_fn_scope_info(ofn)), _fn_args(nfn) | set().union(*_fn_scope_info(nfn)); old_map = {t.id: s.value for s in ofn.body if (t := _single_target_name(s)) is not None and s.value is not None}; out: set[str] = set()
+    for s in nfn.body:
+        if (t := _single_target_name(s)) is None or s.value is None or (oval := old_map.get(nm := t.id)) is None or not (ocnt[nm] == 1 and nm not in obad and ncnt[nm] == 1 and nm not in nbad) or isinstance(oval, ast.Await) != isinstance(s.value, ast.Await): continue
+        oc, nc = _unwrap_call(oval), _unwrap_call(s.value)
+        if not (isinstance(oc, ast.Call) and isinstance(nc, ast.Call) and isinstance(oc.func, ast.Name) and isinstance(nc.func, ast.Name) and oc.func.id == nc.func.id) or (hn := nc.func.id) not in common or hn in osh or hn in nsh or type(oh := ohs[hn]) is not type(nh := nhs[hn]): continue
+        if len(oc.args) != len(nc.args) or any(ast.dump(a) != ast.dump(b) for a, b in zip(oc.args, nc.args)) or any(k.arg is None for k in (*oc.keywords, *nc.keywords)): continue
+        okw, nkw = {k.arg: k.value for k in oc.keywords if k.arg}, {k.arg: k.value for k in nc.keywords if k.arg}; extra = {k: nkw[k] for k in nkw if k not in okw}
+        if okw.keys() < nkw.keys() and all(ast.dump(okw[k]) == ast.dump(nkw[k]) for k in okw) and all(_is_pure_lambda(v) for v in extra.values()) and _added_none_params_ok(oh, nh, set(extra)) and _is_pure_poll_guard(oh, nh, set(extra), old_a, new_a, mod_rb, mod_s): out.add(nm)
+    return out
 def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str], reasoned: set[int], skip_env: set[str] | None = None):
     fn_a = dict(mod_a); _pop_fn_args(fn_a, fn); asserts = raises = taut = 0; strong: Counter[_Sig] = Counter(); strong_lines: dict[_Sig, int] = {}; weak: Counter[str] = Counter(); eq_pairs: dict[_Sig, list[tuple[ast.expr, ast.expr]]] = {}; full_eq: list[tuple[ast.expr, ast.expr]] = []
     skips = sum(_skip_hits(d, mod_a) for d in fn.decorator_list) + _cls_skip_hits(cls_node, mod_a, reasoned); add_s = lambda sig, ln: (strong.__setitem__(sig, strong[sig] + 1), strong_lines.setdefault(sig, ln))
@@ -364,7 +577,7 @@ def scan_python_tampering(path: str, old_src: str, new_src: str) -> list[Finding
         matched_new.add(nq); nfn, ncls = new_t[nq]
         if nq != oq: renames[f"<module>.{oq}"] = f"<module>.{nq}"
         if _fn_allows(nfn, reasoned): continue
-        if skip_env := _stable_call_fixtures(ofn, nfn, old_a, new_a):
+        if skip_env := _stable_call_fixtures(ofn, nfn, old_a, new_a) | _with_patch_wrapped_assigns(new_tree, ofn, nfn, old_a, new_a) | _helper_poll_kw_assigns(old_tree, new_tree, ofn, nfn, old_a, new_a):
             oa, ora, os_, _, ow, osk, ot, o_eq, _ = _fn_metrics(ofn, ocls, old_a, old_r, skip_env)
         na, nra, ns, nsl, nw, nsk, nt, _, n_full = _fn_metrics(nfn, ncls, new_a, reasoned, skip_env)
         if na < oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"assertions reduced: {oa} -> {na}", nq))
