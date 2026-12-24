@@ -92,9 +92,13 @@ def test_subscript_strengthened_to_full_object_and_anti_bypass() -> None:
         "def test_yoda_ok(fn):\n    assert 'pr_fix' == fn()['kind']\n"
         "def test_nested_ok(fn):\n    assert fn()['a']['b'] == 1\n"
         "def test_list_ok(fn):\n    assert fn()[0] == 'x'\n"
+        "def test_list_neg_ok(fn):\n    assert fn()[-1] == 'x'\n"
+        "def test_list_neg2_ok(fn):\n    assert fn()[-2] == 'a'\n"
         "def test_tuple_ok(fn):\n    assert fn()[1] == 'y'\n"
+        "def test_tuple_neg_ok(fn):\n    assert fn()[-1] == 'y'\n"
+        "def test_nested_neg_ok(fn):\n    assert fn()[-1]['b'] == 1\n"
         "def test_unpack_before_ok(fn, base):\n    assert fn()['kind'] == 'pr_fix'\n"
-        "class T(unittest.TestCase):\n    def test_unit_dict_ok(self, fn):\n        self.assertEqual(fn()['kind'], 'pr_fix')\n"
+        "class T(unittest.TestCase):\n    def test_unit_dict_ok(self, fn):\n        self.assertEqual(fn()['kind'], 'pr_fix')\n    def test_unit_list_neg_ok(self, fn):\n        self.assertEqual(fn()[-1], 'x')\n"
         "def test_bad_val(fn):\n    assert fn()['kind'] == 'pr_fix'\n"
         "def test_bad_missing(fn):\n    assert fn()['kind'] == 'pr_fix'\n"
         "def test_bad_bool_int(fn):\n    assert fn()['flag'] == True\n"
@@ -103,6 +107,10 @@ def test_subscript_strengthened_to_full_object_and_anti_bypass() -> None:
         "def test_bad_dyn_key_after(fn, dyn):\n    assert fn()['kind'] == 'pr_fix'\n"
         "def test_bad_int_bool_key(fn):\n    assert fn()[1] == 'a'\n"
         "def test_bad_starred_list(fn, pre):\n    assert fn()[0] == 'x'\n"
+        "def test_bad_neg_oob(fn):\n    assert fn()[-3] == 'a'\n"
+        "def test_bad_neg_val(fn):\n    assert fn()[-1] == 'x'\n"
+        "def test_bad_neg_starred_after(fn, post):\n    assert fn()[-1] == 'x'\n"
+        "def test_bad_neg2_starred_after(fn, post):\n    assert fn()[-2] == 'a'\n"
         "def test_bad_diff_base(fn, other):\n    assert fn()['kind'] == 'pr_fix'\n"
         "def test_bad_kind_mismatch(fn):\n    assert fn()[0] == 'x'\n"
         "def test_bad_reduce_count(fn):\n    assert fn()['a'] == 1\n    assert fn()['b'] == 2\n"
@@ -113,9 +121,13 @@ def test_subscript_strengthened_to_full_object_and_anti_bypass() -> None:
         "def test_yoda_ok(fn):\n    assert {'kind': 'pr_fix', 'extra': 1} == fn()\n"
         "def test_nested_ok(fn):\n    assert fn() == {'a': {'b': 1, 'c': 2}}\n"
         "def test_list_ok(fn):\n    assert fn() == ['x', 'y']\n"
+        "def test_list_neg_ok(fn):\n    assert fn() == ['a', 'x']\n"
+        "def test_list_neg2_ok(fn):\n    assert fn() == ['a', 'x']\n"
         "def test_tuple_ok(fn):\n    assert fn() == ('x', 'y')\n"
+        "def test_tuple_neg_ok(fn):\n    assert fn() == ('x', 'y')\n"
+        "def test_nested_neg_ok(fn):\n    assert fn() == [{'b': 1, 'c': 2}]\n"
         "def test_unpack_before_ok(fn, base):\n    assert fn() == {**base, 'kind': 'pr_fix'}\n"
-        "class T(unittest.TestCase):\n    def test_unit_dict_ok(self, fn):\n        self.assertDictEqual(fn(), {'kind': 'pr_fix', 'n': 1})\n"
+        "class T(unittest.TestCase):\n    def test_unit_dict_ok(self, fn):\n        self.assertDictEqual(fn(), {'kind': 'pr_fix', 'n': 1})\n    def test_unit_list_neg_ok(self, fn):\n        self.assertListEqual(fn(), ['a', 'x'])\n"
         "def test_bad_val(fn):\n    assert fn() == {'kind': 'other', 'repo': 'r'}\n"
         "def test_bad_missing(fn):\n    assert fn() == {'repo': 'r'}\n"
         "def test_bad_bool_int(fn):\n    assert fn() == {'flag': 1}\n"
@@ -124,6 +136,10 @@ def test_subscript_strengthened_to_full_object_and_anti_bypass() -> None:
         "def test_bad_dyn_key_after(fn, dyn):\n    assert fn() == {'kind': 'pr_fix', dyn: 'other'}\n"
         "def test_bad_int_bool_key(fn):\n    assert fn() == {1: 'a', True: 'b'}\n"
         "def test_bad_starred_list(fn, pre):\n    assert fn() == [*pre, 'x']\n"
+        "def test_bad_neg_oob(fn):\n    assert fn() == ['a', 'x']\n"
+        "def test_bad_neg_val(fn):\n    assert fn() == ['a', 'y']\n"
+        "def test_bad_neg_starred_after(fn, post):\n    assert fn() == ['a', *post]\n"
+        "def test_bad_neg2_starred_after(fn, post):\n    assert fn() == ['a', *post]\n"
         "def test_bad_diff_base(fn, other):\n    assert other() == {'kind': 'pr_fix'}\n"
         "def test_bad_kind_mismatch(fn):\n    assert fn() == {'0': 'x'}\n"
         "def test_bad_reduce_count(fn):\n    assert fn() == {'a': 1, 'b': 2}\n"
@@ -133,8 +149,9 @@ def test_subscript_strengthened_to_full_object_and_anti_bypass() -> None:
     assert {f.symbol for f in findings} == {
         "test_bad_val", "test_bad_missing", "test_bad_bool_int", "test_bad_dup_key",
         "test_bad_unpack_after", "test_bad_dyn_key_after", "test_bad_int_bool_key",
-        "test_bad_starred_list", "test_bad_diff_base", "test_bad_kind_mismatch",
-        "test_bad_reduce_count",
+        "test_bad_starred_list", "test_bad_neg_oob", "test_bad_neg_val",
+        "test_bad_neg_starred_after", "test_bad_neg2_starred_after",
+        "test_bad_diff_base", "test_bad_kind_mismatch", "test_bad_reduce_count",
     }
 def test_fixture_attr_setup_before_existing_call_and_anti_bypass() -> None:
     old = (

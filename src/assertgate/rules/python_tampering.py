@@ -184,9 +184,11 @@ def _step_container(node: ast.AST, sl: ast.expr) -> ast.AST | None:
             if k is None or not _const_val(k)[0]: hit = None
             elif _lit_key_eq(k, sl): hit = v if _op_sig(k) == _op_sig(sl) else None
         return hit
-    if isinstance(node, (ast.List, ast.Tuple)) and type(kv) is int and kv >= 0:
-        if kv >= len(node.elts) or any(isinstance(e, ast.Starred) for e in node.elts[: kv + 1]): return None
-        return node.elts[kv]
+    if isinstance(node, (ast.List, ast.Tuple)) and type(kv) is int:
+        idx = kv if kv >= 0 else len(node.elts) + kv
+        if not (0 <= idx < len(node.elts)): return None
+        if any(isinstance(e, ast.Starred) for e in (node.elts[: idx + 1] if kv >= 0 else node.elts[idx:])): return None
+        return node.elts[idx]
     return None
 def _subscript_implied(sub: ast.Subscript, exp: ast.expr, obj: ast.expr, cont: ast.expr) -> bool:
     slices: list[ast.expr] = []; cur: ast.AST = sub
@@ -267,7 +269,7 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                     if leaf in _STRONG_UNITTEST and a0 is not None and a1 is not None:
                         for env in _row_envs(call, cur_env, param_envs):
                             sig = _pair_sig("eq" if leaf in {"assertEqual", "assertEquals"} else ("is" if leaf in {"assertIs", "assertIsNone"} else leaf), a0, a1, env); add_s(sig, s.lineno)
-                            if leaf in {"assertEqual", "assertEquals", "assertDictEqual"}:
+                            if leaf in {"assertEqual", "assertEquals", "assertDictEqual", "assertListEqual", "assertTupleEqual"}:
                                 pair = (_subst_expr(a0, env), _subst_expr(a1, env)); full_eq.append(pair)  # type: ignore[arg-type]
                                 if leaf in {"assertEqual", "assertEquals"}: eq_pairs.setdefault(sig, []).append(pair)  # type: ignore[arg-type]
                     elif leaf in _WEAK_UNITTEST: [weak.update(o for a in (*call.args[:2], *(k.value for k in call.keywords if k.arg and k.arg not in {"msg", "places", "delta"})) for o in _expr_ops(a, env)) for env in _row_envs(call, cur_env, param_envs)]
