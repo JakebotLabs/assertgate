@@ -200,6 +200,16 @@ def _analyze_body(toks: list[Tok], start: int, end: int, m: dict[int, int], is_t
             if t.kind == "id" and t.val == "sinon" and _is_bare(toks, i) and i + 4 < e and toks[i + 1].val == "." and toks[i + 2].val == "assert" and toks[i + 3].val == "." and toks[i + 4].val in _SINON_CALLS: mock_n += 1; i += 5; continue
             i += 1
     return mock_n, real_n, hollow
+def _test_line_spans(path: str, source: str) -> dict[str, list[tuple[int, int]]]:
+    toks, _ = tokenize_ts(source); m, is_ts = match_delims(toks), is_ts_path(path); spans: dict[str, list[tuple[int, int]]] = {}
+    def _walk(s: int, e: int, prefix: tuple[str, ...]) -> None:
+        idx = s
+        while idx < e:
+            if (p := _parse_test_call(toks, idx, m, is_ts)) is None: idx += 1; continue
+            kind, name, (bs, be), nxt = p; hdr_ln, end_ln, idx = toks[idx].line, toks[nxt - 1].line, nxt
+            if kind == "suite": _walk(bs, be, (*prefix, name))
+            else: spans.setdefault(" > ".join((*prefix, name)), []).append((hdr_ln, end_ln))
+    _walk(0, len(toks), ()); return spans
 def scan_ts_theater(path: str, source: str) -> list[Finding]:
     """Flag mock-only theater, hollow assertions, SUT mocks, and unreasoned allows in TS/JS tests."""
     toks, comments = tokenize_ts(source); m, is_ts, sut_stem = match_delims(toks), is_ts_path(path), norm_mod_stem(path)

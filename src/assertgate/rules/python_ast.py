@@ -1364,6 +1364,12 @@ def _module_helpers(tree: ast.Module, mod_env: _Env, mod_scope: _Scope) -> tuple
             for t in (s.targets if isinstance(s, ast.Assign) else (s.target,)): _bind_scope(def_sc, t, s.value, orig_sc); _bind_helper(helpers, t, s.value, orig_hlp, mod_scope)  # type: ignore[arg-type]
     return helpers, owners
 
+def _test_line_spans(source: str, path: str) -> dict[str, list[tuple[int, int]]]:
+    spans: dict[str, list[tuple[int, int]]] = {}
+    for qname, fn in _iter_test_fns(_parse(source, path)):
+        spans.setdefault(qname, []).append((min([fn.lineno, *(d.lineno for d in fn.decorator_list)]), fn.end_lineno or fn.lineno))
+    return spans
+
 def scan_python_theater(path: str, source: str) -> list[Finding]:
     """Flag mock-only theater, hollow asserts, SUT mocks, unshimmed ops, and unreasoned allows."""
     tree = _parse(source, path)

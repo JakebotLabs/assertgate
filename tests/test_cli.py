@@ -92,3 +92,72 @@ def test_cli_version_matches_package_metadata(capsys) -> None:
     assert exc.value.code == 0 and capsys.readouterr().out.strip() == f"assertgate {__version__}"
     proc = subprocess.run([sys.executable, "-m", "assertgate", "--version"], env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}, capture_output=True, text=True, check=False)
     assert proc.returncode == 0 and proc.stdout.strip() == f"assertgate {__version__}"
+
+def _git_diff_pair(repo: Path, rel: str, old_src: str, new_src: str, ctx: int = 3) -> str:
+    p = repo / rel; p.parent.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init") if not (repo / ".git").exists() else None
+    _git(repo, "config", "user.email", "test@example.com"); _git(repo, "config", "user.name", "Test User")
+    p.write_text(old_src, "utf-8"); _git(repo, "add", rel); _git(repo, "commit", "-m", "old")
+    p.write_text(new_src, "utf-8")
+    return _git(repo, "diff", f"-U{ctx}", "--no-color")
+
+def test_diff_aware_theater_suppresses_untouched_legacy_and_dedupes_ts_allow(tmp_path: Path) -> None:
+    ts_old = (
+        "import { send } from './mailer';\n"
+        "describe('suite', () => {\n"
+        "  it('legacy mock', () => {\n    expect(m).toHaveBeenCalled();\n  });\n"
+        "  it('legacy hollow', () => {\n    expect(true).toBe(true);\n  });\n"
+        "  it('real', () => {\n    expect(send(1)).toBe(2);\n  });\n"
+        "});\n"
+    )
+    ts_new = "/* header */\n" + ts_old.replace("expect(send(1)).toBe(2);", "expect(send(1)).toBe(2);\n    expect(send(2)).toBe(4);")
+    ts_rep = run_scan(_git_diff_pair(tmp_path / "ts", "tests/a.test.ts", ts_old, ts_new), base_sources={"tests/a.test.ts": ts_old}, head_sources={"tests/a.test.ts": ts_new})
+    assert ts_rep.errors == [] and ts_rep.findings == []
+    ts_u0 = run_scan(_git_diff_pair(tmp_path / "tsu0", "tests/a.test.ts", ts_old, ts_new, ctx=0), base_sources={"tests/a.test.ts": ts_old}, head_sources={"tests/a.test.ts": ts_new})
+    assert ts_u0.errors == [] and ts_u0.findings == []
+    py_old = (
+        "from unittest.mock import patch\n"
+        "def test_legacy_mock(m):\n    m.assert_called_once()\n"
+        "def test_legacy_hollow():\n    assert (\n        1 == 1\n    )\n"
+        "@patch('pkg.do_work')\n"
+        "def test_do_work(fn):\n    assert fn() == 1\n"
+        "def test_legacy_allow():  # theater: allow\n    assert 2 + 2 == 4\n"
+        "def test_real():\n    assert 1 + 2 == 3\n"
+    )
+    py_new = "# top note\n" + py_old.replace("assert 1 + 2 == 3", "assert 1 + 2 == 3\n    assert 2 + 3 == 5")
+    py_rep = run_scan(_git_diff_pair(tmp_path / "py", "tests/test_a.py", py_old, py_new), base_sources={"tests/test_a.py": py_old}, head_sources={"tests/test_a.py": py_new})
+    assert py_rep.errors == [] and py_rep.findings == []
+    new_ts_allow = "diff --git a/tests/new.test.ts b/tests/new.test.ts\nnew file mode 100644\n--- /dev/null\n+++ b/tests/new.test.ts\n@@ -0,0 +1,1 @@\n+it('x', () => expect(m).toHaveBeenCalled()); // theater: allow\n"
+    new_ts_rep = run_scan(new_ts_allow)
+    assert [(f.rule_id, f.line) for f in new_ts_rep.findings] == [(RuleId.MOCK_ONLY_THEATER, 1), (RuleId.UNREASONED_ALLOW, 1)]
+
+def test_diff_aware_theater_keeps_modified_copied_unparseable_and_destructive(tmp_path: Path) -> None:
+    ts_old = "it('m', () => {\n  expect(a).toHaveBeenCalled();\n});\n"
+    ts_mod = "it('m', () => {\n  expect(b).toHaveBeenCalled();\n});\n"
+    assert [f.rule_id for f in run_scan(_git_diff_pair(tmp_path / "mod", "tests/m.test.ts", ts_old, ts_mod), base_sources={"tests/m.test.ts": ts_old}, head_sources={"tests/m.test.ts": ts_mod}).findings] == [RuleId.MOCK_ONLY_THEATER]
+    ts_dup = ts_old + ts_old
+    assert [f.rule_id for f in run_scan(_git_diff_pair(tmp_path / "dup", "tests/m.test.ts", ts_old, ts_dup), base_sources={"tests/m.test.ts": ts_old}, head_sources={"tests/m.test.ts": ts_dup}).findings] == [RuleId.MOCK_ONLY_THEATER]
+    ts_allow_old = "// assertgate: allow - callback contract\nit('m', () => {\n  expect(a).toHaveBeenCalled();\n});\n"
+    ts_allow_rm = "it('m', () => {\n  expect(a).toHaveBeenCalled();\n});\n"
+    assert [f.rule_id for f in run_scan(_git_diff_pair(tmp_path / "al", "tests/m.test.ts", ts_allow_old, ts_allow_rm), base_sources={"tests/m.test.ts": ts_allow_old}, head_sources={"tests/m.test.ts": ts_allow_rm}).findings] == [RuleId.MOCK_ONLY_THEATER]
+    py_ml_old = "def test_h():\n    assert (\n        1 == 1\n    )\n"
+    py_ml_new = "def test_h():\n    assert (\n        2 == 2\n    )\n"
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in run_scan(_git_diff_pair(tmp_path / "ml", "tests/test_h.py", py_ml_old, py_ml_new), base_sources={"tests/test_h.py": py_ml_old}, head_sources={"tests/test_h.py": py_ml_new}).findings}
+    py_del_old = "def test_d(m):\n    m.a()\n    m.assert_called()\n"
+    py_del_new = "def test_d(m):\n    m.assert_called()\n"
+    assert [f.rule_id for f in run_scan(_git_diff_pair(tmp_path / "del", "tests/test_d.py", py_del_old, py_del_new, ctx=0), base_sources={"tests/test_d.py": py_del_old}, head_sources={"tests/test_d.py": py_del_new}).findings] == [RuleId.MOCK_ONLY_THEATER]
+    py_doc_old = 'def test_doc(m):\n    """theater: allow"""\n    m.assert_called()\n'
+    py_doc_new = 'def test_doc(m):\n    """theater: allow: todo"""\n    m.assert_called()\n'
+    assert RuleId.UNREASONED_ALLOW in {f.rule_id for f in run_scan(_git_diff_pair(tmp_path / "doc", "tests/test_doc.py", py_doc_old, py_doc_new), base_sources={"tests/test_doc.py": py_doc_old}, head_sources={"tests/test_doc.py": py_doc_new}).findings}
+    ts_rm1_old = "// top\nit('legacy', () => {\n  expect(m).toHaveBeenCalled();\n});\n"
+    ts_rm1_new = "it('legacy', () => {\n  expect(m).toHaveBeenCalled();\n});\n"
+    assert run_scan(_git_diff_pair(tmp_path / "rm1", "tests/r.test.ts", ts_rm1_old, ts_rm1_new, ctx=0), base_sources={"tests/r.test.ts": ts_rm1_old}, head_sources={"tests/r.test.ts": ts_rm1_new}).findings == []
+    py_bad_old = "def broken(:\n"
+    py_bad_new = "def test_m(m):\n    m.assert_called()\n"
+    assert [f.rule_id for f in run_scan(_git_diff_pair(tmp_path / "bad", "tests/test_b.py", py_bad_old, py_bad_new), base_sources={"tests/test_b.py": py_bad_old}, head_sources={"tests/test_b.py": py_bad_new}).findings] == [RuleId.MOCK_ONLY_THEATER]
+    py_ops_old = "import subprocess\ndef test_ops():\n    subprocess.run(['systemctl', 'stop', 'w'])\n"
+    py_ops_new = py_ops_old + "def test_ok():\n    assert 1 + 1 == 2\n"
+    assert [f.rule_id for f in run_scan(_git_diff_pair(tmp_path / "ops", "tests/test_o.py", py_ops_old, py_ops_new), base_sources={"tests/test_o.py": py_ops_old}, head_sources={"tests/test_o.py": py_ops_new}).findings] == [RuleId.DESTRUCTIVE_UNSHIMMED]
+    ts_sut_old = "import { a } from './a';\nimport { b } from './b';\nvi.mock('./a');\n"
+    ts_sut_new = "import { a } from './a';\nvi.mock('./a');\n"
+    assert [f.rule_id for f in run_scan(_git_diff_pair(tmp_path / "sut", "tests/x.test.ts", ts_sut_old, ts_sut_new), base_sources={"tests/x.test.ts": ts_sut_old}, head_sources={"tests/x.test.ts": ts_sut_new}).findings] == [RuleId.SUT_MOCKING]

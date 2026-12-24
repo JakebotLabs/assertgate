@@ -1,6 +1,7 @@
 """Deterministic AssertGate CLI, scan orchestrator, and output formatters."""
 from __future__ import annotations
 import argparse, hashlib, json, os, posixpath, re, subprocess, sys
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from assertgate import __version__
@@ -14,6 +15,8 @@ from assertgate.rules import (
     scan_python_src_backdoors, scan_python_tampering, scan_python_theater,
     scan_ts_src_backdoors, scan_ts_tampering, scan_ts_theater,
 )
+from assertgate.rules.python_ast import _test_line_spans as _py_test_spans
+from assertgate.rules.ts_js_ast import _test_line_spans as _ts_test_spans
 from assertgate.rules.ts_js_lexer import _SRC_EXT_RE, _TEST_EXT_RE
 
 MAX_FILE_BYTES = 2_000_000
@@ -86,6 +89,66 @@ def _resolve_sources(
     try: return load("old", df.old_path, base_ref, base_sources, df.status == "added"), load("new", df.new_path, head_ref, head_sources, df.status == "deleted"), errors, skipped
     except (RuntimeError, ValueError) as exc: return None, None, [f"{df.path}: {exc}"], False
 
+def _equal_line_map(df: DiffFile, old_src: str, new_src: str) -> dict[int, int] | None:
+    old_lines, new_lines = old_src.splitlines(), new_src.splitlines()
+    out, delta, prev_new = {}, 0, 1
+    for h in df.hunks:
+        if h.new_count == 0:
+            if h.new_start < prev_new - 1: return None
+            end_eq = h.new_start
+            for nln in range(prev_new, end_eq + 1): out[nln] = nln + delta
+            prev_new, delta = end_eq + 1, delta + h.old_count
+            continue
+        if h.new_start < prev_new: return None
+        for nln in range(prev_new, h.new_start): out[nln] = nln + delta
+        for ln in h.lines:
+            if ln.kind == "ctx" and ln.old_line is not None and ln.new_line is not None: out[ln.new_line] = ln.old_line
+        prev_new, delta = h.new_start + h.new_count, delta + h.old_count - h.new_count
+    for nln in range(prev_new, len(new_lines) + 1): out[nln] = nln + delta
+    if any(not (1 <= oln <= len(old_lines) and 1 <= nln <= len(new_lines) and old_lines[oln - 1] == new_lines[nln - 1]) for nln, oln in out.items()):
+        return None
+    return out
+
+def _span_of(spans: dict[str, list[tuple[int, int]]], symbol: str, line: int) -> tuple[int, int] | None:
+    hits = [sp for sp in spans.get(symbol, ()) if sp[0] <= line <= sp[1]]
+    return hits[0] if len(hits) == 1 else None
+
+def _filter_preexisting_theater(
+    df: DiffFile, old_p: str, old_t: str, new_p: str, new_t: str, is_py: bool, same_lang: bool, new_findings: list[Finding],
+) -> list[Finding]:
+    kept = [f for f in new_findings if is_py or f.rule_id != RuleId.UNREASONED_ALLOW]
+    if not same_lang or not old_t or not kept: return kept
+    if (eq_map := _equal_line_map(df, old_t, new_t)) is None: return kept
+    try:
+        old_th = scan_python_theater(old_p, old_t) if is_py else scan_ts_theater(old_p, old_t)
+        old_spans = _py_test_spans(old_t, old_p) if is_py else _ts_test_spans(old_p, old_t)
+        new_spans = _py_test_spans(new_t, new_p) if is_py else _ts_test_spans(new_p, new_t)
+    except (SyntaxError, ValueError):
+        return kept
+    span_rules = frozenset({RuleId.MOCK_ONLY_THEATER, RuleId.HOLLOW_ASSERTION, RuleId.SUT_MOCKING, RuleId.UNREASONED_ALLOW})
+    old_by_span: Counter[tuple[RuleId, str, str, int, int, int]] = Counter()
+    old_by_line: Counter[tuple[RuleId, str, str, int]] = Counter()
+    for f in old_th:
+        if f.rule_id == RuleId.DESTRUCTIVE_UNSHIMMED or (not is_py and f.rule_id == RuleId.UNREASONED_ALLOW): continue
+        if f.rule_id in span_rules and f.symbol and f.symbol != "<module>":
+            if (osp := _span_of(old_spans, f.symbol, f.line)) is not None: old_by_span[(f.rule_id, f.symbol, f.message, osp[0], osp[1], f.line - osp[0])] += 1
+        elif f.rule_id in (RuleId.SUT_MOCKING, RuleId.UNREASONED_ALLOW):
+            old_by_line[(f.rule_id, f.symbol, f.message, f.line)] += 1
+    out: list[Finding] = []
+    for f in kept:
+        if f.rule_id == RuleId.DESTRUCTIVE_UNSHIMMED: out.append(f); continue
+        if f.rule_id in span_rules and f.symbol and f.symbol != "<module>":
+            nsp = _span_of(new_spans, f.symbol, f.line)
+            o_start = eq_map.get(nsp[0]) if nsp is not None else None
+            if nsp is not None and o_start is not None and all(eq_map.get(ln) == o_start + (ln - nsp[0]) for ln in range(nsp[0], nsp[1] + 1)):
+                key = (f.rule_id, f.symbol, f.message, o_start, o_start + (nsp[1] - nsp[0]), f.line - nsp[0])
+                if old_by_span[key] > 0: old_by_span[key] -= 1; continue
+        elif f.rule_id in (RuleId.SUT_MOCKING, RuleId.UNREASONED_ALLOW) and (oln := eq_map.get(f.line)) is not None:
+            lkey = (f.rule_id, f.symbol, f.message, oln)
+            if old_by_line[lkey] > 0: old_by_line[lkey] -= 1; continue
+        out.append(f)
+    return out
+
 def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: ScanReport) -> None:
     old_p, new_p = df.old_path or "", df.new_path or ""
     old_ci, new_ci = bool(old_p) and _is_ci_workflow(old_p), bool(new_p) and _is_ci_workflow(new_p)
@@ -102,8 +165,8 @@ def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: S
             report.findings.extend((scan_python_tampering if old_py else scan_ts_tampering)(old_p, old_t, ""))
         if df.status != "deleted" and new_test:
             theater_fn, tamper_fn = (scan_python_theater, scan_python_tampering) if new_py else (scan_ts_theater, scan_ts_tampering)
-            report.findings.extend(theater_fn(new_p, new_t))
             same_lang = old_test and ((old_py and new_py) or (old_ts and new_ts))
+            report.findings.extend(_filter_preexisting_theater(df, old_p, old_t, new_p, new_t, new_py, same_lang, theater_fn(new_p, new_t)))
             report.findings.extend(tamper_fn(new_p, old_t if same_lang else "", new_t))
         elif df.status != "deleted" and (new_py or new_ts) and not _is_src_excluded(new_p):
             backdoor_fn = scan_python_src_backdoors if new_py else scan_ts_src_backdoors
