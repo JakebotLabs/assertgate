@@ -282,6 +282,10 @@ def test_with_patch_wrapped_assigns_and_anti_bypass() -> None:
 def test_helper_poll_kw_and_anti_bypass() -> None:
     old = (
         "async def _poll():\n    return await fetch()\n"
+        "def _poll_local():\n    body = fetch()\n    return body\n"
+        "def _poll_local_rhs_diff():\n    body = fetch()\n    return body\n"
+        "def _poll_local_mut_new():\n    body = fetch()\n    return body\n"
+        "def _poll_local_mut_old():\n    body = fetch()\n    tweak(body)\n    return body\n"
         "def _ret_kw():\n    return fetch()\n"
         "def _mut_in_if():\n    return fetch()\n"
         "def _mut_out():\n    return fetch()\n"
@@ -292,6 +296,10 @@ def test_helper_poll_kw_and_anti_bypass() -> None:
         "def _dup():\n    return fetch()\n"
         "def _dup():\n    return fetch()\n"
         "async def test_ok():\n    body = await _poll()\n    assert body['status'] == 'ok'\n"
+        "def test_ok_local_ret():\n    body = _poll_local()\n    assert body['status'] == 'ok'\n"
+        "def test_bad_local_rhs_diff():\n    body = _poll_local_rhs_diff()\n    assert body['status'] == 'ok'\n"
+        "def test_bad_local_mut_new():\n    body = _poll_local_mut_new()\n    assert body['status'] == 'ok'\n"
+        "def test_bad_local_mut_old():\n    body = _poll_local_mut_old()\n    assert body['status'] == 'ok'\n"
         "async def test_bad_assert():\n    body = await _poll()\n    assert body['status'] == 'ok'\n"
         "async def test_bad_non_lambda(pred):\n    body = await _poll()\n    assert body['status'] == 'ok'\n"
         "async def test_bad_impure_lambda():\n    body = await _poll()\n    assert body['status'] == 'ok'\n"
@@ -310,6 +318,10 @@ def test_helper_poll_kw_and_anti_bypass() -> None:
     )
     new = (
         "async def _poll(wait_for=None):\n    while True:\n        body = await fetch()\n        if wait_for is None or wait_for(body):\n            return body\n"
+        "def _poll_local(wait_for=None):\n    while True:\n        body = fetch()\n        if wait_for is None or wait_for(body):\n            return body\n"
+        "def _poll_local_rhs_diff(wait_for=None):\n    while True:\n        body = other()\n        if wait_for is None or wait_for(body):\n            return body\n"
+        "def _poll_local_mut_new(wait_for=None):\n    while True:\n        body = fetch()\n        body['status'] = 'ok'\n        if wait_for is None or wait_for(body):\n            return body\n"
+        "def _poll_local_mut_old(wait_for=None):\n    while True:\n        body = fetch()\n        if wait_for is None or wait_for(body):\n            return body\n"
         "def _ret_kw(wait_for=None):\n    return wait_for or fetch()\n"
         "def _mut_in_if(wait_for=None):\n    body = fetch()\n    if wait_for:\n        body['status'] = 'ok'\n    return body\n"
         "def _mut_out(wait_for=None):\n    body = fetch()\n    body.clear()\n    if wait_for is None or wait_for(body):\n        return body\n    return body\n"
@@ -320,6 +332,10 @@ def test_helper_poll_kw_and_anti_bypass() -> None:
         "def _dup(wait_for=None):\n    body = fetch()\n    if wait_for is None or wait_for(body):\n        return body\n    return body\n"
         "def _dup(wait_for=None):\n    body = fetch()\n    if wait_for is None or wait_for(body):\n        return body\n    return body\n"
         "async def test_ok():\n    body = await _poll(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
+        "def test_ok_local_ret():\n    body = _poll_local(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
+        "def test_bad_local_rhs_diff():\n    body = _poll_local_rhs_diff(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
+        "def test_bad_local_mut_new():\n    body = _poll_local_mut_new(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
+        "def test_bad_local_mut_old():\n    body = _poll_local_mut_old(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
         "async def test_bad_assert():\n    body = await _poll(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'bad'\n"
         "async def test_bad_non_lambda(pred):\n    body = await _poll(wait_for=pred)\n    assert body['status'] == 'ok'\n"
         "async def test_bad_impure_lambda():\n    body = await _poll(wait_for=lambda b: b.pop('x') or True)\n    assert body['status'] == 'ok'\n"
@@ -343,6 +359,7 @@ def test_helper_poll_kw_and_anti_bypass() -> None:
         "test_bad_ret_kw", "test_bad_mut_in_if", "test_bad_mut_out",
         "test_bad_diff_ret", "test_bad_leak_body", "test_bad_alias_mut", "test_bad_def",
         "test_bad_dup", "test_bad_external",
+        "test_bad_local_rhs_diff", "test_bad_local_mut_new", "test_bad_local_mut_old",
     }
     assert all(f.rule_id in {RuleId.ASSERTION_DELETED, RuleId.ASSERTION_WEAKENED} for f in findings)
 def test_parse_error_raises_value_error() -> None:

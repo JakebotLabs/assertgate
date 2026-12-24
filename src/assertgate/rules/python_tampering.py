@@ -303,20 +303,39 @@ def _poll_if_ok(node: ast.AST, kw_names: set[str], ret_vars: set[str], allowed: 
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in kw_names and len(node.args) == 1 and not node.keywords and isinstance(node.args[0], ast.Name) and node.args[0].id in ret_vars:
         allowed.add(id(node.func)); allowed_rv.add(id(node.args[0])); return True
     return False
+def _scope_ret_info(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[Counter[str], dict[str, ast.expr], set[str], list[ast.Return]]:
+    globs, nonlocs, _ = _fn_scope_info(fn); blocked = globs | nonlocs | _fn_args(fn)
+    cnt: Counter[str] = Counter(); vals: dict[str, ast.expr] = {}; rets: list[ast.Return] = []
+    def walk(node: ast.AST) -> None:
+        if isinstance(node, (*_FN, ast.ClassDef)): blocked.add(node.name); return
+        if isinstance(node, (ast.Import, ast.ImportFrom)): blocked.update(a.asname or a.name.split(".", 1)[0] for a in node.names if a.name != "*"); return
+        if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name: blocked.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest: blocked.add(node.rest)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)): cnt[node.id] += 1
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and (t := _single_target_name(node)) is not None and node.value is not None: vals[t.id] = node.value
+        elif isinstance(node, ast.Return): rets.append(node)
+        for ch in ast.iter_child_nodes(node): walk(ch)
+    for st in fn.body: walk(st)
+    return cnt, vals, blocked, rets
 def _is_pure_poll_guard(oh: ast.FunctionDef | ast.AsyncFunctionDef, nh: ast.FunctionDef | ast.AsyncFunctionDef, kw_names: set[str]) -> bool:
-    old_rets = {ast.dump(r.value) for r in ast.walk(oh) if isinstance(r, ast.Return) and r.value is not None}
-    n_rets = [r for r in ast.walk(nh) if isinstance(r, ast.Return)]
-    if not old_rets or not n_rets or any(r.value is None for r in n_rets): return False
-    store_cnt: Counter[str] = Counter(); assign_val: dict[str, ast.expr] = {}
-    for n in ast.walk(nh):
-        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)): store_cnt[n.id] += 1
-        elif isinstance(n, (ast.Assign, ast.AnnAssign)) and (t := _single_target_name(n)) is not None and n.value is not None: assign_val[t.id] = n.value
+    ocnt, ovals, oblocked, o_rets = _scope_ret_info(oh); store_cnt, assign_val, nblocked, n_rets = _scope_ret_info(nh)
+    if not o_rets or not n_rets: return False
+    o_ret_ids = {id(r.value) for r in o_rets if r.value is not None}
+    o_bad = {n.id for n in ast.walk(ast.Module(body=oh.body, type_ignores=[])) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and id(n) not in o_ret_ids}
+    pure_bind = lambda nm, av: not any(isinstance(n, _IMPURE_BIND_NODES) or (isinstance(n, ast.Name) and n.id == nm) for n in ast.walk(av))
+    old_rets: set[str] = set()
+    for r in o_rets:
+        if (v := r.value) is None: return False
+        if isinstance(v, ast.Name) and (v.id in oblocked or ocnt[v.id] > 0):
+            if v.id in oblocked or v.id in o_bad or ocnt[v.id] != 1 or (av := ovals.get(v.id)) is None or not pure_bind(v.id, av): return False
+            old_rets.add(ast.dump(av))
+        else: old_rets.add(ast.dump(v))
     ret_vars: set[str] = set(); allowed_rv: set[int] = set()
     for r in n_rets:
-        if r.value is None: return False
-        if ast.dump(r.value) in old_rets: continue
-        if not (isinstance(r.value, ast.Name) and store_cnt[r.value.id] == 1 and (av := assign_val.get(r.value.id)) is not None and ast.dump(av) in old_rets): return False
-        ret_vars.add(r.value.id); allowed_rv.add(id(r.value))
+        if (v := r.value) is None: return False
+        if isinstance(v, ast.Name) and v.id not in nblocked and store_cnt[v.id] == 1 and (av := assign_val.get(v.id)) is not None and pure_bind(v.id, av) and ast.dump(av) in old_rets:
+            ret_vars.add(v.id); allowed_rv.add(id(v))
+        elif ast.dump(v) not in old_rets: return False
     allowed: set[int] = set(); mod = ast.Module(body=nh.body, type_ignores=[])
     for n in ast.walk(mod):
         if isinstance(n, ast.If) and any(isinstance(x, ast.Name) and x.id in kw_names for x in ast.walk(n.test)):
