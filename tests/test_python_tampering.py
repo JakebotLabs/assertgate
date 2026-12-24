@@ -231,5 +231,114 @@ def test_fixture_attr_setup_before_existing_call_and_anti_bypass() -> None:
         "test_mut_with_new_call", "test_setup_assert_changed",
     }
     assert all(f.rule_id in {RuleId.ASSERTION_DELETED, RuleId.ASSERTION_WEAKENED} for f in findings)
+def test_with_patch_wrapped_assigns_and_anti_bypass() -> None:
+    old = (
+        "import socket\nfrom unittest.mock import patch\n"
+        "def test_ok_sync(run_job):\n    res = run_job('a')\n    assert res.ok == True\n"
+        "async def test_ok_async_chain(client):\n    resp = await client.post('/x')\n    assert resp.status_code == 200\n    data = resp.json()\n    assert data['k'] == 'v'\n"
+        "def test_ok_nested_patch(run_job):\n    res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_patch_sut(run_job):\n    res = run_job('a')\n    assert res.ok == True\n"
+        "async def test_bad_patch_obj_sut(client):\n    resp = await client.post('/x')\n    assert resp.status_code == 200\n"
+        "def test_bad_suppress(run_job):\n    res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_raises_cm(run_job):\n    res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_unknown_cm(cm, run_job):\n    res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_if_wrap(flag, run_job):\n    res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_rhs_changed(run_job):\n    res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_assert_changed(run_job):\n    res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_dyn_target(tgt, run_job):\n    res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_shadow_patch(run_job, fake_cm):\n    res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_kw_sut(run_job):\n    res = run_job('a')\n    assert res.ok == True\n"
+    )
+    new = (
+        "import contextlib, pytest, socket\nfrom unittest.mock import patch\n"
+        "def test_ok_sync(run_job):\n    with patch('mod.dep', return_value=1), patch.object(socket.socket, 'connect', side_effect=RuntimeError):\n        res = run_job('a')\n    assert res.ok == True\n"
+        "async def test_ok_async_chain(client):\n    with patch('mod.dep', return_value=1):\n        resp = await client.post('/x')\n    assert resp.status_code == 200\n    data = resp.json()\n    assert data['k'] == 'v'\n"
+        "def test_ok_nested_patch(run_job):\n    with patch('mod.dep1', return_value=1):\n        with patch('mod.dep2', return_value=2):\n            res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_patch_sut(run_job):\n    with patch('mod.run_job', return_value=object()):\n        res = run_job('a')\n    assert res.ok == True\n"
+        "async def test_bad_patch_obj_sut(client):\n    with patch.object(client, 'post', return_value=object()):\n        resp = await client.post('/x')\n    assert resp.status_code == 200\n"
+        "def test_bad_suppress(run_job):\n    with contextlib.suppress(Exception):\n        res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_raises_cm(run_job):\n    with pytest.raises(ValueError):\n        res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_unknown_cm(cm, run_job):\n    with cm():\n        res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_if_wrap(flag, run_job):\n    if flag:\n        res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_rhs_changed(run_job):\n    with patch('mod.dep', return_value=1):\n        res = run_job('b')\n    assert res.ok == True\n"
+        "def test_bad_assert_changed(run_job):\n    with patch('mod.dep', return_value=1):\n        res = run_job('a')\n    assert res.ok == False\n"
+        "def test_bad_dyn_target(tgt, run_job):\n    with patch(tgt, return_value=1):\n        res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_shadow_patch(run_job, fake_cm):\n    patch = fake_cm\n    with patch('mod.dep', return_value=1):\n        res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_kw_sut(run_job):\n    with patch(target='mod.run_job', return_value=object()):\n        res = run_job('a')\n    assert res.ok == True\n"
+    )
+    findings = scan_python_tampering("tests/test_wp.py", old, new)
+    assert {f.symbol for f in findings} == {
+        "test_bad_patch_sut", "test_bad_patch_obj_sut", "test_bad_suppress",
+        "test_bad_raises_cm", "test_bad_unknown_cm", "test_bad_if_wrap",
+        "test_bad_rhs_changed", "test_bad_assert_changed", "test_bad_dyn_target",
+        "test_bad_shadow_patch", "test_bad_kw_sut",
+    }
+    assert all(f.rule_id in {RuleId.ASSERTION_DELETED, RuleId.ASSERTION_WEAKENED} for f in findings)
+def test_helper_poll_kw_and_anti_bypass() -> None:
+    old = (
+        "async def _poll():\n    return await fetch()\n"
+        "def _ret_kw():\n    return fetch()\n"
+        "def _mut_in_if():\n    return fetch()\n"
+        "def _mut_out():\n    return fetch()\n"
+        "def _diff_ret():\n    return fetch()\n"
+        "def _leak_body():\n    return fetch()\n"
+        "def _alias_mut():\n    return fetch()\n"
+        "def _bad_def():\n    return fetch()\n"
+        "def _dup():\n    return fetch()\n"
+        "def _dup():\n    return fetch()\n"
+        "async def test_ok():\n    body = await _poll()\n    assert body['status'] == 'ok'\n"
+        "async def test_bad_assert():\n    body = await _poll()\n    assert body['status'] == 'ok'\n"
+        "async def test_bad_non_lambda(pred):\n    body = await _poll()\n    assert body['status'] == 'ok'\n"
+        "async def test_bad_impure_lambda():\n    body = await _poll()\n    assert body['status'] == 'ok'\n"
+        "async def test_bad_walrus():\n    body = await _poll()\n    assert body['status'] == 'ok'\n"
+        "async def test_bad_drop_await():\n    body = await _poll()\n    assert body['status'] == 'ok'\n"
+        "async def test_bad_shadow(_poll):\n    body = await _poll()\n    assert body['status'] == 'ok'\n"
+        "def test_bad_ret_kw():\n    body = _ret_kw()\n    assert body['status'] == 'ok'\n"
+        "def test_bad_mut_in_if():\n    body = _mut_in_if()\n    assert body['status'] == 'ok'\n"
+        "def test_bad_mut_out():\n    body = _mut_out()\n    assert body['status'] == 'ok'\n"
+        "def test_bad_diff_ret():\n    body = _diff_ret()\n    assert body['status'] == 'ok'\n"
+        "def test_bad_leak_body():\n    body = _leak_body()\n    assert body['status'] == 'ok'\n"
+        "def test_bad_alias_mut():\n    body = _alias_mut()\n    assert body['status'] == 'ok'\n"
+        "def test_bad_def():\n    body = _bad_def()\n    assert body['status'] == 'ok'\n"
+        "def test_bad_dup():\n    body = _dup()\n    assert body['status'] == 'ok'\n"
+        "def test_bad_external():\n    body = ext_poll()\n    assert body['status'] == 'ok'\n"
+    )
+    new = (
+        "async def _poll(wait_for=None):\n    while True:\n        body = await fetch()\n        if wait_for is None or wait_for(body):\n            return body\n"
+        "def _ret_kw(wait_for=None):\n    return wait_for or fetch()\n"
+        "def _mut_in_if(wait_for=None):\n    body = fetch()\n    if wait_for:\n        body['status'] = 'ok'\n    return body\n"
+        "def _mut_out(wait_for=None):\n    body = fetch()\n    body.clear()\n    if wait_for is None or wait_for(body):\n        return body\n    return body\n"
+        "def _diff_ret(wait_for=None):\n    body = other()\n    if wait_for is None or wait_for(body):\n        return body\n    return body\n"
+        "def _leak_body(wait_for=None):\n    body = fetch()\n    tweak(body)\n    if wait_for is None or wait_for(body):\n        return body\n    return body\n"
+        "def _alias_mut(wait_for=None):\n    body = fetch()\n    alias = body\n    alias['status'] = 'ok'\n    if wait_for is None or wait_for(body):\n        return body\n    return body\n"
+        "def _bad_def(wait_for=True):\n    body = fetch()\n    if wait_for is None or wait_for(body):\n        return body\n    return body\n"
+        "def _dup(wait_for=None):\n    body = fetch()\n    if wait_for is None or wait_for(body):\n        return body\n    return body\n"
+        "def _dup(wait_for=None):\n    body = fetch()\n    if wait_for is None or wait_for(body):\n        return body\n    return body\n"
+        "async def test_ok():\n    body = await _poll(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
+        "async def test_bad_assert():\n    body = await _poll(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'bad'\n"
+        "async def test_bad_non_lambda(pred):\n    body = await _poll(wait_for=pred)\n    assert body['status'] == 'ok'\n"
+        "async def test_bad_impure_lambda():\n    body = await _poll(wait_for=lambda b: b.pop('x') or True)\n    assert body['status'] == 'ok'\n"
+        "async def test_bad_walrus():\n    body = await _poll(wait_for=lambda b: (x := b) is not None)\n    assert body['status'] == 'ok'\n"
+        "async def test_bad_drop_await():\n    body = _poll(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
+        "async def test_bad_shadow(_poll):\n    body = await _poll(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
+        "def test_bad_ret_kw():\n    body = _ret_kw(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
+        "def test_bad_mut_in_if():\n    body = _mut_in_if(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
+        "def test_bad_mut_out():\n    body = _mut_out(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
+        "def test_bad_diff_ret():\n    body = _diff_ret(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
+        "def test_bad_leak_body():\n    body = _leak_body(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
+        "def test_bad_alias_mut():\n    body = _alias_mut(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
+        "def test_bad_def():\n    body = _bad_def(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
+        "def test_bad_dup():\n    body = _dup(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
+        "def test_bad_external():\n    body = ext_poll(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
+    )
+    findings = scan_python_tampering("tests/test_poll.py", old, new)
+    assert {f.symbol for f in findings} == {
+        "test_bad_assert", "test_bad_non_lambda", "test_bad_impure_lambda",
+        "test_bad_walrus", "test_bad_drop_await", "test_bad_shadow",
+        "test_bad_ret_kw", "test_bad_mut_in_if", "test_bad_mut_out",
+        "test_bad_diff_ret", "test_bad_leak_body", "test_bad_alias_mut", "test_bad_def",
+        "test_bad_dup", "test_bad_external",
+    }
+    assert all(f.rule_id in {RuleId.ASSERTION_DELETED, RuleId.ASSERTION_WEAKENED} for f in findings)
 def test_parse_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"): scan_python_tampering("tests/bad.py", "", "def test_x(:\n")
