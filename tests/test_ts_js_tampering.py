@@ -273,3 +273,56 @@ def test_tomatchobject_strengthening_and_recall_controls() -> None:
         "emptyOld", "extraArg", "oneForTwo", "eqToMatch", "eqMix", "assertDeepMix", "yodaAmbig",
     }
     assert all(f.rule_id in (RuleId.ASSERTION_WEAKENED, RuleId.ASSERTION_DELETED) for f in findings)
+
+
+def test_tomatchobject_async_delivery_context() -> None:
+    old = (
+        "test('rejRetOk', () => { return expect(result).rejects.toMatchObject({ a: 1 }); });\n"
+        "test('rejArrowOk', () => expect(result).rejects.toMatchObject({ a: 1 }));\n"
+        "test('rejArrowRetOk', () => expect(result).rejects.toMatchObject({ a: 1 }));\n"
+        "test('rejRetToAwaitOk', () => { return expect(result).rejects.toMatchObject({ a: 1 }); });\n"
+        "test('rejParenAwaitOk', async () => { await (expect(result).rejects.toMatchObject({ a: 1 })); });\n"
+        "test('resRetOk', () => { return expect(result).resolves.toMatchObject({ a: 1 }); });\n"
+        "test('pollAwaitOk', async () => { await expect.poll(() => row).toMatchObject({ a: 1 }); });\n"
+        "test('rejAwaitToBare', async () => { await expect(p).rejects.toMatchObject({ code: 'E' }); });\n"
+        "test('resAwaitToBare', async () => { await expect(p).resolves.toMatchObject({ id: 1 }); });\n"
+        "test('rejRetToBare', () => { return expect(p).rejects.toMatchObject({ code: 'E' }); });\n"
+        "test('resRetToBare', () => { return expect(p).resolves.toMatchObject({ id: 1 }); });\n"
+        "test('rejArrowToBare', () => expect(p).rejects.toMatchObject({ code: 'E' }));\n"
+        "test('rejAwaitToVoid', async () => { await expect(p).rejects.toMatchObject({ code: 'E' }); });\n"
+        "test('rejAwaitToNestedRet', async () => { await expect(p).rejects.toMatchObject({ code: 'E' }); });\n"
+        "test('rejMixedDelivOld', async () => { await expect(p).rejects.toMatchObject({ a: 1 }); expect(p).rejects.toMatchObject({ a: 1 }); });\n"
+        "test('rejTwoOneBare', async () => { await expect(p).rejects.toMatchObject({ a: 1 }); await expect(p).rejects.toMatchObject({ a: 1 }); });\n"
+        "test('rejDupPlusBare', async () => { await expect(p).rejects.toMatchObject({ a: 1, b: 2 }); await expect(p).rejects.toMatchObject({ a: 1 }); });\n"
+        "test('pollAwaitToBare', async () => { await expect.poll(() => row).toMatchObject({ a: 1 }); });\n"
+    )
+    new = (
+        "test('rejRetOk', () => { return expect(result).rejects.toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('rejArrowOk', () => expect(result).rejects.toMatchObject({ a: 1, b: 2 }));\n"
+        "test('rejArrowRetOk', () => { return expect(result).rejects.toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('rejRetToAwaitOk', async () => { await expect(result).rejects.toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('rejParenAwaitOk', async () => { await (expect(result).rejects.toMatchObject({ a: 1, b: 2 })); });\n"
+        "test('resRetOk', () => { return expect(result).resolves.toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('pollAwaitOk', async () => { await expect.poll(() => row).toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('rejAwaitToBare', async () => { expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' }); });\n"
+        "test('resAwaitToBare', async () => { expect(p).resolves.toMatchObject({ id: 1, name: 'a' }); });\n"
+        "test('rejRetToBare', () => { expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' }); });\n"
+        "test('resRetToBare', () => { expect(p).resolves.toMatchObject({ id: 1, name: 'a' }); });\n"
+        "test('rejArrowToBare', () => { expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' }); });\n"
+        "test('rejAwaitToVoid', async () => { void expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' }); });\n"
+        "test('rejAwaitToNestedRet', async () => { const f = () => { return expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' }); }; f(); });\n"
+        "test('rejMixedDelivOld', async () => { await expect(p).rejects.toMatchObject({ a: 1, b: 2 }); expect(p).rejects.toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('rejTwoOneBare', async () => { await expect(p).rejects.toMatchObject({ a: 1, b: 2 }); expect(p).rejects.toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('rejDupPlusBare', async () => { await expect(p).rejects.toMatchObject({ a: 1, b: 2 }); expect(p).rejects.toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('pollAwaitToBare', async () => { expect.poll(() => row).toMatchObject({ a: 1, b: 2 }); });\n"
+    )
+    findings = scan_ts_tampering("tests/obj_async.test.ts", old, new)
+    by_sym = {f.symbol for f in findings}
+    for ok_sym in ("rejRetOk", "rejArrowOk", "rejArrowRetOk", "rejRetToAwaitOk", "rejParenAwaitOk", "resRetOk", "pollAwaitOk"):
+        assert ok_sym not in by_sym
+    assert by_sym == {
+        "rejAwaitToBare", "resAwaitToBare", "rejRetToBare", "resRetToBare",
+        "rejArrowToBare", "rejAwaitToVoid", "rejAwaitToNestedRet",
+        "rejMixedDelivOld", "rejTwoOneBare", "rejDupPlusBare", "pollAwaitToBare",
+    }
+    assert all(f.rule_id in (RuleId.ASSERTION_WEAKENED, RuleId.ASSERTION_DELETED) for f in findings)
