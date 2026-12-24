@@ -15,6 +15,8 @@ _PRIM_BIN, _PRIM_PRE = frozenset({"===", "!==", "==", "!=", "<", "<=", ">", ">="
 _BUF_FACTORY = frozenset({"from", "alloc", "allocUnsafe", "concat"})
 _Sig, _ExitKey = tuple[str, tuple[str, ...]], tuple[str, tuple[str, ...], str]
 _CondSig = tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
+_ObjMap = dict[str, "str | _ObjMap"]
+_ObjMeta = tuple[str, str, _ObjMap]
 _tok_sig = lambda expr: f"L:{lv[0]}:{lv[1]!r}" if (lv := _lit_val(t := _unwrap(expr))) is not None else "E:" + " ".join(f"{x.kind}:{x.val}" for x in t)
 _pair_sig, _expr_ops = (lambda k, a, b: (k, (a, b) if a <= b else (b, a))), (lambda expr: [_tok_sig(expr)] if _unwrap(expr) else [])
 _label = lambda toks, a, b: (unquote_str(toks[a]) if b - a == 1 else None) or " ".join(toks[k].val for k in range(a, b))[:40]
@@ -192,8 +194,54 @@ def _buf_eq_sig(actual: list[Tok]) -> _Sig | None:
     if len(rparts) != 1 or rparts[0][0] >= rparts[0][1] or rhs_raw[rparts[0][0]].val == "...": return None
     rhs = _unwrap(rhs_raw[rparts[0][0] : rparts[0][1]])
     return _pair_sig("eq", _tok_sig(lhs), _tok_sig(rhs)) if lhs and rhs and _is_buf_expr(lhs) else None
+def _parse_obj_props(expr: list[Tok]) -> _ObjMap | None:
+    t = _unwrap(expr)
+    if not _wrap_eq(t, "{", "}"): return None
+    inner, out = t[1:-1], {}
+    if not inner: return out
+    parts = _split_top(inner, frozenset({","}))
+    for idx, (a, b) in enumerate(parts):
+        seg = inner[a:b]
+        if not seg:
+            if idx == len(parts) - 1: continue
+            return None
+        if seg[0].val == "...": return None
+        key = seg[0].val if seg[0].kind == "id" else (unquote_str(seg[0]) if seg[0].kind == "str" else None)
+        if key is None or key == "__proto__" or key in out: return None
+        if len(seg) == 1:
+            if seg[0].kind != "id": return None
+            val_toks = seg
+        elif len(seg) > 2 and seg[1].val == ":":
+            val_toks = seg[2:]
+        else:
+            return None
+        uw = _unwrap(val_toks)
+        if _wrap_eq(uw, "{", "}"):
+            if (nested := _parse_obj_props(uw)) is None: return None
+            out[key] = nested
+        else:
+            out[key] = _tok_sig(val_toks)
+    return out
+def _obj_subset(old_m: _ObjMap, new_m: _ObjMap) -> bool:
+    for k, ov in old_m.items():
+        if k not in new_m: return False
+        nv = new_m[k]
+        if isinstance(ov, dict):
+            if not isinstance(nv, dict) or not _obj_subset(ov, nv): return False
+        elif ov != nv:
+            return False
+    return True
+def _match_obj_superset(ms: _Sig, o_obj: dict[_Sig, list[_ObjMeta]], o_non_obj: Counter[_Sig], n_obj: dict[_Sig, list[_ObjMeta]], avail_add: Counter[_Sig]) -> _Sig | None:
+    if ms not in o_obj or o_non_obj[ms]: return None
+    entries = o_obj[ms]
+    if len({(m, t) for m, t, _ in entries}) != 1 or not entries[0][2]: return None
+    omode, otarget, old_m = entries[0]
+    for cand, metas in n_obj.items():
+        if avail_add[cand] > 0 and any(nm == omode and nt == otarget and _obj_subset(old_m, nm_map) for nm, nt, nm_map in metas):
+            return cand
+    return None
 def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool):
-    asserts = raises = skips = taut = 0; strong: Counter[_Sig] = Counter(); slines: dict[_Sig, int] = {}; weak: Counter[str] = Counter(); equiv_res: Counter[_Sig] = Counter(); res_alt_of: dict[_Sig, _Sig] = {}; dead, i = _dead_spans(toks, bs, be, m, is_ts), bs
+    asserts = raises = skips = taut = 0; strong: Counter[_Sig] = Counter(); slines: dict[_Sig, int] = {}; weak: Counter[str] = Counter(); equiv_res: Counter[_Sig] = Counter(); res_alt_of: dict[_Sig, _Sig] = {}; obj_meta: dict[_Sig, list[_ObjMeta]] = {}; non_obj: Counter[_Sig] = Counter(); dead, i = _dead_spans(toks, bs, be, m, is_ts), bs
     add_s = lambda sig, ln: (strong.__setitem__(sig, strong[sig] + 1), slines.setdefault(sig, ln))
     local_env: dict[str, list[Tok]] = {}; mutated = _collect_mutated_ids(toks, bs, be, m, is_ts); depth = 0
     while i < be:
@@ -223,6 +271,11 @@ def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: b
                         sig = _mk_sig(prop, eff_a, eff_m) if not neg and (prop in _NULL_M or prop in _STRONG_M) else None
                         alt_s = None if sig is None or alt_a is None else _mk_sig(prop, alt_a, eff_m)
                         buf_s = _buf_eq_sig(eff_a) if prop == "toBe" and not neg and not is_rej and not is_res and len(eff_m) == 1 and _lit_val(eff_m[0]) == ("bool", True) else None
+                        if sig is not None:
+                            if prop == "toMatchObject" and len(eff_m) == 1 and (omap := _parse_obj_props(eff_m[0])) is not None:
+                                obj_meta.setdefault(sig, []).append(("rej" if is_rej else ("res" if is_res else "val"), _tok_sig(eff_a), omap))
+                            else:
+                                non_obj[sig] += 1
                         (add_s(sig, t.line), (None if alt_s is None else (equiv_res.__setitem__(alt_s, equiv_res[alt_s] + 1), res_alt_of.__setitem__(sig, alt_s))), (None if buf_s is None else equiv_res.__setitem__(buf_s, equiv_res[buf_s] + 1))) if sig is not None else weak.update(_expr_ops(eff_a) + [o for a in eff_m for o in _expr_ops(a)])
                     break
                 k += 2
@@ -236,13 +289,13 @@ def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: b
                 meth, args, i = toks[i + 2].val, split_args(toks, i + 3, m[i + 3], m, is_ts=is_ts), m[i + 3] + 1
                 eff_args = [_subst_toks(a, local_env) for a in args]
                 if meth in _ASSERT_THROWS: raises += 1
-                elif meth in _ASSERT_EQ and len(eff_args) >= 2: asserts += 1; taut += int(_is_hollow_eq(args[0], args[1])); add_s(_pair_sig("eq", _tok_sig(eff_args[0]), _tok_sig(eff_args[1])), t.line)
+                elif meth in _ASSERT_EQ and len(eff_args) >= 2: eq_s = _pair_sig("eq", _tok_sig(eff_args[0]), _tok_sig(eff_args[1])); asserts += 1; taut += int(_is_hollow_eq(args[0], args[1])); add_s(eq_s, t.line); non_obj[eq_s] += 1
                 elif meth in _ASSERT_WEAK or args: asserts += 1; taut += int((meth == "ok" and bool(args) and bool((lv := _lit_val(args[0])) and _is_truthy(lv))) or (meth.startswith("not") and len(args) >= 2 and _is_hollow_eq(args[0], args[1], neg=True))); weak.update(o for a in eff_args[:2] for o in _expr_ops(a))
                 continue
         if t.kind == "id" and t.val == "sinon" and _is_bare(toks, i) and i + 4 < be and toks[i + 1].val == "." and toks[i + 2].val == "assert" and toks[i + 3].val == "." and toks[i + 4].val in _SINON_CALLS: asserts += 1; i += 5; continue
         if t.kind == "punc" and t.val in ("{", "}"): depth += 1 if t.val == "{" else -1
         i += 1
-    return asserts, raises, strong, slines, weak, skips, taut, equiv_res, res_alt_of
+    return asserts, raises, strong, slines, weak, skips, taut, equiv_res, res_alt_of, obj_meta, non_obj
 def _collect_tests(toks: list[Tok], m: dict[int, int], is_ts: bool, reasoned: set[int], only_reasoned: set[int]):
     out, counts, cond_suites = {}, Counter(), {}
     def _walk(s: int, e: int, prefix: tuple[str, ...], inh_skip: int, inh_cond: _CondSig, inh_uncond: bool) -> None:
@@ -325,12 +378,12 @@ def scan_ts_tampering(path: str, old_src: str, new_src: str) -> list[Finding]:
     unmatched: dict[tuple[tuple[str, str], ...], list[str]] = {}; [unmatched.setdefault(v[3], []).append(nq) for nq, v in new_t.items() if nq not in old_t]
     out, matched, renames = [], {q for q in old_t if q in new_t}, {}
     for oq, ((obs, obe), osk_t, _, osig, ohln, *_) in old_t.items():
-        oa, ora, os_, _, ow, osk, ot, _, o_alt = _body_metrics(otoks, obs, obe, om, is_ts); osk += osk_t
+        oa, ora, os_, _, ow, osk, ot, _, o_alt, o_obj, o_non_obj = _body_metrics(otoks, obs, obe, om, is_ts); osk += osk_t
         if (nq := oq if oq in new_t else (b.pop(0) if (b := unmatched.get(osig)) else None)) is None:
             out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, ohln, f"deleted test '{oq}' (asserts={oa} throws={ora})", oq)) if oa + ora > 0 else None; continue
         matched.add(nq); (nbs, nbe), nsk_t, nok, _, nhln, *_ = new_t[nq]; (renames.__setitem__(oq, nq) if nq != oq else None)
         if nok: continue
-        na, nra, ns, nsl, nw, nsk, nt, n_eq, _ = _body_metrics(ntoks, nbs, nbe, nm, is_ts); nsk += nsk_t
+        na, nra, ns, nsl, nw, nsk, nt, n_eq, _, n_obj, _ = _body_metrics(ntoks, nbs, nbe, nm, is_ts); nsk += nsk_t
         if na < oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"assertions reduced: {oa} -> {na}", nq))
         if nra < ora: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"throws/rejects checks dropped: {ora} -> {nra}", nq))
         if nsk > osk: out.append(Finding(RuleId.SKIP_ADDED, Severity.ERROR, path, nhln, f"skip/only/todo added: {osk} -> {nsk}", nq))
@@ -341,6 +394,7 @@ def scan_ts_tampering(path: str, old_src: str, new_src: str) -> list[Finding]:
         for ms in (os_ - ns).elements():
             if avail_eq[ms] > 0: avail_eq[ms] -= 1; continue
             if (alt_s := o_alt.get(ms)) is not None and avail_add[alt_s] > 0: avail_add[alt_s] -= 1; continue
+            if (hit_s := _match_obj_superset(ms, o_obj, o_non_obj, n_obj, avail_add)) is not None: avail_add[hit_s] -= 1; continue
             ops = {o for o in ms[1] if o.startswith("E:")} or set(ms[1])
             if ops & added_w.keys(): weak_hit = True; out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nhln, "assertion operator softened", nq))
             elif (hit := next((o for o in ops if o in added_nl), None)) is not None: weak_hit = True; out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, added_nl[hit], "expected value rewritten in assertion", nq))

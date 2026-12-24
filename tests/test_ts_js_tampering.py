@@ -201,3 +201,75 @@ def test_new_test_in_preexisting_conditional_skip_suite() -> None:
         (RuleId.SKIP_ADDED, "dup > dNew"),
         (RuleId.SKIP_ADDED, "brandNew > bn"),
     }
+
+
+def test_tomatchobject_strengthening_and_recall_controls() -> None:
+    old = (
+        "test('rejOk', async () => { await expect(result).rejects.toMatchObject({ code: 'E', cause: err }); });\n"
+        "test('resOk', async () => { await expect(result).resolves.toMatchObject({ id: 1 }); });\n"
+        "test('valOk', () => { expect(row).toMatchObject({ 'a': 1, }); });\n"
+        "test('shortOk', () => { expect(row).toMatchObject({ code }); });\n"
+        "test('nestedOk', () => { expect(err).toMatchObject({ cause: { code: 'E' } }); });\n"
+        "test('constOk', () => { const exp = { a: 1 }; expect(row).toMatchObject(exp); });\n"
+        "test('valChanged', () => { expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('keyDropped', () => { expect(row).toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('nestedDrop', () => { expect(err).toMatchObject({ cause: { code: 'E', sqlState: '1' } }); });\n"
+        "test('nestedChg', () => { expect(err).toMatchObject({ cause: { code: 'E' } }); });\n"
+        "test('nestedScalar', () => { expect(err).toMatchObject({ cause: { code: 'E' } }); });\n"
+        "test('spreadNew', () => { expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('dupNew', () => { expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('compNew', () => { expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('protoNew', () => { expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('getterNew', () => { expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('modeRejToRes', async () => { await expect(p).rejects.toMatchObject({ a: 1 }); });\n"
+        "test('modeRejToVal', async () => { await expect(p).rejects.toMatchObject({ a: 1 }); });\n"
+        "test('modeAmbig', async () => { await expect(p).rejects.toMatchObject({ a: 1 }); expect(p).toMatchObject({ a: 1 }); });\n"
+        "test('targetChg', () => { expect(x).toMatchObject({ a: 1 }); });\n"
+        "test('emptyOld', () => { expect(row).toMatchObject({}); });\n"
+        "test('extraArg', () => { expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('oneForTwo', () => { expect(row).toMatchObject({ a: 1 }); expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('eqToMatch', () => { expect(row).toEqual({ a: 1 }); });\n"
+        "test('eqMix', () => { expect(row).toEqual({ a: 1 }); expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('assertDeepMix', () => { assert.deepEqual(row, { a: 1 }); expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('yodaAmbig', () => { expect(row).toMatchObject({ a: 1 }); expect({ a: 1 }).toMatchObject(row); });\n"
+    )
+    new = (
+        "test('rejOk', async () => { await expect(result).rejects.toMatchObject({ code: 'E', message: 'boom', cause: err }); });\n"
+        "test('resOk', async () => { await expect(result).resolves.toMatchObject({ id: 1, name: 'a' }); });\n"
+        "test('valOk', () => { expect(row).toMatchObject({ a: 1, b: 2, }); });\n"
+        "test('shortOk', () => { expect(row).toMatchObject({ code, extra: 1 }); });\n"
+        "test('nestedOk', () => { expect(err).toMatchObject({ cause: { code: 'E', sqlState: '23505' } }); });\n"
+        "test('constOk', () => { const exp = { a: 1, b: 2 }; expect(row).toMatchObject(exp); });\n"
+        "test('valChanged', () => { expect(row).toMatchObject({ a: 2, b: 3 }); });\n"
+        "test('keyDropped', () => { expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('nestedDrop', () => { expect(err).toMatchObject({ cause: { code: 'E' } }); });\n"
+        "test('nestedChg', () => { expect(err).toMatchObject({ cause: { code: 'F' } }); });\n"
+        "test('nestedScalar', () => { expect(err).toMatchObject({ cause: 'E' }); });\n"
+        "test('spreadNew', () => { expect(row).toMatchObject({ a: 1, ...other }); });\n"
+        "test('dupNew', () => { expect(row).toMatchObject({ a: 1, a: 2 }); });\n"
+        "test('compNew', () => { expect(row).toMatchObject({ a: 1, [k]: 2 }); });\n"
+        "test('protoNew', () => { expect(row).toMatchObject({ a: 1, __proto__: other }); });\n"
+        "test('getterNew', () => { expect(row).toMatchObject({ a: 1, get a() { return 2; } }); });\n"
+        "test('modeRejToRes', async () => { await expect(p).resolves.toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('modeRejToVal', async () => { expect(p).toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('modeAmbig', async () => { expect(p).toMatchObject({ a: 1, b: 2 }); expect(p).toMatchObject({ a: 1 }); });\n"
+        "test('targetChg', () => { expect(y).toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('emptyOld', () => { expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('extraArg', () => { expect(row).toMatchObject({ a: 1, b: 2 }, 'msg'); });\n"
+        "test('oneForTwo', () => { expect(row).toMatchObject({ a: 1, b: 2 }); expect(c).toBe(d); });\n"
+        "test('eqToMatch', () => { expect(row).toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('eqMix', () => { expect(row).toMatchObject({ a: 1, b: 2 }); expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('assertDeepMix', () => { expect(row).toMatchObject({ a: 1, b: 2 }); expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('yodaAmbig', () => { expect(row).toMatchObject({ a: 1, b: 2 }); expect({ a: 1 }).toMatchObject(row); });\n"
+    )
+    findings = scan_ts_tampering("tests/obj.test.ts", old, new)
+    by_sym = {f.symbol for f in findings}
+    for ok_sym in ("rejOk", "resOk", "valOk", "shortOk", "nestedOk", "constOk"):
+        assert ok_sym not in by_sym
+    assert by_sym == {
+        "valChanged", "keyDropped", "nestedDrop", "nestedChg", "nestedScalar",
+        "spreadNew", "dupNew", "compNew", "protoNew", "getterNew",
+        "modeRejToRes", "modeRejToVal", "modeAmbig", "targetChg",
+        "emptyOld", "extraArg", "oneForTwo", "eqToMatch", "eqMix", "assertDeepMix", "yodaAmbig",
+    }
+    assert all(f.rule_id in (RuleId.ASSERTION_WEAKENED, RuleId.ASSERTION_DELETED) for f in findings)
