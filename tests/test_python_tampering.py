@@ -280,15 +280,7 @@ def test_helper_poll_kw_and_anti_bypass() -> None:
         "def _poll_local_rhs_diff():\n    body = fetch()\n    return body\n"
         "def _poll_local_mut_new():\n    body = fetch()\n    return body\n"
         "def _poll_local_mut_old():\n    body = fetch()\n    tweak(body)\n    return body\n"
-        "def _ret_kw():\n    return fetch()\n"
-        "def _mut_in_if():\n    return fetch()\n"
-        "def _mut_out():\n    return fetch()\n"
-        "def _diff_ret():\n    return fetch()\n"
-        "def _leak_body():\n    return fetch()\n"
-        "def _alias_mut():\n    return fetch()\n"
-        "def _bad_def():\n    return fetch()\n"
-        "def _dup():\n    return fetch()\n"
-        "def _dup():\n    return fetch()\n"
+        "def _ret_kw():\n    return fetch()\ndef _mut_in_if():\n    return fetch()\ndef _mut_out():\n    return fetch()\ndef _diff_ret():\n    return fetch()\ndef _leak_body():\n    return fetch()\ndef _alias_mut():\n    return fetch()\ndef _bad_def():\n    return fetch()\ndef _dup():\n    return fetch()\ndef _dup():\n    return fetch()\n"
         "async def test_ok():\n    body = await _poll()\n    assert body['status'] == 'ok'\n"
         "def test_ok_local_ret():\n    body = _poll_local()\n    assert body['status'] == 'ok'\n"
         "def test_bad_local_rhs_diff():\n    body = _poll_local_rhs_diff()\n    assert body['status'] == 'ok'\n"
@@ -300,15 +292,7 @@ def test_helper_poll_kw_and_anti_bypass() -> None:
         "async def test_bad_walrus():\n    body = await _poll()\n    assert body['status'] == 'ok'\n"
         "async def test_bad_drop_await():\n    body = await _poll()\n    assert body['status'] == 'ok'\n"
         "async def test_bad_shadow(_poll):\n    body = await _poll()\n    assert body['status'] == 'ok'\n"
-        "def test_bad_ret_kw():\n    body = _ret_kw()\n    assert body['status'] == 'ok'\n"
-        "def test_bad_mut_in_if():\n    body = _mut_in_if()\n    assert body['status'] == 'ok'\n"
-        "def test_bad_mut_out():\n    body = _mut_out()\n    assert body['status'] == 'ok'\n"
-        "def test_bad_diff_ret():\n    body = _diff_ret()\n    assert body['status'] == 'ok'\n"
-        "def test_bad_leak_body():\n    body = _leak_body()\n    assert body['status'] == 'ok'\n"
-        "def test_bad_alias_mut():\n    body = _alias_mut()\n    assert body['status'] == 'ok'\n"
-        "def test_bad_def():\n    body = _bad_def()\n    assert body['status'] == 'ok'\n"
-        "def test_bad_dup():\n    body = _dup()\n    assert body['status'] == 'ok'\n"
-        "def test_bad_external():\n    body = ext_poll()\n    assert body['status'] == 'ok'\n"
+        "def test_bad_ret_kw():\n    body = _ret_kw()\n    assert body['status'] == 'ok'\ndef test_bad_mut_in_if():\n    body = _mut_in_if()\n    assert body['status'] == 'ok'\ndef test_bad_mut_out():\n    body = _mut_out()\n    assert body['status'] == 'ok'\ndef test_bad_diff_ret():\n    body = _diff_ret()\n    assert body['status'] == 'ok'\ndef test_bad_leak_body():\n    body = _leak_body()\n    assert body['status'] == 'ok'\ndef test_bad_alias_mut():\n    body = _alias_mut()\n    assert body['status'] == 'ok'\ndef test_bad_def():\n    body = _bad_def()\n    assert body['status'] == 'ok'\ndef test_bad_dup():\n    body = _dup()\n    assert body['status'] == 'ok'\ndef test_bad_external():\n    body = ext_poll()\n    assert body['status'] == 'ok'\n"
     )
     new = (
         "async def _poll(wait_for=None):\n    while True:\n        body = await fetch()\n        if wait_for is None or wait_for(body):\n            return body\n"
@@ -347,14 +331,7 @@ def test_helper_poll_kw_and_anti_bypass() -> None:
         "def test_bad_external():\n    body = ext_poll(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
     )
     findings = scan_python_tampering("tests/test_poll.py", old, new)
-    assert {f.symbol for f in findings} == {
-        "test_bad_assert", "test_bad_non_lambda", "test_bad_impure_lambda",
-        "test_bad_walrus", "test_bad_drop_await", "test_bad_shadow",
-        "test_bad_ret_kw", "test_bad_mut_in_if", "test_bad_mut_out",
-        "test_bad_diff_ret", "test_bad_leak_body", "test_bad_alias_mut", "test_bad_def",
-        "test_bad_dup", "test_bad_external",
-        "test_bad_local_rhs_diff", "test_bad_local_mut_new", "test_bad_local_mut_old",
-    }
+    assert {f.symbol for f in findings} == {"test_bad_assert", "test_bad_non_lambda", "test_bad_impure_lambda", "test_bad_walrus", "test_bad_drop_await", "test_bad_shadow", "test_bad_ret_kw", "test_bad_mut_in_if", "test_bad_mut_out", "test_bad_diff_ret", "test_bad_leak_body", "test_bad_alias_mut", "test_bad_def", "test_bad_dup", "test_bad_external", "test_bad_local_rhs_diff", "test_bad_local_mut_new", "test_bad_local_mut_old"}
     assert all(f.rule_id in {RuleId.ASSERTION_DELETED, RuleId.ASSERTION_WEAKENED} for f in findings)
 @pytest.mark.parametrize("kind,extra,want_flag", [("h", "if USE_EXT:\n    _poll = external_poll\n", True), ("h", "try:\n    from external import poll as _poll\nexcept ImportError:\n    pass\n", True), ("h", "if USE_EXT:\n    def _poll(wait_for=None):\n        return other()\n", True), ("h", "try:\n    from external import *\nexcept ImportError:\n    pass\n", True), ("h", "del _poll\n", True), ("h", "if USE_EXT:\n    unrelated = 1\n", False), ("p", "try:\n    from custom_cm import patch\nexcept ImportError:\n    pass\n", True), ("p", "if USE_CUSTOM:\n    patch = custom_patch\n", True), ("p", "try:\n    import fake_mock as mock\nexcept ImportError:\n    pass\n", True), ("p", "if USE_CUSTOM:\n    mock.patch = custom_patch\n", True), ("p", "if USE_CUSTOM:\n    from custom_cm import *\n", True), ("p", "del patch\n", True), ("p", "if USE_CUSTOM:\n    unrelated = 1\n", False)])
 def test_mod_rebinds_fail_closed(kind: str, extra: str, want_flag: bool) -> None:
@@ -371,5 +348,10 @@ def test_poll_helper_implicit_fallthrough_fails_closed(old_body: str, want_flag:
     old = f"def _poll(flag=False):\n{old_body}def test_p():\n    body = _poll()\n    assert body['status'] == 'ok'\n"
     new = "def _poll(flag=False, wait_for=None):\n    while True:\n        body = fetch()\n        if wait_for is None or wait_for(body):\n            return body\ndef test_p():\n    body = _poll(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
     assert [f.rule_id for f in scan_python_tampering("tests/test_ft.py", old, new)] == ([RuleId.ASSERTION_DELETED] if want_flag else [])
+@pytest.mark.parametrize("new_body,want_flag", [("    while True:\n        body = fetch()\n        if wait_for is None or wait_for(body):\n            break\n        return body\n", True), ("    while True:\n        body = fetch()\n        if wait_for is None or wait_for(body):\n            return None\n        return body\n", True), ("    while True:\n        body = fetch()\n        if wait_for is None or wait_for(body):\n            return body\n", False), ("    while True:\n        body = fetch()\n        if wait_for is None or wait_for(body):\n            break\n", True), ("    while True:\n        body = fetch()\n        for _ in (1,):\n            pass\n        else:\n            if wait_for is None or wait_for(body):\n                break\n        return body\n", True), ("    while True:\n        body = fetch()\n        for _ in (1,):\n            break\n        if wait_for is None or wait_for(body):\n            return body\n", False), ("    while True:\n        body = fetch()\n        if wait_for is None or wait_for(body):\n            break\n    return body\n", False), ("    while flag:\n        body = fetch()\n        if wait_for is None or wait_for(body):\n            return body\n", True), ("    body = fetch()\n    while flag:\n        if wait_for is None or wait_for(body):\n            return body\n    return body\n", False), ("    for _ in (1,):\n        body = fetch()\n        if wait_for is None or wait_for(body):\n            return body\n", True), ("    while True:\n        body = fetch()\n        if wait_for is None or wait_for(body):\n            return body\n        if flag:\n            break\n", True), ("    while flag:\n        body = fetch()\n        if wait_for is None or wait_for(body):\n            return body\n    else:\n        return fetch()\n", False), ("    while flag:\n        body = fetch()\n        if wait_for is None or wait_for(body):\n            break\n    else:\n        return fetch()\n", True), ("    with cm():\n        while True:\n            body = fetch()\n            if wait_for is None or wait_for(body):\n                return body\n            raise TimeoutError()\n", True), ("    with cm():\n        while True:\n            body = fetch()\n            if wait_for is None or wait_for(body):\n                return body\n", False), ("    while False:\n        return fetch()\n", True), ("    while True:\n        try:\n            body = fetch()\n            if wait_for is None or wait_for(body):\n                return body\n        finally:\n            break\n", True)])
+def test_poll_helper_new_fallthrough_fails_closed(new_body: str, want_flag: bool) -> None:
+    old = "def _poll(flag=False):\n    return fetch()\ndef test_p():\n    body = _poll()\n    assert body['status'] == 'ok'\n"
+    new = f"def _poll(flag=False, wait_for=None):\n{new_body}def test_p():\n    body = _poll(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
+    assert [f.rule_id for f in scan_python_tampering("tests/test_nft.py", old, new)] == ([RuleId.ASSERTION_DELETED] if want_flag else [])
 def test_parse_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"): scan_python_tampering("tests/bad.py", "", "def test_x(:\n")

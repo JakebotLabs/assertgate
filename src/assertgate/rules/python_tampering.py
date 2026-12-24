@@ -319,16 +319,24 @@ def _scope_ret_info(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[Counter
         for ch in ast.iter_child_nodes(node): walk(ch)
     for st in fn.body: walk(st)
     return cnt, vals, blocked, rets
+def _has_exit(stmts: list[ast.stmt], raise_escapes: bool = False) -> bool:
+    def rec(n: ast.AST, in_loop: bool) -> bool:
+        if (isinstance(n, ast.Break) and not in_loop) or (raise_escapes and isinstance(n, ast.Raise)): return True
+        if isinstance(n, (*_FN, ast.ClassDef, ast.Lambda)): return False
+        if isinstance(n, (ast.For, ast.AsyncFor, ast.While)): return any(rec(x, True) for x in n.body) or any(rec(x, in_loop) for x in n.orelse)
+        return any(rec(ch, in_loop) for ch in ast.iter_child_nodes(n))
+    return any(rec(s, False) for s in stmts)
 def _no_fallthrough(stmts: list[ast.stmt], allow_raise: bool = True) -> bool:
     for s in stmts:
         if isinstance(s, ast.Return) or (allow_raise and isinstance(s, ast.Raise)): return True
         if isinstance(s, ast.If) and s.orelse and _no_fallthrough(s.body, allow_raise) and _no_fallthrough(s.orelse, allow_raise): return True
         if isinstance(s, (ast.With, ast.AsyncWith)) and _no_fallthrough(s.body, False): return True
+        if isinstance(s, (ast.For, ast.AsyncFor, ast.While)) and not _has_exit(s.body, not allow_raise) and ((isinstance(s, ast.While) and (cv := _const_val(s.test))[0] and bool(cv[1])) or _no_fallthrough(s.orelse, allow_raise)): return True
         if isinstance(s, (ast.Try, ast.TryStar)) and (_no_fallthrough(s.finalbody, allow_raise) or (all(_no_fallthrough(h.body, allow_raise) for h in s.handlers) and (_no_fallthrough(s.body, allow_raise) or (bool(s.orelse) and _no_fallthrough(s.orelse, allow_raise))))): return True
     return False
 def _is_pure_poll_guard(oh: ast.FunctionDef | ast.AsyncFunctionDef, nh: ast.FunctionDef | ast.AsyncFunctionDef, kw_names: set[str]) -> bool:
     ocnt, ovals, oblocked, o_rets = _scope_ret_info(oh); store_cnt, assign_val, nblocked, n_rets = _scope_ret_info(nh)
-    if not o_rets or not n_rets or not _no_fallthrough(oh.body): return False
+    if not o_rets or not n_rets or not _no_fallthrough(oh.body) or not _no_fallthrough(nh.body): return False
     o_ret_ids = {id(r.value) for r in o_rets if r.value is not None}
     o_bad = {n.id for n in ast.walk(ast.Module(body=oh.body, type_ignores=[])) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and id(n) not in o_ret_ids}
     pure_bind = lambda nm, av: not any(isinstance(n, _IMPURE_BIND_NODES) or (isinstance(n, ast.Name) and n.id == nm) for n in ast.walk(av))
