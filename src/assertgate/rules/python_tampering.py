@@ -152,7 +152,7 @@ def _single_assign_info(fn: ast.FunctionDef | ast.AsyncFunctionDef, mod_a: dict[
     sh |= counts.keys(); taint: set[str] = set(); edges: dict[str, set[tuple[str, int]]] = {}; seen: set[tuple[str, int]] = set(); q: list[tuple[str, int]] = []
     add_t = lambda nm, d: (seen.add((nm, d)), taint.add(nm), q.append((nm, d))) if (nm, d) not in seen else None
     for n in ast.walk(fn):
-        if (isinstance(n, ast.AugAssign) and (recv := n.target if isinstance(n.target, ast.Name) else (n.target.value if isinstance(n.target, (ast.Attribute, ast.Subscript)) else None)) is not None) or (((isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del))) or (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _MUT_PY_METHODS)) and (recv := n.func.value if isinstance(n, ast.Call) else n.value) is not None):
+        if (isinstance(n, ast.AugAssign) and (recv := n.target if isinstance(n.target, (ast.Name, ast.Attribute, ast.Subscript)) else None) is not None) or (((isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del))) or (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _MUT_PY_METHODS)) and (recv := n.func.value if isinstance(n, ast.Call) else n.value) is not None):
             if (rn := _root_name(recv, imp_a, sh)) is not None: add_t(rn, 1 if isinstance(recv, ast.Name) else 2)
         elif isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None: [_add_alias(edges, t, n.value, imp_a, sh) for t in (n.targets if isinstance(n, ast.Assign) else (n.target,))]
         elif isinstance(n, (ast.For, ast.AsyncFor)): _add_alias(edges, n.target, n.iter, imp_a, sh, force=2)
