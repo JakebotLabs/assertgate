@@ -1,15 +1,32 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77", "packaging>=24.2"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "assertgate"
-version = "0.1.0"
+version = "1.0.0"
 description = "Deterministic PR check that flags deleted, skipped, weakened, or mocked-out tests."
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = []
+keywords = ["testing", "ci", "github-actions", "ast", "diff", "verification"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+Homepage = "https://github.com/JakebotLabs/assertgate"
+Repository = "https://github.com/JakebotLabs/assertgate"
+Issues = "https://github.com/JakebotLabs/assertgate/issues"
 
 [project.scripts]
 assertgate = "assertgate.cli:main"

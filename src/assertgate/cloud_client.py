@@ -6,6 +6,7 @@ import hashlib, http.client, json, math, re, urllib.error, urllib.parse, urllib.
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from assertgate import __version__
 from assertgate.models import CloudPolicyBundle
 from assertgate.rules.policy_rules import parse_policy_bundle
 
@@ -106,7 +107,7 @@ def build_receipt_payload(repo: str, pr_number: int, head_sha: str, status: str,
 
 
 def _request_json(method: str, url: str, api_key: str, body: bytes | None, timeout: float, max_bytes: int, ok_statuses: frozenset[int]) -> dict[str, object]:
-    headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json", "User-Agent": "assertgate/0.1.0", "Connection": "close"}
+    headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json", "User-Agent": f"assertgate/{__version__}", "Connection": "close"}
     if body is not None: headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:

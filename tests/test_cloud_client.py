@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from assertgate import __version__
 from assertgate.cloud_client import CloudClientError, build_receipt_payload, fetch_holdout_policy, hash_repo, post_signed_receipt
 from assertgate.models import CloudPolicyBundle
 
@@ -30,17 +31,19 @@ def _send(handler: BaseHTTPRequestHandler, status: int, body: bytes = b"", locat
 
 
 def test_fetch_policy_and_receipt_roundtrip() -> None:
-    seen, pinned_hash = [], "f" * 64
+    seen, user_agents, pinned_hash = [], [], "f" * 64
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             seen.append({"method": "GET", "path": self.path, "auth": self.headers.get("Authorization")})
+            user_agents.append(self.headers.get("User-Agent"))
             policy = {"locked_paths": ["security/"], "max_added_lines": 250, "required_test_pairings": {"src/*.py": ["tests/test_*.py"]}, "pinned_test_hashes": {"tests/test_auth.py": pinned_hash}, "denied_patterns": [r"skip\("]}
             _send(self, 200, json.dumps({"org_id": "org_1", "repo": "acme/web", "policy": policy}).encode("utf-8"))
 
         def do_POST(self) -> None:
             payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8"))
             seen.append({"method": "POST", "path": self.path, "auth": self.headers.get("Authorization"), "payload": payload})
+            user_agents.append(self.headers.get("User-Agent"))
             _send(self, 201, json.dumps({"id": "rcpt_1", "org_id": "org_1", "status": payload["status"], "pr_number": payload["pr_number"], "head_sha": payload["head_sha"]}).encode("utf-8"))
 
         def log_message(self, format: str, *args: object) -> None: pass
@@ -57,6 +60,7 @@ def test_fetch_policy_and_receipt_roundtrip() -> None:
 
     assert seen[0] == {"method": "GET", "path": "/v1/policy/bundle?repo=acme%2Fweb", "auth": f"Bearer {API_KEY}"}
     assert seen[1] == {"method": "POST", "path": "/v1/receipts", "auth": f"Bearer {API_KEY}", "payload": receipt}
+    assert user_agents == [f"assertgate/{__version__}", f"assertgate/{__version__}"]
 
 
 def test_fail_mode_open_vs_closed_on_outage_timeout_and_refused() -> None:

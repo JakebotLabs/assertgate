@@ -6,6 +6,8 @@ import http.client, json, math, re, urllib.error, urllib.parse, urllib.request
 from dataclasses import dataclass
 from enum import Enum
 
+from assertgate import __version__
+
 DEFAULT_TIMEOUT_SECONDS, MAX_RESPONSE_BYTES = 30.0, 262_144
 MAX_TITLE_CHARS, MAX_BODY_CHARS, MAX_DIFF_CHARS, MAX_CLAIMS = 500, 12_000, 60_000, 100
 _CTRL_RE, _WS_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]"), re.compile(r"[\s\x00-\x1f\x7f]")
@@ -143,7 +145,7 @@ def run_claim_vs_diff_critic(pr_title: str, pr_body: str, diff_text: str, endpoi
     diff_part, diff_cut = _truncate(diff_text, MAX_DIFF_CHARS)
     user_payload = {"pr_title": title_text, "pr_title_truncated": title_cut, "pr_body": body_text, "pr_body_truncated": body_cut, "diff_truncated": diff_cut, "diff_text": diff_part}
     body = json.dumps({"model": clean_model, "temperature": 0, "response_format": {"type": "json_object"}, "messages": [{"role": "system", "content": _SYSTEM_PROMPT}, {"role": "user", "content": json.dumps(user_payload)}]}, separators=(",", ":")).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "assertgate/0.1.0", "Connection": "close"}, method="POST")
+    req = urllib.request.Request(url, data=body, headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": f"assertgate/{__version__}", "Connection": "close"}, method="POST")
     try:
         with _OPENER.open(req, timeout=timeout) as resp: status, raw = int(resp.getcode()), resp.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
