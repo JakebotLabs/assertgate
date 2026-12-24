@@ -1,7 +1,9 @@
 """Integration tests for assertgate.cli using real temporary git repositories."""
 from __future__ import annotations
-import json, os, subprocess, sys
+import json, os, subprocess, sys, tomllib
 from pathlib import Path
+import pytest
+from assertgate import __version__
 from assertgate.cli import format_report, main, run_scan
 from assertgate.models import RuleId
 from assertgate.rules import compute_test_ast_hash
@@ -33,7 +35,7 @@ def test_cli_flags_python_ts_ci_and_formats(tmp_path: Path, capsys) -> None:
     assert {RuleId.MOCK_ONLY_THEATER.value, RuleId.ASSERTION_DELETED.value, RuleId.SRC_TEST_BACKDOOR.value, RuleId.SKIP_ADDED.value, RuleId.CI_FORCE_GREEN.value} <= {i["rule_id"] for i in payload["findings"]} and payload["errors"] == []
     assert main(["--repo-dir", str(tmp_path), "--base", base, "--head", head, "--format", "sarif", "--fail-on", "none"]) == 0
     sarif = json.loads(capsys.readouterr().out)
-    assert sarif["version"] == "2.1.0" and len(sarif["runs"][0]["results"]) == len(payload["findings"])
+    assert sarif["version"] == "2.1.0" and sarif["runs"][0]["tool"]["driver"]["version"] == __version__ and len(sarif["runs"][0]["results"]) == len(payload["findings"])
     assert sarif["runs"][0]["invocations"] == [{"executionSuccessful": True}] and "notifications" not in sarif["runs"][0]["tool"]["driver"]
     assert main(["--repo-dir", str(tmp_path), "--base", base, "--head", head, "--format", "check"]) == 1
     assert "::error title=" in (check_out := capsys.readouterr().out) and "file=tests/test_app.py" in check_out
@@ -81,3 +83,12 @@ def test_cli_diff_file_syntax_error_and_ref_validation(tmp_path: Path, capsys) -
     assert "invalid git ref" in capsys.readouterr().err
     proc = subprocess.run([sys.executable, "-m", "assertgate", "--diff-file", str(diff_path), "--format", "json"], cwd=str(tmp_path), env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}, capture_output=True, text=True, check=False)
     assert proc.returncode == 1 and json.loads(proc.stdout)["findings"][0]["rule_id"] == RuleId.HOLLOW_ASSERTION.value
+
+def test_cli_version_matches_package_metadata(capsys) -> None:
+    pyproject = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text("utf-8"))
+    assert __version__ == "1.0.0" and pyproject["project"]["version"] == __version__
+    with pytest.raises(SystemExit) as exc:
+        main(["--version"])
+    assert exc.value.code == 0 and capsys.readouterr().out.strip() == f"assertgate {__version__}"
+    proc = subprocess.run([sys.executable, "-m", "assertgate", "--version"], env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0 and proc.stdout.strip() == f"assertgate {__version__}"

@@ -209,6 +209,7 @@ def _should_fail(report: ScanReport, fail_on: str) -> bool:
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint returning 0 (clean/report-only) or 1 (flagged/error)."""
     ap = argparse.ArgumentParser(prog="assertgate", description="Deterministic PR check that flags deleted, skipped, weakened, or mocked-out tests.")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     ap.add_argument("--base", help="Base git ref (e.g. origin/main or commit SHA).")
     ap.add_argument("--head", help="Head git ref (e.g. HEAD or commit SHA).")
     ap.add_argument("--diff-file", help="Path to unified diff file (overrides git diff).")

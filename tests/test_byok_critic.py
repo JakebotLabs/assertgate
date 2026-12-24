@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from assertgate import __version__
 from assertgate.critic import ClaimResult, ClaimStatus, CriticError, CriticVerdict, parse_critic_verdict, run_claim_vs_diff_critic
 
 API_KEY = "sk-test-" + ("x" * 24)
@@ -40,7 +41,7 @@ def test_openai_style_and_fenced_json_verdict_roundtrip() -> None:
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-            captured.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": json.loads(raw.decode("utf-8"))})
+            captured.append({"path": self.path, "auth": self.headers.get("Authorization"), "ua": self.headers.get("User-Agent"), "body": json.loads(raw.decode("utf-8"))})
             content = "```json\n" + json.dumps(verdict_json) + "\n```"
             _send(self, 200, json.dumps({"id": "resp_1", "choices": [{"message": {"content": content}}]}).encode("utf-8"))
         def log_message(self, format: str, *args: object) -> None: pass
@@ -49,7 +50,7 @@ def test_openai_style_and_fenced_json_verdict_roundtrip() -> None:
     try: verdict = run_claim_vs_diff_critic("Update x", "Adds retry logic and keeps x equal to 1", SAMPLE_DIFF, url, API_KEY, "gpt-test")
     finally: server.shutdown(); server.server_close(); thread.join(timeout=2)
 
-    assert captured[0]["path"] == "/v1/chat/completions" and captured[0]["auth"] == f"Bearer {API_KEY}"
+    assert captured[0]["path"] == "/v1/chat/completions" and captured[0]["auth"] == f"Bearer {API_KEY}" and captured[0]["ua"] == f"assertgate/{__version__}"
     req_body = captured[0]["body"]
     assert isinstance(req_body, dict) and req_body["model"] == "gpt-test" and req_body["temperature"] == 0
     assert verdict.raw_response_id == "resp_1" and verdict.has_issues is True
