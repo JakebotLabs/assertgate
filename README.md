@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: JakebotLabs/assertgate@v1
+      - uses: JakebotLabs/assertgate@main
 ```
 
 `action.yml` is a composite Action that installs and runs `assertgate` on your runner. It auto-detects `github.event.pull_request.base.sha` and `head.sha`, falls back to fetching missing commits from `origin` when `fetch-depth: 0` is omitted, and emits GitHub check annotations plus a step summary table.
