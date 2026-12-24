@@ -337,6 +337,7 @@ def _is_pure_poll_guard(oh: ast.FunctionDef | ast.AsyncFunctionDef, nh: ast.Func
             if v.id in oblocked or v.id in o_bad or ocnt[v.id] != 1 or (av := ovals.get(v.id)) is None or not pure_bind(v.id, av): return False
             old_rets.add(ast.dump(av))
         else: old_rets.add(ast.dump(v))
+    if len(old_rets) != 1: return False
     ret_vars: set[str] = set(); allowed_rv: set[int] = set()
     for r in n_rets:
         if (v := r.value) is None: return False
