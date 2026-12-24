@@ -9,11 +9,8 @@ from benchmarks.corpus import CORPUS
 from benchmarks.run_benchmark import build_500_line_diff, build_git_diff, run_benchmark
 from assertgate.diff_parser import parse_unified_diff
 
-# Real clean-refactor false positives currently emitted by main; tracked to burn down to empty before v1.0.0.
-KNOWN_FP_BASELINE = frozenset({
-    "py_clean_refactor", "py_clean_collab_mock", "py_clean_param_add",
-    "py_clean_helper_assert", "ts_clean_refactor", "ts_clean_async_res",
-})
+# All N=50 clean-refactor false positives have been burned down to zero.
+KNOWN_FP_BASELINE: frozenset[str] = frozenset()
 
 def test_corpus_structure_and_coverage() -> None:
     assert len(CORPUS) == 50 and len({c.case_id for c in CORPUS}) == 50
@@ -43,6 +40,6 @@ def test_benchmark_cli_modes() -> None:
     script = str(REPO_ROOT / "benchmarks" / "run_benchmark.py")
     strict = subprocess.run([sys.executable, script, "--json"], capture_output=True, text=True, check=False, timeout=30)
     data = json.loads(strict.stdout)
-    assert strict.returncode == 1 and data["n"] == 50 and data["fp"] == len(KNOWN_FP_BASELINE) and data["diff_500_changed_lines"] == 500
-    md = subprocess.run([sys.executable, script, "--markdown", "--max-fp-rate", "0.25"], capture_output=True, text=True, check=False, timeout=30)
+    assert strict.returncode == 0 and data["n"] == 50 and data["fp"] == 0 and data["fp_rate"] == 0.0 and data["diff_500_changed_lines"] == 500
+    md = subprocess.run([sys.executable, script, "--markdown"], capture_output=True, text=True, check=False, timeout=30)
     assert md.returncode == 0 and "| Recall |" in md.stdout and "| False-positive rate |" in md.stdout
