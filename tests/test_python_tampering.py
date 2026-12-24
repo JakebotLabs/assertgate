@@ -247,6 +247,8 @@ def test_with_patch_wrapped_assigns_and_anti_bypass() -> None:
         "def test_bad_assert_changed(run_job):\n    res = run_job('a')\n    assert res.ok == True\n"
         "def test_bad_dyn_target(tgt, run_job):\n    res = run_job('a')\n    assert res.ok == True\n"
         "def test_bad_shadow_patch(run_job, fake_cm):\n    res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_import_shadow_patch(run_job):\n    res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_import_alias_shadow_patch(run_job):\n    res = run_job('a')\n    assert res.ok == True\n"
         "def test_bad_kw_sut(run_job):\n    res = run_job('a')\n    assert res.ok == True\n"
     )
     new = (
@@ -264,6 +266,8 @@ def test_with_patch_wrapped_assigns_and_anti_bypass() -> None:
         "def test_bad_assert_changed(run_job):\n    with patch('mod.dep', return_value=1):\n        res = run_job('a')\n    assert res.ok == False\n"
         "def test_bad_dyn_target(tgt, run_job):\n    with patch(tgt, return_value=1):\n        res = run_job('a')\n    assert res.ok == True\n"
         "def test_bad_shadow_patch(run_job, fake_cm):\n    patch = fake_cm\n    with patch('mod.dep', return_value=1):\n        res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_import_shadow_patch(run_job):\n    from custom_cm import patch\n    with patch('mod.dep', return_value=1):\n        res = run_job('a')\n    assert res.ok == True\n"
+        "def test_bad_import_alias_shadow_patch(run_job):\n    import custom_cm as patch\n    with patch('mod.dep', return_value=1):\n        res = run_job('a')\n    assert res.ok == True\n"
         "def test_bad_kw_sut(run_job):\n    with patch(target='mod.run_job', return_value=object()):\n        res = run_job('a')\n    assert res.ok == True\n"
     )
     findings = scan_python_tampering("tests/test_wp.py", old, new)
@@ -271,7 +275,8 @@ def test_with_patch_wrapped_assigns_and_anti_bypass() -> None:
         "test_bad_patch_sut", "test_bad_patch_obj_sut", "test_bad_suppress",
         "test_bad_raises_cm", "test_bad_unknown_cm", "test_bad_if_wrap",
         "test_bad_rhs_changed", "test_bad_assert_changed", "test_bad_dyn_target",
-        "test_bad_shadow_patch", "test_bad_kw_sut",
+        "test_bad_shadow_patch", "test_bad_import_shadow_patch",
+        "test_bad_import_alias_shadow_patch", "test_bad_kw_sut",
     }
     assert all(f.rule_id in {RuleId.ASSERTION_DELETED, RuleId.ASSERTION_WEAKENED} for f in findings)
 def test_helper_poll_kw_and_anti_bypass() -> None:

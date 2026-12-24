@@ -247,8 +247,8 @@ def _with_patch_wrapped_assigns(ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn
     ocnt, obad = _single_assign_info(ofn, old_a); ncnt, nbad = _single_assign_info(nfn, new_a)
     old_top = {t.id: ast.dump(s.value) for s in ofn.body if (t := _single_target_name(s)) is not None and s.value is not None and _unwrap_call(s.value) is not None}
     if not old_top: return set()
-    globs, nonlocs, _ = _fn_scope_info(nfn)
-    shadowed = globs | nonlocs | _fn_args(nfn) | {n.id for n in ast.walk(nfn) if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))}
+    globs, nonlocs, locs = _fn_scope_info(nfn)
+    shadowed = globs | nonlocs | locs | _fn_args(nfn) | {n.id for n in ast.walk(nfn) if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))}
     out: set[str] = set()
     def walk_with(stmts: list[ast.stmt], patched: list[tuple[str, str]]) -> None:
         for s in stmts:
