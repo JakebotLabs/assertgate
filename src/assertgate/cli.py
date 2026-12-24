@@ -16,7 +16,7 @@ from assertgate.rules import (
     scan_ts_src_backdoors, scan_ts_tampering, scan_ts_theater,
 )
 from assertgate.rules.python_ast import _test_line_spans as _py_test_spans
-from assertgate.rules.ts_js_ast import _test_line_spans as _ts_test_spans
+from assertgate.rules.ts_js_ast import _test_line_spans as _ts_test_spans, _ts_mock_context as _ts_mock_ctx
 from assertgate.rules.ts_js_lexer import _SRC_EXT_RE, _TEST_EXT_RE
 
 MAX_FILE_BYTES = 2_000_000
@@ -113,6 +113,10 @@ def _span_of(spans: dict[str, list[tuple[int, int]]], symbol: str, line: int) ->
     hits = [sp for sp in spans.get(symbol, ()) if sp[0] <= line <= sp[1]]
     return hits[0] if len(hits) == 1 else None
 
+def _mapped_span(eq_map: dict[int, int], nsp: tuple[int, int] | None) -> tuple[int, int] | None:
+    if nsp is None or (o_start := eq_map.get(nsp[0])) is None: return None
+    return (o_start, o_start + (nsp[1] - nsp[0])) if all(eq_map.get(ln) == o_start + (ln - nsp[0]) for ln in range(nsp[0], nsp[1] + 1)) else None
+
 def _filter_preexisting_theater(
     df: DiffFile, old_p: str, old_t: str, new_p: str, new_t: str, is_py: bool, same_lang: bool, new_findings: list[Finding],
 ) -> list[Finding]:
@@ -123,8 +127,11 @@ def _filter_preexisting_theater(
         old_th = scan_python_theater(old_p, old_t) if is_py else scan_ts_theater(old_p, old_t)
         old_spans = _py_test_spans(old_t, old_p) if is_py else _ts_test_spans(old_p, old_t)
         new_spans = _py_test_spans(new_t, new_p) if is_py else _ts_test_spans(new_p, new_t)
+        if is_py: old_det_lines, old_mock_spans, new_det_lines, new_mock_spans = set(), {}, set(), {}
+        else: old_det_lines, old_mock_spans = _ts_mock_ctx(old_p, old_t); new_det_lines, new_mock_spans = _ts_mock_ctx(new_p, new_t)
     except (SyntaxError, ValueError):
         return kept
+    all_mocks_unchanged = (not is_py) and all(eq_map.get(ln) is not None for ln in new_det_lines) and {eq_map[ln] for ln in new_det_lines} == old_det_lines
     span_rules = frozenset({RuleId.MOCK_ONLY_THEATER, RuleId.HOLLOW_ASSERTION, RuleId.SUT_MOCKING, RuleId.UNREASONED_ALLOW})
     old_by_span: Counter[tuple[RuleId, str, str, int, int, int]] = Counter()
     old_by_line: Counter[tuple[RuleId, str, str, int]] = Counter()
@@ -139,11 +146,17 @@ def _filter_preexisting_theater(
         if f.rule_id == RuleId.DESTRUCTIVE_UNSHIMMED: out.append(f); continue
         if f.rule_id in span_rules and f.symbol and f.symbol != "<module>":
             nsp = _span_of(new_spans, f.symbol, f.line)
-            o_start = eq_map.get(nsp[0]) if nsp is not None else None
-            if nsp is not None and o_start is not None and all(eq_map.get(ln) == o_start + (ln - nsp[0]) for ln in range(nsp[0], nsp[1] + 1)):
-                key = (f.rule_id, f.symbol, f.message, o_start, o_start + (nsp[1] - nsp[0]), f.line - nsp[0])
+            if nsp is not None and (osp := _mapped_span(eq_map, nsp)) is not None:
+                key = (f.rule_id, f.symbol, f.message, osp[0], osp[1], f.line - nsp[0])
                 if old_by_span[key] > 0: old_by_span[key] -= 1; continue
-        elif f.rule_id in (RuleId.SUT_MOCKING, RuleId.UNREASONED_ALLOW) and (oln := eq_map.get(f.line)) is not None:
+        elif f.rule_id == RuleId.SUT_MOCKING and f.symbol == "<module>" and not is_py and (oln := eq_map.get(f.line)) is not None:
+            if f.message.startswith("all local imports mocked "): unchanged = all_mocks_unchanged
+            elif f.message.startswith("mocks test target "):
+                nsp_list, osp_list = new_mock_spans.get(f.line, ()), old_mock_spans.get(oln, ())
+                unchanged = bool(nsp_list and osp_list) and _mapped_span(eq_map, (min(s for s, _ in nsp_list), max(e for _, e in nsp_list))) == (min(s for s, _ in osp_list), max(e for _, e in osp_list))
+            else: unchanged = False
+            if unchanged and old_by_line[(f.rule_id, f.symbol, f.message, oln)] > 0: old_by_line[(f.rule_id, f.symbol, f.message, oln)] -= 1; continue
+        elif f.rule_id == RuleId.UNREASONED_ALLOW and (oln := eq_map.get(f.line)) is not None:
             lkey = (f.rule_id, f.symbol, f.message, oln)
             if old_by_line[lkey] > 0: old_by_line[lkey] -= 1; continue
         out.append(f)

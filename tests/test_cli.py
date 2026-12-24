@@ -161,3 +161,15 @@ def test_diff_aware_theater_keeps_modified_copied_unparseable_and_destructive(tm
     ts_sut_old = "import { a } from './a';\nimport { b } from './b';\nvi.mock('./a');\n"
     ts_sut_new = "import { a } from './a';\nvi.mock('./a');\n"
     assert [f.rule_id for f in run_scan(_git_diff_pair(tmp_path / "sut", "tests/x.test.ts", ts_sut_old, ts_sut_new), base_sources={"tests/x.test.ts": ts_sut_old}, head_sources={"tests/x.test.ts": ts_sut_new}).findings] == [RuleId.SUT_MOCKING]
+    ts_swap_old = "import { a } from './a';\nimport { b } from './b';\nvi.mock('./b');\nvi.mock('./a');\n"
+    ts_swap_new = "import { a } from './a';\nimport { c } from './c';\nvi.mock('./c');\nvi.mock('./a');\n"
+    swap_rep = run_scan(_git_diff_pair(tmp_path / "swap", "tests/worker.test.ts", ts_swap_old, ts_swap_new), base_sources={"tests/worker.test.ts": ts_swap_old}, head_sources={"tests/worker.test.ts": ts_swap_new})
+    assert swap_rep.errors == [] and [f.rule_id for f in swap_rep.findings] == [RuleId.SUT_MOCKING]
+    ts_sut_ml_old = "vi.mock(\n  './worker',\n  () => ({ a: 1 }),\n);\n"
+    ts_sut_ml_new = "vi.mock(\n  './worker',\n  () => ({ a: 2 }),\n);\n"
+    ml_rep = run_scan(_git_diff_pair(tmp_path / "sutml", "tests/worker.test.ts", ts_sut_ml_old, ts_sut_ml_new), base_sources={"tests/worker.test.ts": ts_sut_ml_old}, head_sources={"tests/worker.test.ts": ts_sut_ml_new})
+    assert ml_rep.errors == [] and [f.rule_id for f in ml_rep.findings] == [RuleId.SUT_MOCKING]
+    ts_keep_old = "import { a } from './a';\nimport { b } from './b';\nvi.mock('./b');\nvi.mock('./a');\nit('ok', () => { expect(a(1)).toBe(2); });\n"
+    ts_keep_new = "// note\n" + ts_keep_old.replace("expect(a(1)).toBe(2);", "expect(a(1)).toBe(2);\n  expect(a(2)).toBe(4);")
+    keep_rep = run_scan(_git_diff_pair(tmp_path / "sutok", "tests/worker.test.ts", ts_keep_old, ts_keep_new), base_sources={"tests/worker.test.ts": ts_keep_old}, head_sources={"tests/worker.test.ts": ts_keep_new})
+    assert keep_rep.errors == [] and keep_rep.findings == []
