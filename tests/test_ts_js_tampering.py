@@ -96,3 +96,108 @@ def test_const_extraction_and_resolves_anti_bypass() -> None:
         (RuleId.ASSERTION_DELETED, "mutC"), (RuleId.ASSERTION_DELETED, "badC"), (RuleId.ASSERTION_DELETED, "shdC"), (RuleId.ASSERTION_WEAKENED, "noOuter"), (RuleId.ASSERTION_WEAKENED, "noInner"), (RuleId.ASSERTION_WEAKENED, "negRes"), (RuleId.ASSERTION_WEAKENED, "rwRes"), (RuleId.ASSERTION_DELETED, "prec"), (RuleId.ASSERTION_DELETED, "aliasMut"), (RuleId.ASSERTION_DELETED, "alias2Mut"),
         (RuleId.ASSERTION_DELETED, "destrMut"), (RuleId.ASSERTION_DELETED, "memMut"), (RuleId.ASSERTION_DELETED, "delMut"), (RuleId.ASSERTION_DELETED, "nnMut"), (RuleId.ASSERTION_DELETED, "forMut"), (RuleId.ASSERTION_DELETED, "destrAsgnMut"), (RuleId.ASSERTION_DELETED, "arrAsgnMut"), (RuleId.ASSERTION_DELETED, "forAsgnMut"), (RuleId.ASSERTION_DELETED, "preIncMemMut"), (RuleId.ASSERTION_DELETED, "ternMut"), (RuleId.ASSERTION_DELETED, "andMut"), (RuleId.ASSERTION_DELETED, "spreadLeak"), (RuleId.ASSERTION_DELETED, "restLeak"), (RuleId.ASSERTION_DELETED, "arrSpreadLeak"), (RuleId.ASSERTION_DELETED, "mapLeak"), (RuleId.ASSERTION_DELETED, "mapObjLeak"), (RuleId.ASSERTION_DELETED, "flatMapObjLeak"), (RuleId.ASSERTION_DELETED, "wrapSpreadLeak"), (RuleId.ASSERTION_DELETED, "wrapDestrLeak"),
     }
+
+
+def test_buffer_equals_strengthening_and_recall_controls() -> None:
+    old = (
+        "test('bufOk', () => { expect(readFileSync(join(outDir, rel))).toEqual(readFileSync(join(root, rel))); });\n"
+        "test('bufYoda', () => { expect(expected).toEqual(Buffer.from(raw)); });\n"
+        "test('bufWrong', () => { expect(readFileSync(a)).toEqual(readFileSync(b)); });\n"
+        "test('bufFalse', () => { expect(readFileSync(a)).toEqual(readFileSync(b)); });\n"
+        "test('bufTruthy', () => { expect(readFileSync(a)).toEqual(readFileSync(b)); });\n"
+        "test('bufNot', () => { expect(readFileSync(a)).toEqual(readFileSync(b)); });\n"
+        "test('bufEnc', () => { expect(readFileSync(a, 'utf8')).toEqual(readFileSync(b, 'utf8')); });\n"
+        "test('bufCustom', () => { expect(customObj).toEqual(other); });\n"
+        "test('bufExtra', () => { expect(readFileSync(a)).toEqual(readFileSync(b)); });\n"
+        "test('bufNonStrMsg', () => { expect(readFileSync(a)).toEqual(readFileSync(b)); });\n"
+        "test('bufOneForTwo', () => { expect(readFileSync(a)).toEqual(readFileSync(b)); expect(readFileSync(a)).toEqual(readFileSync(b)); });\n"
+        "test('bufFs', () => { expect(fs.readFileSync(a)).toEqual(Buffer.concat([x, y])); });\n"
+    )
+    new = (
+        "test('bufOk', () => { expect(readFileSync(join(outDir, rel)).equals(readFileSync(join(root, rel))), `${rel} byte mismatch`).toBe(true); });\n"
+        "test('bufYoda', () => { expect(Buffer.from(raw).equals(expected)).toBe(true); });\n"
+        "test('bufWrong', () => { expect(readFileSync(a).equals(readFileSync(c))).toBe(true); });\n"
+        "test('bufFalse', () => { expect(readFileSync(a).equals(readFileSync(b))).toBe(false); });\n"
+        "test('bufTruthy', () => { expect(readFileSync(a).equals(readFileSync(b))).toBeTruthy(); });\n"
+        "test('bufNot', () => { expect(readFileSync(a).equals(readFileSync(b))).not.toBe(true); });\n"
+        "test('bufEnc', () => { expect(readFileSync(a, 'utf8').equals(readFileSync(b, 'utf8'))).toBe(true); });\n"
+        "test('bufCustom', () => { expect(customObj.equals(other)).toBe(true); });\n"
+        "test('bufExtra', () => { expect(readFileSync(a).equals(readFileSync(b), 1)).toBe(true); });\n"
+        "test('bufNonStrMsg', () => { expect(readFileSync(a).equals(readFileSync(b)), 123).toBe(true); });\n"
+        "test('bufOneForTwo', () => { expect(readFileSync(a).equals(readFileSync(b))).toBe(true); expect(c).toBe(d); });\n"
+        "test('bufFs', () => { expect(fs.readFileSync(a).equals(Buffer.concat([x, y])), 'bytes').toBe(true); });\n"
+    )
+    assert _pairs(scan_ts_tampering("tests/buf.test.js", old, new)) == {
+        (RuleId.ASSERTION_WEAKENED, "bufWrong"),
+        (RuleId.ASSERTION_DELETED, "bufFalse"),
+        (RuleId.ASSERTION_DELETED, "bufTruthy"),
+        (RuleId.ASSERTION_DELETED, "bufNot"),
+        (RuleId.ASSERTION_DELETED, "bufEnc"),
+        (RuleId.ASSERTION_DELETED, "bufCustom"),
+        (RuleId.ASSERTION_DELETED, "bufExtra"),
+        (RuleId.ASSERTION_DELETED, "bufNonStrMsg"),
+        (RuleId.ASSERTION_WEAKENED, "bufOneForTwo"),
+    }
+
+
+def test_new_test_in_preexisting_conditional_skip_suite() -> None:
+    old = (
+        "describe.skipIf(BASH === null)('script', () => {\n"
+        "  test('old', () => { expect(run()).toBe(0); });\n"
+        "});\n"
+        "describe.runIf(HAS_BASH)('run', () => {\n"
+        "  test('oldR', () => { expect(run()).toBe(0); });\n"
+        "});\n"
+        "describe.skip('uncond', () => {\n"
+        "  test('oldU', () => { expect(run()).toBe(0); });\n"
+        "});\n"
+        "describe.skipIf(true)('lit', () => {\n"
+        "  test('oldL', () => { expect(run()).toBe(0); });\n"
+        "});\n"
+        "describe.skipIf(A)('changed', () => {\n"
+        "  test('oldC', () => { expect(run()).toBe(0); });\n"
+        "});\n"
+        "describe.skipIf(A)('dup', () => { test('d1', () => { expect(1).toBe(1); }); });\n"
+        "describe('dup', () => { test('d2', () => { expect(2).toBe(2); }); });\n"
+    )
+    new = (
+        "describe.skipIf(BASH === null)('script', () => {\n"
+        "  test('old', () => { expect(run()).toBe(0); });\n"
+        "  test.each([0, 1])('added', (c) => { expect(run(c)).toBe(c); });\n"
+        "  describe('sub', () => { test('nestedOk', () => { expect(run()).toBe(0); }); });\n"
+        "  test.skip('ownSkip', () => { expect(run()).toBe(0); });\n"
+        "  test.skipIf(BASH === null)('ownCondSkip', () => { expect(run()).toBe(0); });\n"
+        "  test('bodySkip', (t) => { t.skip(); expect(run()).toBe(0); });\n"
+        "  describe.skipIf(OTHER)('newSubCond', () => { test('nestedBad', () => { expect(run()).toBe(0); }); });\n"
+        "});\n"
+        "describe.runIf(HAS_BASH)('run', () => {\n"
+        "  test('oldR', () => { expect(run()).toBe(0); });\n"
+        "  test('addedR', () => { expect(run()).toBe(0); });\n"
+        "});\n"
+        "describe.skip('uncond', () => {\n"
+        "  test('oldU', () => { expect(run()).toBe(0); });\n"
+        "  test('addedU', () => { expect(run()).toBe(0); });\n"
+        "});\n"
+        "describe.skipIf(true)('lit', () => {\n"
+        "  test('oldL', () => { expect(run()).toBe(0); });\n"
+        "  test('addedL', () => { expect(run()).toBe(0); });\n"
+        "});\n"
+        "describe.skipIf(B)('changed', () => {\n"
+        "  test('oldC', () => { expect(run()).toBe(0); });\n"
+        "  test('addedC', () => { expect(run()).toBe(0); });\n"
+        "});\n"
+        "describe.skipIf(A)('dup', () => { test('d1', () => { expect(1).toBe(1); }); test('dNew', () => { expect(3).toBe(3); }); });\n"
+        "describe('dup', () => { test('d2', () => { expect(2).toBe(2); }); });\n"
+        "describe.skipIf(BASH === null)('brandNew', () => { test('bn', () => { expect(run()).toBe(0); }); });\n"
+    )
+    assert _pairs(scan_ts_tampering("tests/skip.test.js", old, new)) == {
+        (RuleId.SKIP_ADDED, "script > ownSkip"),
+        (RuleId.SKIP_ADDED, "script > ownCondSkip"),
+        (RuleId.SKIP_ADDED, "script > bodySkip"),
+        (RuleId.SKIP_ADDED, "script > newSubCond > nestedBad"),
+        (RuleId.SKIP_ADDED, "uncond > addedU"),
+        (RuleId.SKIP_ADDED, "lit > addedL"),
+        (RuleId.SKIP_ADDED, "changed > addedC"),
+        (RuleId.SKIP_ADDED, "dup > dNew"),
+        (RuleId.SKIP_ADDED, "brandNew > bn"),
+    }
