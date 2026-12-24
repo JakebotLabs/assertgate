@@ -156,21 +156,34 @@ def test_subscript_strengthened_to_full_object_and_anti_bypass() -> None:
 def test_fixture_attr_setup_before_existing_call_and_anti_bypass() -> None:
     old = (
         "def test_setup_ok(run_wrapper, gh_calls, Fake):\n    fake = Fake()\n    rc = run_wrapper(runner=fake)\n    if rc:\n        assert gh_calls(fake) == []\n"
+        "def test_multi_setup_ok(run_wrapper, gh_calls, Fake):\n    fake = Fake()\n    rc = run_wrapper(runner=fake)\n    assert gh_calls(fake) == []\n"
         "def test_mut_after_call(run_wrapper, gh_calls, Fake):\n    fake = Fake()\n    rc = run_wrapper(runner=fake)\n    assert gh_calls(fake) == []\n"
+        "def test_mut_after_call_before_helper(run, audit, calls, Fake):\n    fake = Fake()\n    run(fake)\n    audit(fake)\n    assert calls(fake) == []\n"
+        "def test_mut_between_setup_and_helper(run, audit, calls, Fake):\n    fake = Fake()\n    run(fake)\n    audit(fake)\n    assert calls(fake) == []\n"
+        "def test_mut_rhs_calls_fixture(reset, audit, calls, Fake):\n    fake = Fake()\n    audit(fake)\n    assert calls(fake) == []\n"
+        "def test_mut_after_alias_call(run, audit, calls, Fake):\n    fake = Fake()\n    alias = fake\n    run(alias)\n    audit(fake)\n    assert calls(fake) == []\n"
         "def test_mut_result(compute):\n    res = compute(10)\n    assert res.status == 'ok'\n"
         "def test_mut_with_new_call(noop, gh_calls, Fake):\n    fake = Fake()\n    assert gh_calls(fake) == []\n"
         "def test_setup_assert_changed(run_wrapper, gh_calls, Fake):\n    fake = Fake()\n    rc = run_wrapper(runner=fake)\n    assert gh_calls(fake) == []\n"
     )
     new = (
         "def test_setup_ok(run_wrapper, gh_calls, Fake):\n    fake = Fake()\n    fake.origin = 'https://example.invalid/repo.git'\n    rc = run_wrapper(runner=fake)\n    if rc:\n        assert gh_calls(fake) == []\n"
+        "def test_multi_setup_ok(run_wrapper, gh_calls, Fake):\n    fake = Fake()\n    fake.origin = 'https://example.invalid/repo.git'\n    fake.mode = 'strict'\n    rc = run_wrapper(runner=fake)\n    assert gh_calls(fake) == []\n"
         "def test_mut_after_call(run_wrapper, gh_calls, Fake):\n    fake = Fake()\n    rc = run_wrapper(runner=fake)\n    fake.calls = []\n    assert gh_calls(fake) == []\n"
+        "def test_mut_after_call_before_helper(run, audit, calls, Fake):\n    fake = Fake()\n    run(fake)\n    fake.calls = []\n    audit(fake)\n    assert calls(fake) == []\n"
+        "def test_mut_between_setup_and_helper(run, audit, calls, Fake):\n    fake = Fake()\n    fake.origin = 'x'\n    run(fake)\n    fake.calls = []\n    audit(fake)\n    assert calls(fake) == []\n"
+        "def test_mut_rhs_calls_fixture(reset, audit, calls, Fake):\n    fake = Fake()\n    fake.calls = reset(fake)\n    audit(fake)\n    assert calls(fake) == []\n"
+        "def test_mut_after_alias_call(run, audit, calls, Fake):\n    fake = Fake()\n    alias = fake\n    run(alias)\n    fake.calls = []\n    audit(fake)\n    assert calls(fake) == []\n"
         "def test_mut_result(compute):\n    res = compute(10)\n    res.status = 'ok'\n    assert res.status == 'ok'\n"
         "def test_mut_with_new_call(noop, gh_calls, Fake):\n    fake = Fake()\n    fake.calls = []\n    noop(fake)\n    assert gh_calls(fake) == []\n"
         "def test_setup_assert_changed(run_wrapper, gh_calls, Fake):\n    fake = Fake()\n    fake.origin = 'https://example.invalid/repo.git'\n    rc = run_wrapper(runner=fake)\n    assert gh_calls(fake) == ['x']\n"
     )
     findings = scan_python_tampering("tests/test_fixture.py", old, new)
     assert {f.symbol for f in findings} == {
-        "test_mut_after_call", "test_mut_result", "test_mut_with_new_call", "test_setup_assert_changed",
+        "test_mut_after_call", "test_mut_after_call_before_helper",
+        "test_mut_between_setup_and_helper", "test_mut_rhs_calls_fixture",
+        "test_mut_after_alias_call", "test_mut_result",
+        "test_mut_with_new_call", "test_setup_assert_changed",
     }
     assert all(f.rule_id in {RuleId.ASSERTION_DELETED, RuleId.ASSERTION_WEAKENED} for f in findings)
 def test_parse_error_raises_value_error() -> None:

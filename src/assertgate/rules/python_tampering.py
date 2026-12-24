@@ -216,7 +216,10 @@ def _stable_call_fixtures(ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.
         if not setups: continue
         stripped = copy.copy(nfn); stripped.body = [st for j, st in enumerate(nfn.body) if j not in setups]
         if nm in _single_assign_info(stripped, new_a)[1]: continue
-        last_setup = setups[-1]; first_assert = next((j for j in range(i + 1, len(nfn.body)) if _has_assert_using(nfn.body[j], nm)), len(nfn.body))
+        last_setup, setup_idx = setups[-1], set(setups)
+        if any(_uses_name(nfn.body[j], nm) for j in range(i + 1, last_setup) if j not in setup_idx): continue
+        if any(isinstance(n, ast.Call) and _uses_name(n, nm) for j in setups for n in ast.walk(nfn.body[j])): continue
+        first_assert = next((j for j in range(i + 1, len(nfn.body)) if _has_assert_using(nfn.body[j], nm)), len(nfn.body))
         if any(ast.dump(nfn.body[j]) in old_calls and any(isinstance(n, ast.Call) and _uses_name(n, nm) for n in ast.walk(nfn.body[j])) for j in range(last_setup + 1, first_assert)): out.add(nm)
     return out
 def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str], reasoned: set[int], skip_env: set[str] | None = None):
