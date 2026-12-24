@@ -292,6 +292,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--repo-dir", default=".", help="Git repository directory (default: .).")
     ap.add_argument("--policy-file", help="Path to local holdout policy JSON file.")
     ap.add_argument("--replay-base-tests", help="Run untouched base-branch tests against PR head src/ using this command.")
+    ap.add_argument("--replay-results-file", help="Path to precomputed replay-base-tests JSON results.")
     ap.add_argument("--cloud-url", help="Optional AssertGate Cloud API base URL (uses ASSERTGATE_API_KEY env).")
     ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""), help="Repository slug for cloud policy/receipt calls.")
     ap.add_argument("--pr-number", type=int, help="PR number; when set with --cloud-url, uploads a hash-only receipt.")
@@ -307,6 +308,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     repo_dir, cloud_key = Path(args.repo_dir), os.environ.get("ASSERTGATE_API_KEY", "")
     try:
         if args.policy_file and args.cloud_url: raise ValueError("use either --policy-file or --cloud-url, not both")
+        if args.replay_base_tests and args.replay_results_file: raise ValueError("use either --replay-base-tests or --replay-results-file, not both")
         if args.replay_base_tests and not (args.base and args.head): raise ValueError("--replay-base-tests requires --base and --head")
         if args.cloud_url:
             if not args.repo or not cloud_key: raise ValueError("--cloud-url requires --repo (or GITHUB_REPOSITORY) and ASSERTGATE_API_KEY")
@@ -317,7 +319,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.base and args.head: diff_text = _git_bytes(repo_dir, ["-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", _safe_git_ref(args.base), _safe_git_ref(args.head), "--"]).decode("utf-8", "replace")
         else: ap.error("provide --diff-file or both --base and --head")
         report, loaded_paths = _run_scan_with_context(diff_text, base_ref=args.base, head_ref=args.head, repo_dir=repo_dir, policy=policy)
-        if args.replay_base_tests:
+        if args.replay_results_file:
+            rd = json.loads(Path(args.replay_results_file).read_text("utf-8"))
+            report.findings.extend(Finding(RuleId(f["rule_id"]), Severity(f["severity"]), f["path"], int(f["line"]), f["message"], f.get("symbol", "")) for f in rd.get("findings", []))
+            report.errors.extend(str(e) for e in rd.get("errors", []))
+            if rd.get("note"): print(f"assertgate: replay-base-tests skipped: {rd['note']}", file=sys.stderr)
+        elif args.replay_base_tests:
             r_findings, r_errors, r_note = replay_base_tests(repo_dir, args.base, args.head, args.replay_base_tests, is_test_file_fn=_is_test_file)
             report.findings.extend(r_findings); report.errors.extend(r_errors)
             if r_note: print(f"assertgate: replay-base-tests skipped: {r_note}", file=sys.stderr)
