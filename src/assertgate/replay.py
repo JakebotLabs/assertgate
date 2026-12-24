@@ -133,3 +133,41 @@ def replay_base_tests(repo_dir: Path, base_ref: str, head_ref: str, cmd: str, *,
         finally:
             for link in reversed(linked): link.is_symlink() and link.unlink()
             if wt_added: subprocess.run(["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(wt_dir)], capture_output=True, check=False, timeout=30, env=_replay_env(is_git=True))
+def _ensure_ref_scrubbed(repo: str, ref: str, fallback: str = "") -> None:
+    if not ref or ref.startswith("-") or re.search(r"[\s:\x00-\x1f\x7f]", ref): return
+    g = lambda *c: subprocess.run(["git", "-C", repo, *c], capture_output=True, text=True, timeout=60, env=_replay_env(is_git=True))
+    has = lambda: g("cat-file", "-e", f"{ref}^{{commit}}").returncode == 0
+    if has(): return
+    if m := re.fullmatch(r"HEAD(?:~([1-9]\d*)|(\^+))", ref):
+        if g("rev-parse", "--is-shallow-repository").stdout.strip() != "true": return
+        d, hp = (int(m[1]) if m[1] else len(m[2])), g("rev-parse", "HEAD")
+        cur = hp.stdout.strip() if hp.returncode == 0 else ""
+        g("fetch", "--no-tags", f"--deepen={d}", "--", "origin", *([cur] if cur else []))
+        if not has() and cur: g("fetch", "--no-tags", f"--deepen={d}", "origin")
+        return
+    for target in ([f"refs/heads/{ref[7:]}:refs/remotes/origin/{ref[7:]}"] if ref.startswith("origin/") else [ref, *([fallback] if fallback else [])]):
+        if not target.startswith("-") and not re.search(r"[\s\x00-\x1f\x7f]", target):
+            g("fetch", "--no-tags", "--depth=1", "--", "origin", target)
+            if has(): return
+def run_replay_from_env(out_path: Path) -> int:
+    """Run replay-base-tests from action env vars with scrubbed subprocess env and write JSON results."""
+    env, get = os.environ, lambda k: (os.environ.get(k) or "").strip()
+    ws = env.get("CALLER_WORKSPACE") or os.getcwd()
+    abs_p = lambda raw: raw if (not raw or os.path.isabs(raw)) else os.path.abspath(os.path.join(ws, raw))
+    cmd, diff_file, repo_dir = env.get("INPUT_REPLAY_BASE_TESTS") or "", abs_p(get("INPUT_DIFF_FILE")), abs_p(env.get("INPUT_REPO_DIR") or ".")
+    ev_b, ev_h, ev_br, ev_pr = get("EVENT_BASE_SHA"), get("EVENT_HEAD_SHA"), get("EVENT_BASE_REF"), get("EVENT_PR_NUMBER")
+    ev_bef = "" if (b := get("EVENT_BEFORE_SHA")) == "0" * 40 else b
+    base, head = get("INPUT_BASE") or ("" if diff_file else (ev_b or ev_bef or "HEAD~1")), get("INPUT_HEAD") or ("" if diff_file else (ev_h or "HEAD"))
+    if not cmd: payload: dict[str, object] = {"findings": [], "errors": [], "note": None}
+    elif not (base and head): payload = {"findings": [], "errors": ["--replay-base-tests requires --base and --head"], "note": None}
+    else:
+        from assertgate.cli import _is_test_file
+        _ensure_ref_scrubbed(repo_dir, base, f"refs/heads/{ev_br}" if ev_br and base == ev_b else "")
+        _ensure_ref_scrubbed(repo_dir, head, f"refs/pull/{ev_pr}/head" if ev_pr.isdigit() and head == ev_h else "")
+        findings, errors, note = replay_base_tests(Path(repo_dir), base, head, cmd, is_test_file_fn=_is_test_file)
+        payload = {"findings": [f.to_dict() for f in findings], "errors": errors, "note": note}
+    out_path.write_text(json.dumps(payload), "utf-8"); return 0
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(); ap.add_argument("--out", required=True, type=Path)
+    raise SystemExit(run_replay_from_env(ap.parse_args().out))

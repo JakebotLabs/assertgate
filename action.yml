@@ -84,24 +84,48 @@ runs:
         ACTION_ABS="$(cd "${ACTION_PATH}" && pwd -P)"
         WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/assertgate-run.XXXXXX")"
         VENV_DIR="${WORK_DIR}/venv"
-        cd "${WORK_DIR}"
-        env -u ASSERTGATE_API_KEY -u ASSERTGATE_CRITIC_API_KEY -u PYTHONPATH -u PYTHONSTARTUP -u PYTHONHOME -u PYTHONUSERBASE -u PYTHONINSPECT -u PIP_CONFIG_FILE \
-          python -I -m venv "${VENV_DIR}"
-        if [ -x "${VENV_DIR}/bin/python" ]; then
-          VENV_PY="${VENV_DIR}/bin/python"
-        else
-          VENV_PY="${VENV_DIR}/Scripts/python.exe"
-        fi
-        env -u ASSERTGATE_API_KEY -u ASSERTGATE_CRITIC_API_KEY -u PYTHONPATH -u PYTHONSTARTUP -u PYTHONHOME -u PYTHONUSERBASE -u PYTHONINSPECT \
-          PIP_CONFIG_FILE=/dev/null \
-          "${VENV_PY}" -I -m pip install --quiet --disable-pip-version-check --no-input --no-deps "${ACTION_ABS}"
+        case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) VENV_PY="${VENV_DIR}/Scripts/python.exe" ;; *) VENV_PY="${VENV_DIR}/bin/python" ;; esac
         printf 'venv_python=%s\nwork_dir=%s\n' "${VENV_PY}" "${WORK_DIR}" >> "${GITHUB_OUTPUT}"
+        cd "${WORK_DIR}"
+        exec env -u ASSERTGATE_API_KEY -u ASSERTGATE_CRITIC_API_KEY -u PYTHONPATH -u PYTHONSTARTUP -u PYTHONHOME -u PYTHONUSERBASE -u PYTHONINSPECT \
+          PIP_CONFIG_FILE=/dev/null \
+          bash -eo pipefail -c 'python -I -m venv "$1" && "$2" -I -m pip install --quiet --disable-pip-version-check --no-input --no-deps "$3"' _ "${VENV_DIR}" "${VENV_PY}" "${ACTION_ABS}"
+    - name: Replay base tests (isolated, secret-free)
+      id: replay
+      if: ${{ inputs.replay-base-tests != '' }}
+      shell: bash
+      env:
+        ASSERTGATE_PYTHON: ${{ steps.install.outputs.venv_python }}
+        ASSERTGATE_WORK_DIR: ${{ steps.install.outputs.work_dir }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_HEAD: ${{ inputs.head }}
+        INPUT_DIFF_FILE: ${{ inputs.diff-file }}
+        INPUT_REPO_DIR: ${{ inputs.repo-dir }}
+        INPUT_REPLAY_BASE_TESTS: ${{ inputs.replay-base-tests }}
+        EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        EVENT_BASE_REF: ${{ github.event.pull_request.base.ref }}
+        EVENT_BEFORE_SHA: ${{ github.event.before }}
+        EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: |
+        CALLER_WORKSPACE="${PWD}"
+        if command -v cygpath >/dev/null 2>&1; then CALLER_WORKSPACE="$(cygpath -m "${CALLER_WORKSPACE}")"; fi
+        export CALLER_WORKSPACE
+        SAFE_DIR="${ASSERTGATE_WORK_DIR:-$(mktemp -d "${RUNNER_TEMP:-/tmp}/assertgate-replay.XXXXXX")}"
+        mkdir -p "${SAFE_DIR}"
+        REPLAY_OUT="${SAFE_DIR}/replay_result.json"
+        printf 'result_file=%s\n' "${REPLAY_OUT}" >> "${GITHUB_OUTPUT}"
+        PY_BIN="${ASSERTGATE_PYTHON:-python}"
+        cd "${SAFE_DIR}"
+        exec env -u ASSERTGATE_API_KEY -u ASSERTGATE_CRITIC_API_KEY -u PYTHONPATH -u PYTHONSTARTUP -u PYTHONHOME -u PYTHONUSERBASE -u PYTHONINSPECT \
+          "${PY_BIN}" -I -m assertgate.replay "--out=${REPLAY_OUT}"
     - name: Run assertgate
       id: scan
       shell: bash
       env:
         ASSERTGATE_PYTHON: ${{ steps.install.outputs.venv_python }}
         ASSERTGATE_WORK_DIR: ${{ steps.install.outputs.work_dir }}
+        ASSERTGATE_REPLAY_RESULTS: ${{ steps.replay.outputs.result_file }}
         INPUT_BASE: ${{ inputs.base }}
         INPUT_HEAD: ${{ inputs.head }}
         INPUT_DIFF_FILE: ${{ inputs.diff-file }}
@@ -186,8 +210,11 @@ runs:
         base, head = get("INPUT_BASE") or ("" if diff_file else (ev_base_sha or ev_before or "HEAD~1")), get("INPUT_HEAD") or ("" if diff_file else (ev_head_sha or "HEAD"))
         _ensure_ref(repo_dir, base, f"refs/heads/{ev_base_ref}" if ev_base_ref and base == ev_base_sha else "")
         _ensure_ref(repo_dir, head, f"refs/pull/{ev_pr}/head" if ev_pr.isdigit() and head == ev_head_sha else "")
+        replay_results, replay_cmd = get("ASSERTGATE_REPLAY_RESULTS"), env.get("INPUT_REPLAY_BASE_TESTS") or ""
+        if not replay_results and replay_cmd and (env.get("ASSERTGATE_API_KEY") or env.get("ASSERTGATE_CRITIC_API_KEY")):
+            raise SystemExit(fail_early("replay-base-tests requires the isolated replay step when credentials are present"))
         args = [f"--repo-dir={repo_dir}", f"--fail-mode={get('INPUT_FAIL_MODE') or 'closed'}", f"--fail-on={get('INPUT_FAIL_ON') or 'error'}", "--format=json"]
-        pairs = [("--diff-file", diff_file), ("--base", base), ("--head", head), ("--policy-file", _abs(get("INPUT_POLICY_FILE"))), ("--replay-base-tests", env.get("INPUT_REPLAY_BASE_TESTS") or ""), ("--cloud-url", cloud_url), ("--repo", get("INPUT_REPO")), ("--pr-number", get("INPUT_PR_NUMBER") or (ev_pr if cloud_url else ""))]
+        pairs = [("--diff-file", diff_file), ("--base", base), ("--head", head), ("--policy-file", _abs(get("INPUT_POLICY_FILE"))), (("--replay-results-file", replay_results) if replay_results else ("--replay-base-tests", replay_cmd)), ("--cloud-url", cloud_url), ("--repo", get("INPUT_REPO")), ("--pr-number", get("INPUT_PR_NUMBER") or (ev_pr if cloud_url else ""))]
         if critic_flag == "true":
             args.append("--enable-critic")
             pairs.extend([("--pr-title", env.get("INPUT_PR_TITLE") or env.get("EVENT_PR_TITLE") or ""), ("--pr-body-file", _abs(get("INPUT_PR_BODY_FILE"))), ("--critic-endpoint", get("INPUT_CRITIC_ENDPOINT")), ("--critic-model", get("INPUT_CRITIC_MODEL"))])
