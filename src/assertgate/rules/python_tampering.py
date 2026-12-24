@@ -230,14 +230,10 @@ def _patch_targets(items: list[ast.withitem], aliases: dict[str, str], shadowed:
     targets: list[tuple[str, str]] = []
     for it in items:
         cx = it.context_expr
-        if not isinstance(cx, ast.Call) or any(isinstance(a, ast.Starred) for a in cx.args) or any(k.arg is None for k in cx.keywords): return None
-        ch = _chain(cx.func)
-        if not ch or ch.split(".", 1)[0] in shadowed or (res := _resolve(cx.func, aliases)) not in _PATCH_CALLS: return None
-        kw = {k.arg: k.value for k in cx.keywords if k.arg}
-        is_obj = res.endswith(".object"); arg = (cx.args[1] if len(cx.args) > 1 else kw.get("attribute")) if is_obj else (cx.args[0] if cx.args else kw.get("target"))
+        if not isinstance(cx, ast.Call) or any(isinstance(a, ast.Starred) for a in cx.args) or any(k.arg is None for k in cx.keywords) or not (ch := _chain(cx.func)) or ch.split(".", 1)[0] in shadowed or (res := _resolve(cx.func, aliases)) not in _PATCH_CALLS: return None
+        kw = {k.arg: k.value for k in cx.keywords if k.arg}; is_obj = res.endswith(".object"); arg = (cx.args[1] if len(cx.args) > 1 else kw.get("attribute")) if is_obj else (cx.args[0] if cx.args else kw.get("target"))
         if not isinstance(arg, ast.Constant) or not isinstance(arg.value, str) or not arg.value: return None
-        full = f"{bc}.{arg.value}" if is_obj and (base := cx.args[0] if cx.args else kw.get("target")) is not None and (bc := _chain(base)) else arg.value
-        targets.append((full, arg.value.rsplit(".", 1)[-1]))
+        targets.append((f"{bc}.{arg.value}" if is_obj and (base := cx.args[0] if cx.args else kw.get("target")) is not None and (bc := _chain(base)) else arg.value, arg.value.rsplit(".", 1)[-1]))
     return targets
 def _mod_rebound(tree: ast.Module, skip_imports: bool = False) -> tuple[bool, set[str]]:
     rebound: set[str] = set(); star = False
@@ -252,22 +248,15 @@ def _mod_rebound(tree: ast.Module, skip_imports: bool = False) -> tuple[bool, se
         rebound.update(_block_binds(s) - {s.name} if isinstance(s, _FN) else (() if skip_imports and isinstance(s, (ast.Import, ast.ImportFrom)) else _block_binds(s)))
     return star, rebound
 def _with_patch_wrapped_assigns(new_tree: ast.Module, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, old_a: dict[str, str], new_a: dict[str, str]) -> set[str]:
-    ocnt, obad = _single_assign_info(ofn, old_a); ncnt, nbad = _single_assign_info(nfn, new_a)
-    old_top = {t.id: ast.dump(s.value) for s in ofn.body if (t := _single_target_name(s)) is not None and s.value is not None and _unwrap_call(s.value) is not None}
+    ocnt, obad = _single_assign_info(ofn, old_a); ncnt, nbad = _single_assign_info(nfn, new_a); old_top = {t.id: ast.dump(s.value) for s in ofn.body if (t := _single_target_name(s)) is not None and s.value is not None and _unwrap_call(s.value) is not None}
     if not old_top or (mr := _mod_rebound(new_tree, True))[0]: return set()
-    globs, nonlocs, locs = _fn_scope_info(nfn)
-    shadowed = mr[1] | globs | nonlocs | locs | _fn_args(nfn) | {n.id for n in ast.walk(nfn) if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))}
-    out: set[str] = set()
+    globs, nonlocs, locs = _fn_scope_info(nfn); shadowed = mr[1] | globs | nonlocs | locs | _fn_args(nfn) | {n.id for n in ast.walk(nfn) if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))}; out: set[str] = set()
     def walk_with(stmts: list[ast.stmt], patched: list[tuple[str, str]]) -> None:
         for s in stmts:
-            if isinstance(s, (ast.With, ast.AsyncWith)):
-                if (pts := _patch_targets(s.items, new_a, shadowed)) is not None: walk_with(s.body, [*patched, *pts])
-            elif (t := _single_target_name(s)) is not None and s.value is not None and (call := _unwrap_call(s.value)) is not None:
-                nm = t.id
-                if not (ocnt[nm] == 1 and nm not in obad and ncnt[nm] == 1 and nm not in nbad and old_top.get(nm) == ast.dump(s.value)): continue
+            if isinstance(s, (ast.With, ast.AsyncWith)) and (pts := _patch_targets(s.items, new_a, shadowed)) is not None: walk_with(s.body, [*patched, *pts])
+            elif (t := _single_target_name(s)) is not None and s.value is not None and (call := _unwrap_call(s.value)) is not None and ocnt[nm := t.id] == 1 and nm not in obad and ncnt[nm] == 1 and nm not in nbad and old_top.get(nm) == ast.dump(s.value):
                 cch, cres = _chain(call.func), _resolve(call.func, new_a); cleaf = cch.rsplit(".", 1)[-1] if cch else None
-                if any(lf == cleaf or full == cch or (cres is not None and full == cres) for full, lf in patched): continue
-                out.add(nm)
+                if not any(lf == cleaf or full == cch or (cres is not None and full == cres) for full, lf in patched): out.add(nm)
     for s in nfn.body:
         if isinstance(s, (ast.With, ast.AsyncWith)) and (pts := _patch_targets(s.items, new_a, shadowed)) is not None: walk_with(s.body, pts)
     return out
@@ -292,7 +281,7 @@ def _poll_if_ok(node: ast.AST, kw_names: set[str], ret_vars: set[str], allowed: 
             stop, rs = int(isinstance(n.op, ast.Or)), [ev(v) for v in n.values]
             if any(c < 0 for c, _ in rs): return -1, set()
             if any(c == stop for c, _ in rs): return stop, set()
-            cs = set().union(*(s for c, s in rs if c == 2)); return (2, cs) if cs else (1 - stop, set())
+            return (2, cs) if (cs := set().union(*(s for c, s in rs if c == 2))) else (1 - stop, set())
         if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not): c, s = ev(n.operand); return (-1, set()) if c < 0 else ((2, s) if c == 2 else (1 - c, set()))
         if isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.ops[0], (ast.Is, ast.IsNot)):
             l, r = n.left, n.comparators[0]; nm = l if isinstance(l, ast.Name) and l.id in kw_names and _is_none_const(r) else (r if isinstance(r, ast.Name) and r.id in kw_names and _is_none_const(l) else None)
@@ -321,13 +310,18 @@ def _poll_if_ok(node: ast.AST, kw_names: set[str], ret_vars: set[str], allowed: 
     return nv if (nv := ev_none(node, kw_names)) in (0, 1) else -1
 def _ret_hits(nd: ast.AST, old_ret: str) -> int: return 1 if ast.dump(nd) == old_ret else sum(_ret_hits(ch, old_ret) for ch in ast.iter_child_nodes(nd))
 def _os_merge(rb: tuple[str, int] | None, ro: tuple[str, int] | None) -> tuple[str, int] | None:
-    if rb is None or ro is None or (rb[0] == "ret" and rb[1] != 1) or (ro[0] == "ret" and ro[1] != 1): return None
-    if rb == ro: return rb
-    if "brk" in (rb[0], ro[0]): return None
-    return rb if rb[0] == "fall" and ro[0] == "ret" else (ro if rb[0] == "ret" and ro[0] == "fall" else None)
-def _one_shot(stmts: list[ast.stmt], none_if: dict[int, int], old_ret: str, ret_vars: set[str], in_loop: bool = False, old_s: list[ast.stmt] | tuple[ast.stmt, ...] = (), w_ctx: tuple[dict[str, str], dict[str, str], set[str], frozenset[str]] | None = None, ev: int = 0) -> tuple[str, int] | None:
+    if rb is None or ro is None or (rb[0] == "ret" and rb[1] != 1) or (ro[0] == "ret" and ro[1] != 1) or "brk" in (rb[0], ro[0]): return None
+    return rb if rb == ro or (rb[0] == "fall" and ro[0] == "ret") else (ro if rb[0] == "ret" and ro[0] == "fall" else None)
+def _ref_binds_ok(stmts: list[ast.stmt], old_s: list[ast.stmt] | tuple[ast.stmt, ...], w_ctx: tuple[dict[str, str], dict[str, str], set[str], frozenset[str], frozenset[str]]) -> bool:
+    oa, na, mrb, sb, rn = w_ctx; tail = [*stmts, *old_s]
+    return not any(nm not in sb and (oa.get(nm) != na.get(nm) or nm in mrb) for nm in rn) and not (rn & set().union(*_scope_info(tail))) and not any((isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del)) and _root_name(n.value) in rn) or (isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name) and n.target.id in rn) or (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _MUT_PY_METHODS and _root_name(n.func.value) in rn) for st in tail for n in ast.walk(st))
+def _one_shot(stmts: list[ast.stmt], none_if: dict[int, int], old_ret: str, ret_vars: set[str], in_loop: bool = False, old_s: list[ast.stmt] | tuple[ast.stmt, ...] = (), w_ctx: tuple[dict[str, str], dict[str, str], set[str], frozenset[str], frozenset[str]] | None = None, ev: int = 0) -> tuple[str, int] | None:
+    matched_w = w_ctx is not None and not in_loop and bool(stmts) and len(stmts) == len(old_s) and isinstance(stmts[-1], (ast.With, ast.AsyncWith)) and type(old_s[-1]) is type(stmts[-1]) and [ast.dump(x) for x in old_s[:-1]] == [ast.dump(x) for x in stmts[:-1]] and [ast.dump(it) for it in old_s[-1].items] == [ast.dump(it) for it in stmts[-1].items]
+    if w_ctx is not None and not matched_w:
+        if not _ref_binds_ok(stmts, old_s, w_ctx): return None
+        w_ctx = None
     for i, s in enumerate(stmts):
-        if isinstance(s, ast.Return): ev += 0 if s.value is None or (isinstance(s.value, ast.Name) and s.value.id in ret_vars) else _ret_hits(s.value, old_ret); return ("ret", ev) if ev == 1 else None
+        if isinstance(s, ast.Return): ev += 0 if s.value is None or (isinstance(s.value, ast.Name) and s.value.id in ret_vars) else _ret_hits(s.value, old_ret); return ("ret", ev) if ev == 1 and (w_ctx is None or _ref_binds_ok(stmts[:-1], old_s[:-1], w_ctx)) else None
         if isinstance(s, (ast.Raise, ast.Continue, ast.Match, ast.Try, ast.TryStar, *_FN, ast.ClassDef)): return None
         if isinstance(s, ast.Break): return ("brk", ev) if in_loop else None
         if isinstance(s, (ast.For, ast.AsyncFor)):
@@ -337,15 +331,15 @@ def _one_shot(stmts: list[ast.stmt], none_if: dict[int, int], old_ret: str, ret_
             if id(s) in none_if: r = _one_shot(s.body if none_if[id(s)] else s.orelse, none_if, old_ret, ret_vars, in_loop, ev=ev)
             else: ev += _ret_hits(s.test, old_ret); r = _os_merge(_one_shot(s.body, none_if, old_ret, ret_vars, in_loop, ev=ev), _one_shot(s.orelse, none_if, old_ret, ret_vars, in_loop, ev=ev) if s.orelse else ("fall", ev))
         elif isinstance(s, (ast.With, ast.AsyncWith)):
-            if in_loop or w_ctx is None or i != len(stmts) - 1 or i != len(old_s) - 1 or type(ow := old_s[i]) is not type(s) or [ast.dump(x) for x in old_s[:i]] != [ast.dump(x) for x in stmts[:i]] or [ast.dump(it) for it in ow.items] != [ast.dump(it) for it in s.items]: return None
-            oa, na, mrb, sb0 = w_ctx; sb = set(sb0); ok_n = lambda nd: not any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in sb and (not oa.get(n.id) or oa.get(n.id) != na.get(n.id) or n.id in mrb) for n in ast.walk(nd))
+            if not matched_w or w_ctx is None or i != len(stmts) - 1: return None
+            oa, na, mrb, sb0, rn = w_ctx; sb = set(sb0); ow = old_s[i]; ok_n = lambda nd: not any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in sb and (not oa.get(n.id) or oa.get(n.id) != na.get(n.id) or n.id in mrb) for n in ast.walk(nd))
             for ps in stmts[:i]:
                 if not ok_n(ps): return None
                 sb.update(_block_binds(ps)); ev += _ret_hits(ps, old_ret)
             for it in s.items:
                 if not ok_n(it.context_expr): return None
                 sb.update(n.id for n in ast.walk(it.optional_vars) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)) if it.optional_vars is not None else None; ev += _ret_hits(it.context_expr, old_ret)
-            r = _one_shot(s.body, none_if, old_ret, ret_vars, False, ow.body, (oa, na, mrb, frozenset(sb)), ev)
+            r = _one_shot(s.body, none_if, old_ret, ret_vars, False, ow.body, (oa, na, mrb, frozenset(sb), rn), ev)
         elif isinstance(s, ast.While):
             ev += _ret_hits(s.test, old_ret); cv = _const_val(s.test)
             if cv[0] and not cv[1]: r = _one_shot(s.orelse, none_if, old_ret, ret_vars, in_loop, ev=ev)
@@ -355,7 +349,7 @@ def _one_shot(stmts: list[ast.stmt], none_if: dict[int, int], old_ret: str, ret_
                 ro = _one_shot(s.orelse, none_if, old_ret, ret_vars, in_loop, ev=ev) if s.orelse else ("fall", ev)
                 r = None if ro is None or (ro[0] == "ret" and ro[1] != 1) or (ro[0] == "brk" and rb[0] != "brk") else (ro if rb[0] == "ret" else (ro if ro == rb or (ro[0] == "fall" and ro[1] == rb[1]) else None))
         else: ev += _ret_hits(s, old_ret); continue
-        if r is None or r[0] != "fall": return r
+        if r is None or r[0] != "fall": return r if (w_ctx is None or _ref_binds_ok(stmts[:-1], old_s[:-1], w_ctx)) else None
         ev = r[1]
     return ("fall", ev)
 def _scope_ret_info(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[Counter[str], dict[str, ast.expr], set[str], list[ast.Return]]:
@@ -393,29 +387,27 @@ def _is_pure_poll_guard(oh: ast.FunctionDef | ast.AsyncFunctionDef, nh: ast.Func
     o_ret_ids = {id(r.value) for r in o_rets if r.value is not None}
     o_bad = {n.id for n in ast.walk(ast.Module(body=oh.body, type_ignores=[])) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and id(n) not in o_ret_ids}
     pure_bind = lambda nm, av: not any(isinstance(n, _IMPURE_BIND_NODES) or (isinstance(n, ast.Name) and n.id == nm) for n in ast.walk(av))
-    old_rets: set[str] = set()
+    old_rets: dict[str, ast.expr] = {}
     for r in o_rets:
         if (v := r.value) is None: return False
         if isinstance(v, ast.Name) and (v.id in oblocked or ocnt[v.id] > 0):
             if v.id in oblocked or v.id in o_bad or ocnt[v.id] != 1 or (av := ovals.get(v.id)) is None or not pure_bind(v.id, av): return False
-            old_rets.add(ast.dump(av))
-        else: old_rets.add(ast.dump(v))
+            old_rets[ast.dump(av)] = av
+        else: old_rets[ast.dump(v)] = v
     if len(old_rets) != 1: return False
+    old_ret, old_ex = next(iter(old_rets.items())); old_rn = frozenset(n.id for n in ast.walk(old_ex) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load))
     ret_vars: set[str] = set(); allowed_rv: set[int] = set()
     for r in n_rets:
         if (v := r.value) is None: return False
-        if isinstance(v, ast.Name) and v.id not in nblocked and store_cnt[v.id] == 1 and (av := assign_val.get(v.id)) is not None and pure_bind(v.id, av) and ast.dump(av) in old_rets:
-            ret_vars.add(v.id); allowed_rv.add(id(v))
+        if isinstance(v, ast.Name) and v.id not in nblocked and store_cnt[v.id] == 1 and (av := assign_val.get(v.id)) is not None and pure_bind(v.id, av) and ast.dump(av) in old_rets: ret_vars.add(v.id); allowed_rv.add(id(v))
         elif ast.dump(v) not in old_rets: return False
     allowed: set[int] = set(); none_if: dict[int, int] = {}; mod = ast.Module(body=nh.body, type_ignores=[])
     for n in ast.walk(mod):
         if isinstance(n, ast.If) and any(isinstance(x, ast.Name) and x.id in kw_names for x in ast.walk(n.test)):
-            if (nv := _poll_if_ok(n.test, kw_names, ret_vars, allowed, allowed_rv)) < 0: return False
-            if any(not isinstance(st, (ast.Return, ast.Break, ast.Continue, ast.Pass)) for st in (*n.body, *n.orelse)): return False
+            if (nv := _poll_if_ok(n.test, kw_names, ret_vars, allowed, allowed_rv)) < 0 or any(not isinstance(st, (ast.Return, ast.Break, ast.Continue, ast.Pass)) for st in (*n.body, *n.orelse)): return False
             none_if[id(n)] = nv
-    for n in ast.walk(mod):
-        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and ((n.id in kw_names and id(n) not in allowed) or (n.id in ret_vars and id(n) not in allowed_rv)): return False
-    return _one_shot(nh.body, none_if, next(iter(old_rets)), ret_vars, False, oh.body, (old_a, new_a, mod_rb, frozenset(_fn_args(oh)))) == ("ret", 1)
+    if any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and ((n.id in kw_names and id(n) not in allowed) or (n.id in ret_vars and id(n) not in allowed_rv)) for n in ast.walk(mod)): return False
+    return _one_shot(nh.body, none_if, old_ret, ret_vars, False, oh.body, (old_a, new_a, mod_rb, frozenset(_fn_args(oh)), old_rn)) == ("ret", 1)
 def _helper_poll_kw_assigns(old_tree: ast.Module, new_tree: ast.Module, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, old_a: dict[str, str], new_a: dict[str, str]) -> set[str]:
     ohs, nhs = _module_helpers(old_tree), _module_helpers(new_tree)
     if not (common := ohs.keys() & nhs.keys()): return set()
