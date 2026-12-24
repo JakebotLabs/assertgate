@@ -11,6 +11,7 @@ _SKIP_DECORATORS = frozenset({"pytest.mark.skip", "pytest.mark.skipif", "pytest.
 _SKIP_CALLS, _EXIT_ROOTS, _Sig, _ExitKey, _ExitHit = frozenset({"pytest.skip", "pytest.xfail"}), frozenset({"sys", "os", "builtins"}), tuple[str, tuple[str, str]], tuple[str, tuple[str, ...], bool], tuple[int, Counter[str], Counter[str], int, int, Counter[str]]
 _EXIT_ZERO_CALLS = frozenset({"sys.exit", "os._exit", "exit", "quit", "builtins.exit", "builtins.quit"})
 _STRONG_UNITTEST = frozenset({"assertEqual", "assertEquals", "assertIs", "assertIsNone", "assertDictEqual", "assertListEqual", "assertTupleEqual", "assertSetEqual", "assertSequenceEqual", "assertMultiLineEqual", "assertCountEqual", "assertItemsEqual"})
+_UNITTEST_EQ_KW = {"assertDictEqual": ("d1", "d2"), "assertListEqual": ("list1", "list2"), "assertTupleEqual": ("tuple1", "tuple2")}
 _WEAK_UNITTEST = frozenset({"assertIn", "assertNotIn", "assertNotEqual", "assertNotEquals", "assertIsNot", "assertIsNotNone", "assertTrue", "assertFalse", "assertGreater", "assertGreaterEqual", "assertLess", "assertLessEqual", "assertRegex", "assertRegexpMatches", "assertAlmostEqual", "assertAlmostEquals", "assertNotAlmostEqual", "assertNotAlmostEquals"})
 _TAUT_CMP_UNITTEST = frozenset({"assertEqual", "assertEquals", "assertIs", "assertNotEqual", "assertNotEquals", "assertIsNot", "assertAlmostEqual", "assertAlmostEquals"})
 _LITERAL_NODES, _COMPOUND = (ast.Constant, ast.UnaryOp, ast.Tuple, ast.List, ast.Dict, ast.Set), (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.TryStar, ast.Match)
@@ -263,9 +264,9 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                 if res in _SKIP_CALLS or ch == "self.skipTest": skips += 1
                 elif (cr := _is_callable_raises(call, aliases)) is not None: raises += int(cr)
                 elif ch and ch.startswith("self.assert") and res:
-                    leaf = res.rsplit(".", 1)[-1]; asserts += 1; kw = {k.arg: k.value for k in call.keywords if k.arg}
-                    a0 = call.args[0] if call.args else kw.get("first", kw.get("obj", kw.get("expr")))
-                    a1 = ast.Constant(None) if leaf == "assertIsNone" else (call.args[1] if len(call.args) > 1 else kw.get("second"))
+                    leaf = res.rsplit(".", 1)[-1]; asserts += 1; kw = {k.arg: k.value for k in call.keywords if k.arg}; ukw = _UNITTEST_EQ_KW.get(leaf)
+                    a0 = call.args[0] if call.args else (kw.get(ukw[0]) if ukw else kw.get("first", kw.get("obj", kw.get("expr"))))
+                    a1 = ast.Constant(None) if leaf == "assertIsNone" else (call.args[1] if len(call.args) > 1 else (kw.get(ukw[1]) if ukw else kw.get("second")))
                     if a0 is not None and leaf in {"assertTrue", "assertFalse"}: taut += int(_bool_val(a0, leaf == "assertTrue"))
                     elif a0 is not None and leaf in {"assertIsNone", "assertIsNotNone"}: ok, v = _const_val(a0); taut += int(ok and (v is None) == (leaf == "assertIsNone"))
                     elif a0 is not None and a1 is not None and leaf in _TAUT_CMP_UNITTEST: taut += int(_cmp_taut(ast.Is() if leaf == "assertIs" else (ast.IsNot() if leaf == "assertIsNot" else (ast.NotEq() if "Not" in leaf else ast.Eq())), a0, a1))

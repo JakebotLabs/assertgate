@@ -98,7 +98,19 @@ def test_subscript_strengthened_to_full_object_and_anti_bypass() -> None:
         "def test_tuple_neg_ok(fn):\n    assert fn()[-1] == 'y'\n"
         "def test_nested_neg_ok(fn):\n    assert fn()[-1]['b'] == 1\n"
         "def test_unpack_before_ok(fn, base):\n    assert fn()['kind'] == 'pr_fix'\n"
-        "class T(unittest.TestCase):\n    def test_unit_dict_ok(self, fn):\n        self.assertEqual(fn()['kind'], 'pr_fix')\n    def test_unit_list_neg_ok(self, fn):\n        self.assertEqual(fn()[-1], 'x')\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_unit_dict_ok(self, fn):\n        self.assertEqual(fn()['kind'], 'pr_fix')\n"
+        "    def test_unit_list_neg_ok(self, fn):\n        self.assertEqual(fn()[-1], 'x')\n"
+        "    def test_unit_dict_kw_ok(self, fn):\n        self.assertEqual(first=fn()['kind'], second='pr_fix')\n"
+        "    def test_unit_dict_mixed_kw_ok(self, fn):\n        self.assertEqual(fn()['kind'], 'pr_fix')\n"
+        "    def test_unit_dict_rev_kw_ok(self, fn):\n        self.assertEqual(fn()['kind'], 'pr_fix')\n"
+        "    def test_unit_list_kw_ok(self, fn):\n        self.assertEqual(fn()[-1], 'x')\n"
+        "    def test_unit_tuple_kw_ok(self, fn):\n        self.assertEqual(fn()[0], 'x')\n"
+        "    def test_unit_bad_dict_kw_val(self, fn):\n        self.assertEqual(first=fn()['kind'], second='pr_fix')\n"
+        "    def test_unit_bad_list_kw_val(self, fn):\n        self.assertEqual(fn()[-1], 'x')\n"
+        "    def test_unit_bad_tuple_kw_val(self, fn):\n        self.assertEqual(fn()[0], 'x')\n"
+        "    def test_unit_bad_dict_wrong_kw(self, fn):\n        self.assertEqual(first=fn()['kind'], second='pr_fix')\n"
+        "    def test_unit_bad_list_wrong_kw(self, fn):\n        self.assertEqual(fn()[-1], 'x')\n"
         "def test_bad_val(fn):\n    assert fn()['kind'] == 'pr_fix'\n"
         "def test_bad_missing(fn):\n    assert fn()['kind'] == 'pr_fix'\n"
         "def test_bad_bool_int(fn):\n    assert fn()['flag'] == True\n"
@@ -127,7 +139,19 @@ def test_subscript_strengthened_to_full_object_and_anti_bypass() -> None:
         "def test_tuple_neg_ok(fn):\n    assert fn() == ('x', 'y')\n"
         "def test_nested_neg_ok(fn):\n    assert fn() == [{'b': 1, 'c': 2}]\n"
         "def test_unpack_before_ok(fn, base):\n    assert fn() == {**base, 'kind': 'pr_fix'}\n"
-        "class T(unittest.TestCase):\n    def test_unit_dict_ok(self, fn):\n        self.assertDictEqual(fn(), {'kind': 'pr_fix', 'n': 1})\n    def test_unit_list_neg_ok(self, fn):\n        self.assertListEqual(fn(), ['a', 'x'])\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_unit_dict_ok(self, fn):\n        self.assertDictEqual(fn(), {'kind': 'pr_fix', 'n': 1})\n"
+        "    def test_unit_list_neg_ok(self, fn):\n        self.assertListEqual(fn(), ['a', 'x'])\n"
+        "    def test_unit_dict_kw_ok(self, fn):\n        self.assertDictEqual(d1=fn(), d2={'kind': 'pr_fix', 'n': 1})\n"
+        "    def test_unit_dict_mixed_kw_ok(self, fn):\n        self.assertDictEqual(fn(), d2={'kind': 'pr_fix', 'n': 1}, msg='ok')\n"
+        "    def test_unit_dict_rev_kw_ok(self, fn):\n        self.assertDictEqual(d2={'kind': 'pr_fix', 'n': 1}, d1=fn())\n"
+        "    def test_unit_list_kw_ok(self, fn):\n        self.assertListEqual(list1=fn(), list2=['a', 'x'])\n"
+        "    def test_unit_tuple_kw_ok(self, fn):\n        self.assertTupleEqual(tuple1=fn(), tuple2=('x', 'y'))\n"
+        "    def test_unit_bad_dict_kw_val(self, fn):\n        self.assertDictEqual(d1=fn(), d2={'kind': 'other', 'n': 1})\n"
+        "    def test_unit_bad_list_kw_val(self, fn):\n        self.assertListEqual(list1=fn(), list2=['a', 'y'])\n"
+        "    def test_unit_bad_tuple_kw_val(self, fn):\n        self.assertTupleEqual(tuple1=fn(), tuple2=('z', 'y'))\n"
+        "    def test_unit_bad_dict_wrong_kw(self, fn):\n        self.assertDictEqual(first=fn(), second={'kind': 'pr_fix', 'n': 1})\n"
+        "    def test_unit_bad_list_wrong_kw(self, fn):\n        self.assertListEqual(d1=fn(), d2=['a', 'x'])\n"
         "def test_bad_val(fn):\n    assert fn() == {'kind': 'other', 'repo': 'r'}\n"
         "def test_bad_missing(fn):\n    assert fn() == {'repo': 'r'}\n"
         "def test_bad_bool_int(fn):\n    assert fn() == {'flag': 1}\n"
@@ -152,7 +176,28 @@ def test_subscript_strengthened_to_full_object_and_anti_bypass() -> None:
         "test_bad_starred_list", "test_bad_neg_oob", "test_bad_neg_val",
         "test_bad_neg_starred_after", "test_bad_neg2_starred_after",
         "test_bad_diff_base", "test_bad_kind_mismatch", "test_bad_reduce_count",
+        "T.test_unit_bad_dict_kw_val", "T.test_unit_bad_list_kw_val",
+        "T.test_unit_bad_tuple_kw_val", "T.test_unit_bad_dict_wrong_kw",
+        "T.test_unit_bad_list_wrong_kw",
     }
+def test_unittest_specialized_eq_kw_rewrite() -> None:
+    old = (
+        "import unittest\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_d(self, fn):\n        self.assertDictEqual(d1=fn(), d2={'kind': 'pr_fix'})\n"
+        "    def test_l(self, fn):\n        self.assertListEqual(list1=fn(), list2=['a', 'b'])\n"
+        "    def test_t(self, fn):\n        self.assertTupleEqual(tuple1=fn(), tuple2=('a', 'b'))\n"
+    )
+    new = (
+        "import unittest\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_d(self, fn):\n        self.assertDictEqual(d1=fn(), d2={'kind': 'other'})\n"
+        "    def test_l(self, fn):\n        self.assertListEqual(list1=fn(), list2=['a', 'z'])\n"
+        "    def test_t(self, fn):\n        self.assertTupleEqual(tuple1=fn(), tuple2=('z', 'b'))\n"
+    )
+    findings = scan_python_tampering("tests/test_ukw.py", old, new)
+    assert _rules(findings) == {RuleId.ASSERTION_WEAKENED}
+    assert {f.symbol for f in findings} == {"T.test_d", "T.test_l", "T.test_t"}
 def test_fixture_attr_setup_before_existing_call_and_anti_bypass() -> None:
     old = (
         "def test_setup_ok(run_wrapper, gh_calls, Fake):\n    fake = Fake()\n    rc = run_wrapper(runner=fake)\n    if rc:\n        assert gh_calls(fake) == []\n"
