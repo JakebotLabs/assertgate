@@ -271,13 +271,7 @@ def test_with_patch_wrapped_assigns_and_anti_bypass() -> None:
         "def test_bad_kw_sut(run_job):\n    with patch(target='mod.run_job', return_value=object()):\n        res = run_job('a')\n    assert res.ok == True\n"
     )
     findings = scan_python_tampering("tests/test_wp.py", old, new)
-    assert {f.symbol for f in findings} == {
-        "test_bad_patch_sut", "test_bad_patch_obj_sut", "test_bad_suppress",
-        "test_bad_raises_cm", "test_bad_unknown_cm", "test_bad_if_wrap",
-        "test_bad_rhs_changed", "test_bad_assert_changed", "test_bad_dyn_target",
-        "test_bad_shadow_patch", "test_bad_import_shadow_patch",
-        "test_bad_import_alias_shadow_patch", "test_bad_kw_sut",
-    }
+    assert {f.symbol for f in findings} == {"test_bad_patch_sut", "test_bad_patch_obj_sut", "test_bad_suppress", "test_bad_raises_cm", "test_bad_unknown_cm", "test_bad_if_wrap", "test_bad_rhs_changed", "test_bad_assert_changed", "test_bad_dyn_target", "test_bad_shadow_patch", "test_bad_import_shadow_patch", "test_bad_import_alias_shadow_patch", "test_bad_kw_sut"}
     assert all(f.rule_id in {RuleId.ASSERTION_DELETED, RuleId.ASSERTION_WEAKENED} for f in findings)
 def test_helper_poll_kw_and_anti_bypass() -> None:
     old = (
@@ -372,5 +366,10 @@ def test_multi_return_poll_helper_fails_closed(new_body: str) -> None:
     old = "def _poll(flag=False):\n    if flag:\n        return fetch()\n    return fallback()\ndef test_p():\n    body = _poll()\n    assert body['status'] == 'ok'\n"
     new = f"def _poll(flag=False, wait_for=None):\n{new_body}def test_p():\n    body = _poll(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
     assert [f.rule_id for f in scan_python_tampering("tests/test_multi.py", old, new)] == [RuleId.ASSERTION_DELETED]
+@pytest.mark.parametrize("old_body,want_flag", [("    if flag:\n        return fetch()\n", True), ("    if flag:\n        return fetch()\n    return None\n", True), ("    if flag:\n        return fetch()\n    else:\n        pass\n", True), ("    try:\n        return fetch()\n    except RuntimeError:\n        pass\n", True), ("    for _ in (1,):\n        return fetch()\n", True), ("    with cm():\n        if flag:\n            return fetch()\n        raise RuntimeError()\n", True), ("    if flag:\n        return fetch()\n    else:\n        return fetch()\n", False), ("    with cm():\n        return fetch()\n", False), ("    try:\n        return fetch()\n    except RuntimeError:\n        return fetch()\n", False), ("    try:\n        return fetch()\n    finally:\n        pass\n", False)])
+def test_poll_helper_implicit_fallthrough_fails_closed(old_body: str, want_flag: bool) -> None:
+    old = f"def _poll(flag=False):\n{old_body}def test_p():\n    body = _poll()\n    assert body['status'] == 'ok'\n"
+    new = "def _poll(flag=False, wait_for=None):\n    while True:\n        body = fetch()\n        if wait_for is None or wait_for(body):\n            return body\ndef test_p():\n    body = _poll(wait_for=lambda b: b['status'] == 'ok')\n    assert body['status'] == 'ok'\n"
+    assert [f.rule_id for f in scan_python_tampering("tests/test_ft.py", old, new)] == ([RuleId.ASSERTION_DELETED] if want_flag else [])
 def test_parse_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"): scan_python_tampering("tests/bad.py", "", "def test_x(:\n")

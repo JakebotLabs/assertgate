@@ -234,13 +234,9 @@ def _patch_targets(items: list[ast.withitem], aliases: dict[str, str], shadowed:
         ch = _chain(cx.func)
         if not ch or ch.split(".", 1)[0] in shadowed or (res := _resolve(cx.func, aliases)) not in _PATCH_CALLS: return None
         kw = {k.arg: k.value for k in cx.keywords if k.arg}
-        is_obj = res.endswith(".object")
-        arg = (cx.args[1] if len(cx.args) > 1 else kw.get("attribute")) if is_obj else (cx.args[0] if cx.args else kw.get("target"))
+        is_obj = res.endswith(".object"); arg = (cx.args[1] if len(cx.args) > 1 else kw.get("attribute")) if is_obj else (cx.args[0] if cx.args else kw.get("target"))
         if not isinstance(arg, ast.Constant) or not isinstance(arg.value, str) or not arg.value: return None
-        full = arg.value
-        if is_obj:
-            base = cx.args[0] if cx.args else kw.get("target")
-            full = f"{bc}.{full}" if (base is not None and (bc := _chain(base))) else full
+        full = f"{bc}.{arg.value}" if is_obj and (base := cx.args[0] if cx.args else kw.get("target")) is not None and (bc := _chain(base)) else arg.value
         targets.append((full, arg.value.rsplit(".", 1)[-1]))
     return targets
 def _mod_rebound(tree: ast.Module, skip_imports: bool = False) -> tuple[bool, set[str]]:
@@ -269,8 +265,7 @@ def _with_patch_wrapped_assigns(new_tree: ast.Module, ofn: ast.FunctionDef | ast
             elif (t := _single_target_name(s)) is not None and s.value is not None and (call := _unwrap_call(s.value)) is not None:
                 nm = t.id
                 if not (ocnt[nm] == 1 and nm not in obad and ncnt[nm] == 1 and nm not in nbad and old_top.get(nm) == ast.dump(s.value)): continue
-                cch, cres = _chain(call.func), _resolve(call.func, new_a)
-                cleaf = cch.rsplit(".", 1)[-1] if cch else None
+                cch, cres = _chain(call.func), _resolve(call.func, new_a); cleaf = cch.rsplit(".", 1)[-1] if cch else None
                 if any(lf == cleaf or full == cch or (cres is not None and full == cres) for full, lf in patched): continue
                 out.add(nm)
     for s in nfn.body:
@@ -324,9 +319,16 @@ def _scope_ret_info(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[Counter
         for ch in ast.iter_child_nodes(node): walk(ch)
     for st in fn.body: walk(st)
     return cnt, vals, blocked, rets
+def _no_fallthrough(stmts: list[ast.stmt], allow_raise: bool = True) -> bool:
+    for s in stmts:
+        if isinstance(s, ast.Return) or (allow_raise and isinstance(s, ast.Raise)): return True
+        if isinstance(s, ast.If) and s.orelse and _no_fallthrough(s.body, allow_raise) and _no_fallthrough(s.orelse, allow_raise): return True
+        if isinstance(s, (ast.With, ast.AsyncWith)) and _no_fallthrough(s.body, False): return True
+        if isinstance(s, (ast.Try, ast.TryStar)) and (_no_fallthrough(s.finalbody, allow_raise) or (all(_no_fallthrough(h.body, allow_raise) for h in s.handlers) and (_no_fallthrough(s.body, allow_raise) or (bool(s.orelse) and _no_fallthrough(s.orelse, allow_raise))))): return True
+    return False
 def _is_pure_poll_guard(oh: ast.FunctionDef | ast.AsyncFunctionDef, nh: ast.FunctionDef | ast.AsyncFunctionDef, kw_names: set[str]) -> bool:
     ocnt, ovals, oblocked, o_rets = _scope_ret_info(oh); store_cnt, assign_val, nblocked, n_rets = _scope_ret_info(nh)
-    if not o_rets or not n_rets: return False
+    if not o_rets or not n_rets or not _no_fallthrough(oh.body): return False
     o_ret_ids = {id(r.value) for r in o_rets if r.value is not None}
     o_bad = {n.id for n in ast.walk(ast.Module(body=oh.body, type_ignores=[])) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and id(n) not in o_ret_ids}
     pure_bind = lambda nm, av: not any(isinstance(n, _IMPURE_BIND_NODES) or (isinstance(n, ast.Name) and n.id == nm) for n in ast.walk(av))
@@ -356,8 +358,7 @@ def _is_pure_poll_guard(oh: ast.FunctionDef | ast.AsyncFunctionDef, nh: ast.Func
     return True
 def _helper_poll_kw_assigns(old_tree: ast.Module, new_tree: ast.Module, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, old_a: dict[str, str], new_a: dict[str, str]) -> set[str]:
     ohs, nhs = _module_helpers(old_tree), _module_helpers(new_tree)
-    common = oh_keys if (oh_keys := ohs.keys() & nhs.keys()) else set()
-    if not common: return set()
+    if not (common := ohs.keys() & nhs.keys()): return set()
     ocnt, obad = _single_assign_info(ofn, old_a); ncnt, nbad = _single_assign_info(nfn, new_a)
     osh = _fn_args(ofn) | set().union(*_fn_scope_info(ofn)); nsh = _fn_args(nfn) | set().union(*_fn_scope_info(nfn))
     old_map = {t.id: s.value for s in ofn.body if (t := _single_target_name(s)) is not None and s.value is not None}
@@ -369,10 +370,7 @@ def _helper_poll_kw_assigns(old_tree: ast.Module, new_tree: ast.Module, ofn: ast
         if isinstance(oval, ast.Await) != isinstance(s.value, ast.Await): continue
         oc, nc = _unwrap_call(oval), _unwrap_call(s.value)
         if not (isinstance(oc, ast.Call) and isinstance(nc, ast.Call) and isinstance(oc.func, ast.Name) and isinstance(nc.func, ast.Name) and oc.func.id == nc.func.id): continue
-        hn = nc.func.id
-        if hn not in common or hn in osh or hn in nsh: continue
-        oh, nh = ohs[hn], nhs[hn]
-        if type(oh) is not type(nh): continue
+        if (hn := nc.func.id) not in common or hn in osh or hn in nsh or type(oh := ohs[hn]) is not type(nh := nhs[hn]): continue
         if len(oc.args) != len(nc.args) or any(ast.dump(a) != ast.dump(b) for a, b in zip(oc.args, nc.args)): continue
         if any(k.arg is None for k in (*oc.keywords, *nc.keywords)): continue
         okw, nkw = {k.arg: k.value for k in oc.keywords if k.arg}, {k.arg: k.value for k in nc.keywords if k.arg}
