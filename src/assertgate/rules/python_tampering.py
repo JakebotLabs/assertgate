@@ -273,27 +273,18 @@ def _with_patch_wrapped_assigns(new_tree: ast.Module, ofn: ast.FunctionDef | ast
     return out
 def _module_helpers(tree: ast.Module) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
     star, rebound = _mod_rebound(tree); cnt: Counter[str] = Counter(); defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
-    if star: return {}
-    for s in tree.body:
-        if isinstance(s, _FN) and not s.name.startswith("test_"): cnt[s.name] += 1; defs[s.name] = s
+    [defs.__setitem__(s.name, s) or cnt.__setitem__(s.name, cnt[s.name] + 1) for s in (() if star else tree.body) if isinstance(s, _FN) and not s.name.startswith("test_")]
     return {k: v for k, v in defs.items() if cnt[k] == 1 and k not in rebound}
-_is_none_const = lambda node: isinstance(node, ast.Constant) and node.value is None
-_is_pure_lambda = lambda node: isinstance(node, ast.Lambda) and not any(isinstance(n, (ast.Call, ast.NamedExpr, ast.Yield, ast.YieldFrom, ast.Await)) or (isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))) for n in ast.walk(node.body))
+_is_none_const, _is_pure_lambda = (lambda node: isinstance(node, ast.Constant) and node.value is None), (lambda node: isinstance(node, ast.Lambda) and not any(isinstance(n, (ast.Call, ast.NamedExpr, ast.Yield, ast.YieldFrom, ast.Await)) or (isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))) for n in ast.walk(node.body)))
 def _param_defaults_map(args: ast.arguments) -> tuple[dict[str, ast.expr | None], dict[str, ast.expr | None]]:
-    pos = args.posonlyargs + args.args; pad = [None] * (len(pos) - len(args.defaults)) + list(args.defaults)
-    return {a.arg: d for a, d in zip(pos, pad)}, {a.arg: d for a, d in zip(args.kwonlyargs, args.kw_defaults)}
+    pos = args.posonlyargs + args.args; pad = [None] * (len(pos) - len(args.defaults)) + list(args.defaults); return {a.arg: d for a, d in zip(pos, pad)}, {a.arg: d for a, d in zip(args.kwonlyargs, args.kw_defaults)}
 def _added_none_params_ok(oh: ast.FunctionDef | ast.AsyncFunctionDef, nh: ast.FunctionDef | ast.AsyncFunctionDef, extra: set[str]) -> bool:
-    oa, na = oh.args, nh.args
-    if (oa.vararg.arg if oa.vararg else None) != (na.vararg.arg if na.vararg else None) or (oa.kwarg.arg if oa.kwarg else None) != (na.kwarg.arg if na.kwarg else None): return False
-    if [a.arg for a in oa.posonlyargs] != [a.arg for a in na.posonlyargs]: return False
-    op_names, np_names = [a.arg for a in oa.args], [a.arg for a in na.args]
-    if np_names[: len(op_names)] != op_names: return False
-    op_def, ok_def = _param_defaults_map(oa); np_def, nk_def = _param_defaults_map(na)
-    same_def = lambda a, b: (a is None and b is None) or (a is not None and b is not None and ast.dump(a) == ast.dump(b))
+    oa, na = oh.args, nh.args; op_names, np_names = [a.arg for a in oa.args], [a.arg for a in na.args]
+    if (oa.vararg.arg if oa.vararg else None) != (na.vararg.arg if na.vararg else None) or (oa.kwarg.arg if oa.kwarg else None) != (na.kwarg.arg if na.kwarg else None) or [a.arg for a in oa.posonlyargs] != [a.arg for a in na.posonlyargs] or np_names[: len(op_names)] != op_names: return False
+    op_def, ok_def = _param_defaults_map(oa); np_def, nk_def = _param_defaults_map(na); same_def = lambda a, b: (a is None and b is None) or (a is not None and b is not None and ast.dump(a) == ast.dump(b))
     if any(not same_def(op_def[k], np_def[k]) for k in op_def) or any(k not in nk_def or not same_def(ok_def[k], nk_def[k]) for k in ok_def): return False
-    extras_pos = np_names[len(op_names) :]; extras_kw = [k for k in nk_def if k not in ok_def]; all_extras = extras_pos + extras_kw
-    if set(all_extras) != extra or len(all_extras) != len(extra): return False
-    return all(_is_none_const(np_def[k] if k in extras_pos else nk_def[k]) for k in extra)
+    extras_pos = np_names[len(op_names) :]; all_extras = extras_pos + [k for k in nk_def if k not in ok_def]
+    return set(all_extras) == extra and len(all_extras) == len(extra) and all(_is_none_const(np_def[k] if k in extras_pos else nk_def[k]) for k in extra)
 def _poll_if_ok(node: ast.AST, kw_names: set[str], ret_vars: set[str], allowed: set[int], allowed_rv: set[int]) -> int:
     used: set[str] = set()
     def ev(n: ast.AST) -> tuple[int, set[str]]:
@@ -328,8 +319,8 @@ def _poll_if_ok(node: ast.AST, kw_names: set[str], ret_vars: set[str], allowed: 
     code, called = ev(node)
     if code != 2 or not (used <= called) or any(ev_none(node, {k}) < 0 for k in (kw_names if len(kw_names) > 1 else ())): return -1
     return nv if (nv := ev_none(node, kw_names)) in (0, 1) else -1
-def _one_shot(stmts: list[ast.stmt], none_if: dict[int, int], in_loop: bool = False) -> str | None:
-    for s in stmts:
+def _one_shot(stmts: list[ast.stmt], none_if: dict[int, int], in_loop: bool = False, old_s: list[ast.stmt] | tuple[ast.stmt, ...] = (), w_ctx: tuple[dict[str, str], dict[str, str], set[str], frozenset[str]] | None = None) -> str | None:
+    for i, s in enumerate(stmts):
         if isinstance(s, ast.Return): return "ret"
         if isinstance(s, (ast.Raise, ast.Continue, ast.Match)): return None
         if isinstance(s, ast.Break): return "brk" if in_loop else None
@@ -340,9 +331,18 @@ def _one_shot(stmts: list[ast.stmt], none_if: dict[int, int], in_loop: bool = Fa
             if id(s) in none_if: r = _one_shot(s.body if none_if[id(s)] else s.orelse, none_if, in_loop)
             else:
                 rb, ro = _one_shot(s.body, none_if, in_loop), (_one_shot(s.orelse, none_if, in_loop) if s.orelse else "fall")
-                if rb is None or ro is None or (rb != ro and "brk" in (rb, ro) and "ret" not in (rb, ro)): return None
+                if rb is None or ro is None or (rb != ro and "brk" in (rb, ro)): return None
                 r = rb if rb == ro else "fall"
-        elif isinstance(s, (ast.With, ast.AsyncWith)): r = _one_shot(s.body, none_if, in_loop)
+        elif isinstance(s, (ast.With, ast.AsyncWith)):
+            if in_loop or w_ctx is None or i != len(stmts) - 1 or i != len(old_s) - 1 or type(ow := old_s[i]) is not type(s) or [ast.dump(x) for x in old_s[:i]] != [ast.dump(x) for x in stmts[:i]] or [ast.dump(it) for it in ow.items] != [ast.dump(it) for it in s.items]: return None
+            oa, na, mrb, sb0 = w_ctx; sb = set(sb0); ok_n = lambda nd: not any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in sb and (not oa.get(n.id) or oa.get(n.id) != na.get(n.id) or n.id in mrb) for n in ast.walk(nd))
+            for ps in stmts[:i]:
+                if not ok_n(ps): return None
+                sb.update(_block_binds(ps))
+            for it in s.items:
+                if not ok_n(it.context_expr): return None
+                sb.update(n.id for n in ast.walk(it.optional_vars) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)) if it.optional_vars is not None else None
+            r = _one_shot(s.body, none_if, False, ow.body, (oa, na, mrb, frozenset(sb)))
         elif isinstance(s, ast.While):
             cv = _const_val(s.test)
             if cv[0] and not cv[1]: r = _one_shot(s.orelse, none_if, in_loop)
@@ -391,7 +391,7 @@ def _no_fallthrough(stmts: list[ast.stmt], allow_raise: bool = True) -> bool:
         if isinstance(s, (ast.For, ast.AsyncFor, ast.While)) and not _has_exit(s.body, not allow_raise) and ((isinstance(s, ast.While) and (cv := _const_val(s.test))[0] and bool(cv[1])) or _no_fallthrough(s.orelse, allow_raise)): return True
         if isinstance(s, (ast.Try, ast.TryStar)) and (_no_fallthrough(s.finalbody, allow_raise) or (all(_no_fallthrough(h.body, allow_raise) for h in s.handlers) and (_no_fallthrough(s.body, allow_raise) or (bool(s.orelse) and _no_fallthrough(s.orelse, allow_raise))))): return True
     return False
-def _is_pure_poll_guard(oh: ast.FunctionDef | ast.AsyncFunctionDef, nh: ast.FunctionDef | ast.AsyncFunctionDef, kw_names: set[str]) -> bool:
+def _is_pure_poll_guard(oh: ast.FunctionDef | ast.AsyncFunctionDef, nh: ast.FunctionDef | ast.AsyncFunctionDef, kw_names: set[str], old_a: dict[str, str], new_a: dict[str, str], mod_rb: set[str]) -> bool:
     ocnt, ovals, oblocked, o_rets = _scope_ret_info(oh); store_cnt, assign_val, nblocked, n_rets = _scope_ret_info(nh)
     if not o_rets or not n_rets or not _no_fallthrough(oh.body) or not _no_fallthrough(nh.body): return False
     o_ret_ids = {id(r.value) for r in o_rets if r.value is not None}
@@ -419,11 +419,11 @@ def _is_pure_poll_guard(oh: ast.FunctionDef | ast.AsyncFunctionDef, nh: ast.Func
             none_if[id(n)] = nv
     for n in ast.walk(mod):
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and ((n.id in kw_names and id(n) not in allowed) or (n.id in ret_vars and id(n) not in allowed_rv)): return False
-    return _one_shot(nh.body, none_if) == "ret"
+    return _one_shot(nh.body, none_if, False, oh.body, (old_a, new_a, mod_rb, frozenset(_fn_args(oh)))) == "ret"
 def _helper_poll_kw_assigns(old_tree: ast.Module, new_tree: ast.Module, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, old_a: dict[str, str], new_a: dict[str, str]) -> set[str]:
     ohs, nhs = _module_helpers(old_tree), _module_helpers(new_tree)
     if not (common := ohs.keys() & nhs.keys()): return set()
-    ocnt, obad = _single_assign_info(ofn, old_a); ncnt, nbad = _single_assign_info(nfn, new_a)
+    mod_rb = _mod_rebound(old_tree, True)[1] | _mod_rebound(new_tree, True)[1]; ocnt, obad = _single_assign_info(ofn, old_a); ncnt, nbad = _single_assign_info(nfn, new_a)
     osh = _fn_args(ofn) | set().union(*_fn_scope_info(ofn)); nsh = _fn_args(nfn) | set().union(*_fn_scope_info(nfn))
     old_map = {t.id: s.value for s in ofn.body if (t := _single_target_name(s)) is not None and s.value is not None}
     out: set[str] = set()
@@ -440,7 +440,7 @@ def _helper_poll_kw_assigns(old_tree: ast.Module, new_tree: ast.Module, ofn: ast
         okw, nkw = {k.arg: k.value for k in oc.keywords if k.arg}, {k.arg: k.value for k in nc.keywords if k.arg}
         if not (okw.keys() < nkw.keys()) or any(ast.dump(okw[k]) != ast.dump(nkw[k]) for k in okw): continue
         extra = {k: nkw[k] for k in nkw if k not in okw}
-        if all(_is_pure_lambda(v) for v in extra.values()) and _added_none_params_ok(oh, nh, set(extra)) and _is_pure_poll_guard(oh, nh, set(extra)): out.add(nm)
+        if all(_is_pure_lambda(v) for v in extra.values()) and _added_none_params_ok(oh, nh, set(extra)) and _is_pure_poll_guard(oh, nh, set(extra), old_a, new_a, mod_rb): out.add(nm)
     return out
 def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str], reasoned: set[int], skip_env: set[str] | None = None):
     fn_a = dict(mod_a); _pop_fn_args(fn_a, fn); asserts = raises = taut = 0; strong: Counter[_Sig] = Counter(); strong_lines: dict[_Sig, int] = {}; weak: Counter[str] = Counter(); eq_pairs: dict[_Sig, list[tuple[ast.expr, ast.expr]]] = {}; full_eq: list[tuple[ast.expr, ast.expr]] = []
