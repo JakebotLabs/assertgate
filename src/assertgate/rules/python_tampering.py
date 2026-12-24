@@ -243,12 +243,24 @@ def _patch_targets(items: list[ast.withitem], aliases: dict[str, str], shadowed:
             full = f"{bc}.{full}" if (base is not None and (bc := _chain(base))) else full
         targets.append((full, arg.value.rsplit(".", 1)[-1]))
     return targets
-def _with_patch_wrapped_assigns(ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, old_a: dict[str, str], new_a: dict[str, str]) -> set[str]:
+def _mod_rebound(tree: ast.Module, skip_imports: bool = False) -> tuple[bool, set[str]]:
+    rebound: set[str] = set(); star = False
+    def walk_top(node: ast.AST) -> None:
+        nonlocal star
+        if isinstance(node, (*_FN, ast.ClassDef, ast.Lambda)): return
+        if isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names): star = True
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)) and (rn := _root_name(node.value)): rebound.add(rn)
+        [walk_top(ch) for ch in ast.iter_child_nodes(node)]
+    for s in tree.body:
+        if not isinstance(s, (*_FN, ast.ClassDef)): walk_top(s)
+        rebound.update(_block_binds(s) - {s.name} if isinstance(s, _FN) else (() if skip_imports and isinstance(s, (ast.Import, ast.ImportFrom)) else _block_binds(s)))
+    return star, rebound
+def _with_patch_wrapped_assigns(new_tree: ast.Module, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, old_a: dict[str, str], new_a: dict[str, str]) -> set[str]:
     ocnt, obad = _single_assign_info(ofn, old_a); ncnt, nbad = _single_assign_info(nfn, new_a)
     old_top = {t.id: ast.dump(s.value) for s in ofn.body if (t := _single_target_name(s)) is not None and s.value is not None and _unwrap_call(s.value) is not None}
-    if not old_top: return set()
+    if not old_top or (mr := _mod_rebound(new_tree, True))[0]: return set()
     globs, nonlocs, locs = _fn_scope_info(nfn)
-    shadowed = globs | nonlocs | locs | _fn_args(nfn) | {n.id for n in ast.walk(nfn) if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))}
+    shadowed = mr[1] | globs | nonlocs | locs | _fn_args(nfn) | {n.id for n in ast.walk(nfn) if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))}
     out: set[str] = set()
     def walk_with(stmts: list[ast.stmt], patched: list[tuple[str, str]]) -> None:
         for s in stmts:
@@ -265,15 +277,10 @@ def _with_patch_wrapped_assigns(ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn
         if isinstance(s, (ast.With, ast.AsyncWith)) and (pts := _patch_targets(s.items, new_a, shadowed)) is not None: walk_with(s.body, pts)
     return out
 def _module_helpers(tree: ast.Module) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
-    cnt: Counter[str] = Counter(); defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}; rebound: set[str] = set()
+    star, rebound = _mod_rebound(tree); cnt: Counter[str] = Counter(); defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    if star: return {}
     for s in tree.body:
         if isinstance(s, _FN) and not s.name.startswith("test_"): cnt[s.name] += 1; defs[s.name] = s
-        elif isinstance(s, (ast.ClassDef, ast.Import, ast.ImportFrom)):
-            names = [s.name] if isinstance(s, ast.ClassDef) else [a.asname or a.name.split(".", 1)[0] for a in s.names if a.name != "*"]
-            rebound.update(names)
-        elif isinstance(s, (ast.Assign, ast.AnnAssign)):
-            tgts = s.targets if isinstance(s, ast.Assign) else [s.target]
-            rebound.update(n.id for t in tgts for n in ast.walk(t) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
     return {k: v for k, v in defs.items() if cnt[k] == 1 and k not in rebound}
 _is_none_const = lambda node: isinstance(node, ast.Constant) and node.value is None
 _is_pure_lambda = lambda node: isinstance(node, ast.Lambda) and not any(isinstance(n, (ast.Call, ast.NamedExpr, ast.Yield, ast.YieldFrom, ast.Await)) or (isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))) for n in ast.walk(node.body))
@@ -513,7 +520,7 @@ def scan_python_tampering(path: str, old_src: str, new_src: str) -> list[Finding
         matched_new.add(nq); nfn, ncls = new_t[nq]
         if nq != oq: renames[f"<module>.{oq}"] = f"<module>.{nq}"
         if _fn_allows(nfn, reasoned): continue
-        if skip_env := _stable_call_fixtures(ofn, nfn, old_a, new_a) | _with_patch_wrapped_assigns(ofn, nfn, old_a, new_a) | _helper_poll_kw_assigns(old_tree, new_tree, ofn, nfn, old_a, new_a):
+        if skip_env := _stable_call_fixtures(ofn, nfn, old_a, new_a) | _with_patch_wrapped_assigns(new_tree, ofn, nfn, old_a, new_a) | _helper_poll_kw_assigns(old_tree, new_tree, ofn, nfn, old_a, new_a):
             oa, ora, os_, _, ow, osk, ot, o_eq, _ = _fn_metrics(ofn, ocls, old_a, old_r, skip_env)
         na, nra, ns, nsl, nw, nsk, nt, _, n_full = _fn_metrics(nfn, ncls, new_a, reasoned, skip_env)
         if na < oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"assertions reduced: {oa} -> {na}", nq))
