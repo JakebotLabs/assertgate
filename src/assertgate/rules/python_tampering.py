@@ -294,11 +294,11 @@ def _added_none_params_ok(oh: ast.FunctionDef | ast.AsyncFunctionDef, nh: ast.Fu
     extras_pos = np_names[len(op_names) :]; extras_kw = [k for k in nk_def if k not in ok_def]; all_extras = extras_pos + extras_kw
     if set(all_extras) != extra or len(all_extras) != len(extra): return False
     return all(_is_none_const(np_def[k] if k in extras_pos else nk_def[k]) for k in extra)
-def _poll_if_ok(node: ast.AST, kw_names: set[str], ret_vars: set[str], allowed: set[int], allowed_rv: set[int]) -> bool:
+def _poll_if_ok(node: ast.AST, kw_names: set[str], ret_vars: set[str], allowed: set[int], allowed_rv: set[int]) -> int:
     used: set[str] = set()
     def ev(n: ast.AST) -> tuple[int, set[str]]:
         if isinstance(n, ast.BoolOp) and isinstance(n.op, (ast.And, ast.Or)):
-            stop, rs = (0 if isinstance(n.op, ast.And) else 1), [ev(v) for v in n.values]
+            stop, rs = int(isinstance(n.op, ast.Or)), [ev(v) for v in n.values]
             if any(c < 0 for c, _ in rs): return -1, set()
             if any(c == stop for c, _ in rs): return stop, set()
             cs = set().union(*(s for c, s in rs if c == 2)); return (2, cs) if cs else (1 - stop, set())
@@ -310,7 +310,58 @@ def _poll_if_ok(node: ast.AST, kw_names: set[str], ret_vars: set[str], allowed: 
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in kw_names and len(n.args) == 1 and not n.keywords and isinstance(n.args[0], ast.Name) and n.args[0].id in ret_vars:
             allowed.add(id(n.func)); allowed_rv.add(id(n.args[0])); used.add(n.func.id); return 2, {n.func.id}
         return -1, set()
-    code, called = ev(node); return code == 2 and used <= called
+    def ev_none(n: ast.AST, ns: set[str]) -> int:
+        if isinstance(n, ast.BoolOp) and isinstance(n.op, (ast.And, ast.Or)):
+            stop, unk = int(isinstance(n.op, ast.Or)), False
+            for v in n.values:
+                if (c := ev_none(v, ns)) < 0: return -1
+                if c == stop: return stop
+                unk |= c == 2
+            return 2 if unk else 1 - stop
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not): return c if (c := ev_none(n.operand, ns)) in (-1, 2) else 1 - c
+        if isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.ops[0], (ast.Is, ast.IsNot)):
+            nm = n.left if isinstance(n.left, ast.Name) and n.left.id in kw_names else n.comparators[0]
+            return int(isinstance(n.ops[0], ast.Is) == (isinstance(nm, ast.Name) and nm.id in ns))
+        if isinstance(n, ast.Name) and n.id in kw_names: return int(n.id not in ns)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in kw_names: return -1 if n.func.id in ns else 2
+        return -1
+    code, called = ev(node)
+    if code != 2 or not (used <= called) or any(ev_none(node, {k}) < 0 for k in (kw_names if len(kw_names) > 1 else ())): return -1
+    return nv if (nv := ev_none(node, kw_names)) in (0, 1) else -1
+def _one_shot(stmts: list[ast.stmt], none_if: dict[int, int], in_loop: bool = False) -> str | None:
+    for s in stmts:
+        if isinstance(s, ast.Return): return "ret"
+        if isinstance(s, (ast.Raise, ast.Continue, ast.Match)): return None
+        if isinstance(s, ast.Break): return "brk" if in_loop else None
+        if isinstance(s, (*_FN, ast.ClassDef, ast.For, ast.AsyncFor)):
+            if any(id(n) in none_if or (isinstance(s, (ast.For, ast.AsyncFor)) and isinstance(n, ast.Raise)) for n in ast.walk(s)): return None
+            continue
+        if isinstance(s, ast.If):
+            if id(s) in none_if: r = _one_shot(s.body if none_if[id(s)] else s.orelse, none_if, in_loop)
+            else:
+                rb, ro = _one_shot(s.body, none_if, in_loop), (_one_shot(s.orelse, none_if, in_loop) if s.orelse else "fall")
+                if rb is None or ro is None or (rb != ro and "brk" in (rb, ro) and "ret" not in (rb, ro)): return None
+                r = rb if rb == ro else "fall"
+        elif isinstance(s, (ast.With, ast.AsyncWith)): r = _one_shot(s.body, none_if, in_loop)
+        elif isinstance(s, ast.While):
+            cv = _const_val(s.test)
+            if cv[0] and not cv[1]: r = _one_shot(s.orelse, none_if, in_loop)
+            elif (rb := _one_shot(s.body, none_if, True)) not in ("ret", "brk"): return None
+            elif cv[0]: r = "ret" if rb == "ret" else "fall"
+            else:
+                ro = _one_shot(s.orelse, none_if, in_loop) if s.orelse else "fall"
+                r = None if ro is None or (ro == "brk" and rb != "brk") else (rb if rb == ro else "fall")
+        elif isinstance(s, (ast.Try, ast.TryStar)):
+            rf = _one_shot(s.finalbody, none_if, in_loop) if s.finalbody else "fall"
+            if rf != "fall": r = rf
+            else:
+                rb = _one_shot(s.body, none_if, in_loop)
+                main = (_one_shot(s.orelse, none_if, in_loop) if s.orelse else "fall") if rb == "fall" else rb
+                ps = [main, *(_one_shot(h.body, none_if, in_loop) for h in s.handlers)]
+                r = None if any(p is None for p in ps) else ("ret" if all(p == "ret" for p in ps) else ("brk" if all(p == "brk" for p in ps) else ("fall" if all(p in ("ret", "fall") for p in ps) else None)))
+        else: continue
+        if r != "fall": return r
+    return "fall"
 def _scope_ret_info(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[Counter[str], dict[str, ast.expr], set[str], list[ast.Return]]:
     globs, nonlocs, _ = _fn_scope_info(fn); blocked = globs | nonlocs | _fn_args(fn)
     cnt: Counter[str] = Counter(); vals: dict[str, ast.expr] = {}; rets: list[ast.Return] = []
@@ -360,16 +411,15 @@ def _is_pure_poll_guard(oh: ast.FunctionDef | ast.AsyncFunctionDef, nh: ast.Func
         if isinstance(v, ast.Name) and v.id not in nblocked and store_cnt[v.id] == 1 and (av := assign_val.get(v.id)) is not None and pure_bind(v.id, av) and ast.dump(av) in old_rets:
             ret_vars.add(v.id); allowed_rv.add(id(v))
         elif ast.dump(v) not in old_rets: return False
-    allowed: set[int] = set(); mod = ast.Module(body=nh.body, type_ignores=[])
+    allowed: set[int] = set(); none_if: dict[int, int] = {}; mod = ast.Module(body=nh.body, type_ignores=[])
     for n in ast.walk(mod):
         if isinstance(n, ast.If) and any(isinstance(x, ast.Name) and x.id in kw_names for x in ast.walk(n.test)):
-            if not _poll_if_ok(n.test, kw_names, ret_vars, allowed, allowed_rv): return False
+            if (nv := _poll_if_ok(n.test, kw_names, ret_vars, allowed, allowed_rv)) < 0: return False
             if any(not isinstance(st, (ast.Return, ast.Break, ast.Continue, ast.Pass)) for st in (*n.body, *n.orelse)): return False
+            none_if[id(n)] = nv
     for n in ast.walk(mod):
-        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
-            if n.id in kw_names and id(n) not in allowed: return False
-            if n.id in ret_vars and id(n) not in allowed_rv: return False
-    return True
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and ((n.id in kw_names and id(n) not in allowed) or (n.id in ret_vars and id(n) not in allowed_rv)): return False
+    return _one_shot(nh.body, none_if) == "ret"
 def _helper_poll_kw_assigns(old_tree: ast.Module, new_tree: ast.Module, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, old_a: dict[str, str], new_a: dict[str, str]) -> set[str]:
     ohs, nhs = _module_helpers(old_tree), _module_helpers(new_tree)
     if not (common := ohs.keys() & nhs.keys()): return set()
