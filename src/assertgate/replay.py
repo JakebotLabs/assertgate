@@ -5,6 +5,14 @@ from collections.abc import Callable
 from pathlib import Path
 from assertgate.models import Finding, RuleId, Severity
 DEFAULT_REPLAY_TIMEOUT, _BAD_REF_RE, _TEST_SCOPE_DIRS = 120.0, re.compile(r"[\s:\x00-\x1f\x7f]"), frozenset({"tests", "test", "__tests__", "__fixtures__", "fixtures", "__mocks__"})
+_SCRUBBED_ENV_KEYS = frozenset({"ASSERTGATE_API_KEY", "ASSERTGATE_CRITIC_API_KEY"})
+def _replay_env(*, is_git: bool = False) -> dict[str, str]:
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in _SCRUBBED_ENV_KEYS and not (k.startswith("ASSERTGATE_") and (k.endswith("_KEY") or k.endswith("_TOKEN")))
+    }
+    if is_git: env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
 _DEP_DIRS, _SKIP_WALK_DIRS, _PROD_DIRS, _FIXTURE_DIRS = frozenset({"node_modules", ".venv", "venv"}), frozenset({".git", "__pycache__", ".pytest_cache", ".tox"}), frozenset({"src", "lib", "app", "pkg"}), frozenset({"__fixtures__", "fixtures", "__mocks__"})
 _SCRIPT_EXTS, _JS_EXTS = frozenset({".js", ".cjs", ".mjs", ".ts", ".cts", ".mts", ".py", ".sh", ".bash"}), (".js", ".cjs", ".mjs", ".ts", ".cts", ".mts")
 _RUNNER_CONFIG_RE = re.compile(r"^(?:package\.json|\.npmrc|\.yarnrc(?:\.ya?ml)?|pnpm-workspace\.yaml|pyproject\.toml|\.?pytest\.ini|setup\.cfg|tox\.ini|noxfile\.py|makefile|gnumakefile|justfile|deno\.jsonc?|bunfig\.toml|tsconfig(?:\.[^/]+)?\.json|babel\.config\.[^/]+|\.babelrc(?:\.[^/]+)?|(?:jest|vitest|vite|ava|playwright|cypress|karma|rollup|esbuild|tsup|webpack)\.config\.[^/]+|vitest\.workspace\.[^/]+|(?:jest|vitest)\.setup\.[^/]+|karma\.conf\.[^/]+|\.mocharc(?:\.[^/]+)?|\.taprc(?:\.[^/]+)?|setuptests?\.[cm]?[jt]sx?)$", re.I)
@@ -21,7 +29,7 @@ def _in_test_scope(path: str, is_test_file_fn: Callable[[str], bool]) -> bool:
 def _in_replay_scope(path: str, is_test_file_fn: Callable[[str], bool]) -> bool:
     return _in_test_scope(path, is_test_file_fn) or bool(_RUNNER_CONFIG_RE.fullmatch(path.lower().rsplit("/", 1)[-1]))
 def _list_tree(repo_dir: Path, ref: str) -> list[str]:
-    if (proc := subprocess.run(["git", "-C", str(repo_dir), "ls-tree", "-r", "-z", "--name-only", _check_ref(ref)], capture_output=True, check=False, timeout=30)).returncode != 0: raise RuntimeError(proc.stderr.decode("utf-8", "replace").strip() or f"git ls-tree exit {proc.returncode}")
+    if (proc := subprocess.run(["git", "-C", str(repo_dir), "ls-tree", "-r", "-z", "--name-only", _check_ref(ref)], capture_output=True, check=False, timeout=30, env=_replay_env(is_git=True))).returncode != 0: raise RuntimeError(proc.stderr.decode("utf-8", "replace").strip() or f"git ls-tree exit {proc.returncode}")
     return [_check_rel_path(raw.decode("utf-8", "surrogateescape")) for raw in proc.stdout.split(b"\x00") if raw]
 def _walk_parent(wt_root: Path, rel_path: str, *, drop_non_dir: bool) -> Path | None:
     cur, parts = wt_root, rel_path.split("/")
@@ -34,7 +42,7 @@ def _remove_rel(wt_root: Path, rel_path: str) -> None:
 def _prepare_target(wt_root: Path, rel_path: str) -> None:
     if (t := _walk_parent(wt_root, rel_path, drop_non_dir=True)) is not None and t.is_dir() and not t.is_symlink(): shutil.rmtree(t)
 def _checkout_paths(wt_dir: Path, ref: str, paths: list[str]) -> None:
-    if paths and (proc := subprocess.run(["git", "-C", str(wt_dir), "checkout", ref, "--pathspec-from-file=-", "--pathspec-file-nul"], input="\0".join(paths).encode("utf-8"), capture_output=True, check=False, timeout=60)).returncode != 0: raise RuntimeError(proc.stderr.decode("utf-8", "replace").strip() or f"checkout base tests exit {proc.returncode}")
+    if paths and (proc := subprocess.run(["git", "-C", str(wt_dir), "checkout", ref, "--pathspec-from-file=-", "--pathspec-file-nul"], input="\0".join(paths).encode("utf-8"), capture_output=True, check=False, timeout=60, env=_replay_env(is_git=True))).returncode != 0: raise RuntimeError(proc.stderr.decode("utf-8", "replace").strip() or f"checkout base tests exit {proc.returncode}")
 def _extract_cmd_paths(text: str, cfg_dir: str, base_set: set[str], found: set[str]) -> None:
     for line in text.splitlines():
         cur = cfg_dir
@@ -107,7 +115,7 @@ def replay_base_tests(repo_dir: Path, base_ref: str, head_ref: str, cmd: str, *,
     with tempfile.TemporaryDirectory(prefix="assertgate-replay-") as tmp:
         wt_dir, wt_added, linked = Path(tmp) / "wt", False, []
         try:
-            if (add := subprocess.run(["git", "-C", str(repo_dir), "worktree", "add", "--detach", str(wt_dir), clean_head], capture_output=True, check=False, timeout=60)).returncode != 0: raise RuntimeError(add.stderr.decode("utf-8", "replace").strip() or f"worktree add exit {add.returncode}")
+            if (add := subprocess.run(["git", "-C", str(repo_dir), "worktree", "add", "--detach", str(wt_dir), clean_head], capture_output=True, check=False, timeout=60, env=_replay_env(is_git=True))).returncode != 0: raise RuntimeError(add.stderr.decode("utf-8", "replace").strip() or f"worktree add exit {add.returncode}")
             wt_added = True
             for rel in (*head_remove, *head_only_deps): _remove_rel(wt_dir, rel)
             for rel in base_restore: _prepare_target(wt_dir, rel)
@@ -115,7 +123,7 @@ def replay_base_tests(repo_dir: Path, base_ref: str, head_ref: str, cmd: str, *,
             if delegated := _delegated_paths(wt_dir, base_restore, set(base_tree), cmd):
                 for r in delegated: _remove_rel(wt_dir, r); _prepare_target(wt_dir, r)
                 _checkout_paths(wt_dir, clean_base, delegated)
-            linked = _link_dep_dirs(repo_dir, wt_dir, set(head_only_deps)); proc = subprocess.run(cmd, cwd=wt_dir, shell=True, capture_output=True, text=True, timeout=timeout, check=False)
+            linked = _link_dep_dirs(repo_dir, wt_dir, set(head_only_deps)); proc = subprocess.run(cmd, cwd=wt_dir, shell=True, capture_output=True, text=True, timeout=timeout, check=False, env=_replay_env())
             if proc.returncode == 0: return [], [], None
             lines = [ln.strip() for ln in f"{proc.stderr}\n{proc.stdout}".splitlines() if ln.strip()]; suffix = f": {lines[-1][:240]}" if lines else ""
             if proc.returncode == 127: return [], [f"replay-base-tests failed: command not found (exit 127){suffix}"], None
@@ -124,4 +132,4 @@ def replay_base_tests(repo_dir: Path, base_ref: str, head_ref: str, cmd: str, *,
         except (OSError, RuntimeError, ValueError) as exc: return [], [f"replay-base-tests failed: {exc}"], None
         finally:
             for link in reversed(linked): link.is_symlink() and link.unlink()
-            if wt_added: subprocess.run(["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(wt_dir)], capture_output=True, check=False, timeout=30)
+            if wt_added: subprocess.run(["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(wt_dir)], capture_output=True, check=False, timeout=30, env=_replay_env(is_git=True))

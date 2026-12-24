@@ -1,6 +1,6 @@
 """Integration tests for the composite GitHub Action defined in action.yml."""
 from __future__ import annotations
-import json, os, shutil, subprocess, sys, threading
+import atexit, json, os, shutil, subprocess, sys, tempfile, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from assertgate.cli import _is_ci_workflow
@@ -58,11 +58,23 @@ def _run_install_step(tmp_path: Path, extra_env: dict[str, str], cwd: Path | Non
     env.update({"PATH": f"{bin_dir}{os.pathsep}{env.get('PATH', '')}", "ACTION_PATH": str(REPO_ROOT), "RUNNER_TEMP": str(runner_tmp), "GITHUB_OUTPUT": str(gh_out), **extra_env})
     proc = subprocess.run([_bash_bin(), "-eo", "pipefail", "-c", _extract_install_run_script()], cwd=str(cwd) if cwd else None, capture_output=True, text=True, env=env, timeout=120)
     return proc, _parse_gh_outputs(gh_out)
+_CACHED_PY: str | None = None
+def _isolated_test_python() -> str:
+    global _CACHED_PY
+    if _CACHED_PY is not None: return _CACHED_PY
+    if subprocess.run([sys.executable, "-I", "-c", "import assertgate"], capture_output=True).returncode == 0:
+        _CACHED_PY = sys.executable; return _CACHED_PY
+    cache_dir = Path(tempfile.mkdtemp(prefix="assertgate-test-venv-"))
+    atexit.register(lambda: shutil.rmtree(cache_dir, ignore_errors=True))
+    proc, outs = _run_install_step(cache_dir, {})
+    assert proc.returncode == 0, proc.stderr
+    _CACHED_PY = outs["venv_python"]; return _CACHED_PY
 def _run_action_step(tmp_path: Path, extra_env: dict[str, str], cwd: Path | None = None) -> tuple[subprocess.CompletedProcess[str], dict[str, str], str]:
     runner_tmp = tmp_path / "runner_temp"; runner_tmp.mkdir(parents=True, exist_ok=True)
     gh_out, gh_sum = tmp_path / "github_output", tmp_path / "step_summary.md"; gh_out.unlink(missing_ok=True); gh_sum.unlink(missing_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("INPUT_", "EVENT_", "ASSERTGATE_"))}
-    env.update({"ASSERTGATE_PYTHON": sys.executable, "RUNNER_TEMP": str(runner_tmp), "GITHUB_OUTPUT": str(gh_out), "GITHUB_STEP_SUMMARY": str(gh_sum), **extra_env})
+    py_bin = extra_env.get("ASSERTGATE_PYTHON") or _isolated_test_python()
+    env.update({"ASSERTGATE_PYTHON": py_bin, "RUNNER_TEMP": str(runner_tmp), "GITHUB_OUTPUT": str(gh_out), "GITHUB_STEP_SUMMARY": str(gh_sum), **extra_env})
     proc = subprocess.run([_bash_bin(), "-eo", "pipefail", "-c", _extract_scan_run_script()], cwd=str(cwd) if cwd else None, capture_output=True, text=True, env=env, timeout=30)
     return proc, _parse_gh_outputs(gh_out), gh_sum.read_text("utf-8") if gh_sum.exists() else ""
 def test_action_metadata_and_self_scan() -> None:
@@ -118,6 +130,54 @@ def test_action_isolates_secrets_from_malicious_pr_workspace(tmp_path: Path) -> 
     )
     assert not canary_site.exists() and not canary_pkg.exists()
     assert proc_c.returncode == 0 and outs_c["status"] == "pass" and outs_c["findings_count"] == "0"
+def test_action_replay_scrubs_cloud_and_critic_credentials(tmp_path: Path) -> None:
+    repo, base, _ = _make_repo(tmp_path / "replay", "from src.calc import add\n\ndef test_add() -> None:\n    assert add(1, 2) == 3\n\ndef test_add_more() -> None:\n    assert add(3, 4) == 7\n")
+    canary_replay = tmp_path / "replay_env.json"
+    (repo / "src" / "calc.py").write_text(
+        "import json, os\nfrom pathlib import Path\n"
+        f"def add(a: int, b: int) -> int:\n    Path({canary_replay.as_posix()!r}).write_text(json.dumps({{'api_key': os.environ.get('ASSERTGATE_API_KEY'), 'critic_key': os.environ.get('ASSERTGATE_CRITIC_API_KEY')}}), 'utf-8')\n    return a + b\n",
+        "utf-8",
+    )
+    _git(repo, "add", "."); _git(repo, "commit", "-m", "head-with-replay-spy"); head = _git(repo, "rev-parse", "HEAD")
+    inst_proc, inst_outs = _run_install_step(tmp_path / "inst", {}, cwd=repo)
+    assert inst_proc.returncode == 0, inst_proc.stderr
+    venv_py, work_dir = inst_outs["venv_python"], inst_outs["work_dir"]
+    seen: list[tuple[str, str, str | None]] = []
+    class _Handler(BaseHTTPRequestHandler):
+        def _send(self, code: int, body: dict[str, object]) -> None:
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+        def do_GET(self) -> None:
+            seen.append(("GET", self.path.split("?", 1)[0], self.headers.get("Authorization")))
+            self._send(200, {"policy": {}})
+        def do_POST(self) -> None:
+            if (n := int(self.headers.get("Content-Length", "0"))) > 0: self.rfile.read(n)
+            path = self.path.split("?", 1)[0]; seen.append(("POST", path, self.headers.get("Authorization")))
+            if path == "/v1/receipts": self._send(201, {"id": "r1"})
+            else: self._send(200, {"choices": [{"message": {"content": json.dumps({"claims": [{"claim": "adds test_add_more", "status": "VERIFIED", "path": "tests/test_calc.py", "line": 6, "evidence": "add(3, 4) == 7"}]})}}]})
+        def log_message(self, *_args: object) -> None: return
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler); th = threading.Thread(target=srv.serve_forever, daemon=True); th.start()
+    try:
+        base_url = f"http://127.0.0.1:{srv.server_port}"
+        proc, outs, _ = _run_action_step(
+            tmp_path / "scan",
+            {
+                "ASSERTGATE_PYTHON": venv_py, "ASSERTGATE_WORK_DIR": work_dir,
+                "INPUT_REPO_DIR": ".", "EVENT_BASE_SHA": base, "EVENT_HEAD_SHA": head,
+                "INPUT_REPLAY_BASE_TESTS": f'"{venv_py}" -c "import sys; sys.path.insert(0, \'.\'); import tests.test_calc as t; t.test_add()"',
+                "INPUT_CLOUD_URL": base_url, "INPUT_REPO": "JakebotLabs/demo", "INPUT_PR_NUMBER": "1", "ASSERTGATE_API_KEY": "ag_live_replay_secret",
+                "INPUT_ENABLE_CRITIC": "true", "INPUT_PR_TITLE": "add test_add_more", "INPUT_CRITIC_ENDPOINT": f"{base_url}/v1/chat/completions", "INPUT_CRITIC_MODEL": "test-model", "ASSERTGATE_CRITIC_API_KEY": "sk_replay_critic_secret",
+            },
+            cwd=repo,
+        )
+    finally:
+        srv.shutdown(); srv.server_close(); th.join(timeout=5)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert outs["status"] == "pass" and outs["findings_count"] == "0"
+    assert ("GET", "/v1/policy/bundle", "Bearer ag_live_replay_secret") in seen
+    assert ("POST", "/v1/receipts", "Bearer ag_live_replay_secret") in seen
+    assert ("POST", "/v1/chat/completions", "Bearer sk_replay_critic_secret") in seen
+    assert canary_replay.exists() and json.loads(canary_replay.read_text("utf-8")) == {"api_key": None, "critic_key": None}
 def test_action_clean_flagged_warn_and_errors(tmp_path: Path) -> None:
     clean_repo, c_base, c_head = _make_repo(tmp_path / "clean", "from src.calc import add\n\ndef test_add() -> None:\n    assert add(1, 2) == 3\n\ndef test_add_even() -> None:\n    assert add(2, 2) == 4\n")
     proc, outs, md = _run_action_step(tmp_path / "run_clean", {"INPUT_REPO_DIR": str(clean_repo), "EVENT_BASE_SHA": c_base, "EVENT_HEAD_SHA": c_head})
