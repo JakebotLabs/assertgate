@@ -295,16 +295,22 @@ def _added_none_params_ok(oh: ast.FunctionDef | ast.AsyncFunctionDef, nh: ast.Fu
     if set(all_extras) != extra or len(all_extras) != len(extra): return False
     return all(_is_none_const(np_def[k] if k in extras_pos else nk_def[k]) for k in extra)
 def _poll_if_ok(node: ast.AST, kw_names: set[str], ret_vars: set[str], allowed: set[int], allowed_rv: set[int]) -> bool:
-    if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)): return all(_poll_if_ok(v, kw_names, ret_vars, allowed, allowed_rv) for v in node.values)
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not): return _poll_if_ok(node.operand, kw_names, ret_vars, allowed, allowed_rv)
-    if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Is, ast.IsNot)):
-        l, r = node.left, node.comparators[0]
-        if isinstance(l, ast.Name) and l.id in kw_names and _is_none_const(r): allowed.add(id(l)); return True
-        if isinstance(r, ast.Name) and r.id in kw_names and _is_none_const(l): allowed.add(id(r)); return True
-    if isinstance(node, ast.Name) and node.id in kw_names: allowed.add(id(node)); return True
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in kw_names and len(node.args) == 1 and not node.keywords and isinstance(node.args[0], ast.Name) and node.args[0].id in ret_vars:
-        allowed.add(id(node.func)); allowed_rv.add(id(node.args[0])); return True
-    return False
+    used: set[str] = set()
+    def ev(n: ast.AST) -> tuple[int, set[str]]:
+        if isinstance(n, ast.BoolOp) and isinstance(n.op, (ast.And, ast.Or)):
+            stop, rs = (0 if isinstance(n.op, ast.And) else 1), [ev(v) for v in n.values]
+            if any(c < 0 for c, _ in rs): return -1, set()
+            if any(c == stop for c, _ in rs): return stop, set()
+            cs = set().union(*(s for c, s in rs if c == 2)); return (2, cs) if cs else (1 - stop, set())
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not): c, s = ev(n.operand); return (-1, set()) if c < 0 else ((2, s) if c == 2 else (1 - c, set()))
+        if isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.ops[0], (ast.Is, ast.IsNot)):
+            l, r = n.left, n.comparators[0]; nm = l if isinstance(l, ast.Name) and l.id in kw_names and _is_none_const(r) else (r if isinstance(r, ast.Name) and r.id in kw_names and _is_none_const(l) else None)
+            if nm is not None: allowed.add(id(nm)); used.add(nm.id); return int(isinstance(n.ops[0], ast.IsNot)), set()
+        if isinstance(n, ast.Name) and n.id in kw_names: allowed.add(id(n)); used.add(n.id); return 1, set()
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in kw_names and len(n.args) == 1 and not n.keywords and isinstance(n.args[0], ast.Name) and n.args[0].id in ret_vars:
+            allowed.add(id(n.func)); allowed_rv.add(id(n.args[0])); used.add(n.func.id); return 2, {n.func.id}
+        return -1, set()
+    code, called = ev(node); return code == 2 and used <= called
 def _scope_ret_info(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[Counter[str], dict[str, ast.expr], set[str], list[ast.Return]]:
     globs, nonlocs, _ = _fn_scope_info(fn); blocked = globs | nonlocs | _fn_args(fn)
     cnt: Counter[str] = Counter(); vals: dict[str, ast.expr] = {}; rets: list[ast.Return] = []
