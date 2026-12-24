@@ -205,59 +205,35 @@ def test_new_test_in_preexisting_conditional_skip_suite() -> None:
 
 def test_tomatchobject_strengthening_and_recall_controls() -> None:
     old = (
-        "test('rejOk', async () => { await expect(result).rejects.toMatchObject({ code: 'E', cause: err }); });\n"
-        "test('resOk', async () => { await expect(result).resolves.toMatchObject({ id: 1 }); });\n"
-        "test('valOk', () => { expect(row).toMatchObject({ 'a': 1, }); });\n"
-        "test('shortOk', () => { expect(row).toMatchObject({ code }); });\n"
-        "test('nestedOk', () => { expect(err).toMatchObject({ cause: { code: 'E' } }); });\n"
-        "test('constOk', () => { const exp = { a: 1 }; expect(row).toMatchObject(exp); });\n"
-        "test('valChanged', () => { expect(row).toMatchObject({ a: 1 }); });\n"
-        "test('keyDropped', () => { expect(row).toMatchObject({ a: 1, b: 2 }); });\n"
-        "test('nestedDrop', () => { expect(err).toMatchObject({ cause: { code: 'E', sqlState: '1' } }); });\n"
-        "test('nestedChg', () => { expect(err).toMatchObject({ cause: { code: 'E' } }); });\n"
-        "test('nestedScalar', () => { expect(err).toMatchObject({ cause: { code: 'E' } }); });\n"
-        "test('spreadNew', () => { expect(row).toMatchObject({ a: 1 }); });\n"
-        "test('dupNew', () => { expect(row).toMatchObject({ a: 1 }); });\n"
-        "test('compNew', () => { expect(row).toMatchObject({ a: 1 }); });\n"
-        "test('protoNew', () => { expect(row).toMatchObject({ a: 1 }); });\n"
-        "test('getterNew', () => { expect(row).toMatchObject({ a: 1 }); });\n"
-        "test('modeRejToRes', async () => { await expect(p).rejects.toMatchObject({ a: 1 }); });\n"
-        "test('modeRejToVal', async () => { await expect(p).rejects.toMatchObject({ a: 1 }); });\n"
-        "test('modeAmbig', async () => { await expect(p).rejects.toMatchObject({ a: 1 }); expect(p).toMatchObject({ a: 1 }); });\n"
-        "test('targetChg', () => { expect(x).toMatchObject({ a: 1 }); });\n"
-        "test('emptyOld', () => { expect(row).toMatchObject({}); });\n"
-        "test('extraArg', () => { expect(row).toMatchObject({ a: 1 }); });\n"
-        "test('oneForTwo', () => { expect(row).toMatchObject({ a: 1 }); expect(row).toMatchObject({ a: 1 }); });\n"
-        "test('eqToMatch', () => { expect(row).toEqual({ a: 1 }); });\n"
+        "test('rejOk', async () => { await expect(result).rejects.toMatchObject({ code: 'E', cause: err }); });\ntest('resOk', async () => { await expect(result).resolves.toMatchObject({ id: 1 }); });\n"
+        "test('valOk', () => { expect(row).toMatchObject({ 'a': 1, }); });\ntest('shortOk', () => { expect(row).toMatchObject({ code }); });\n"
+        "test('nestedOk', () => { expect(err).toMatchObject({ cause: { code: 'E' } }); });\ntest('constOk', () => { const exp = { a: 1 }; expect(row).toMatchObject(exp); });\n"
+        "test('valChanged', () => { expect(row).toMatchObject({ a: 1 }); });\ntest('keyDropped', () => { expect(row).toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('nestedDrop', () => { expect(err).toMatchObject({ cause: { code: 'E', sqlState: '1' } }); });\ntest('nestedChg', () => { expect(err).toMatchObject({ cause: { code: 'E' } }); });\n"
+        "test('nestedScalar', () => { expect(err).toMatchObject({ cause: { code: 'E' } }); });\ntest('spreadNew', () => { expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('dupNew', () => { expect(row).toMatchObject({ a: 1 }); });\ntest('compNew', () => { expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('protoNew', () => { expect(row).toMatchObject({ a: 1 }); });\ntest('getterNew', () => { expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('modeRejToRes', async () => { await expect(p).rejects.toMatchObject({ a: 1 }); });\ntest('modeRejToVal', async () => { await expect(p).rejects.toMatchObject({ a: 1 }); });\n"
+        "test('modeAmbig', async () => { await expect(p).rejects.toMatchObject({ a: 1 }); expect(p).toMatchObject({ a: 1 }); });\ntest('targetChg', () => { expect(x).toMatchObject({ a: 1 }); });\n"
+        "test('emptyOld', () => { expect(row).toMatchObject({}); });\ntest('extraArg', () => { expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('oneForTwo', () => { expect(row).toMatchObject({ a: 1 }); expect(row).toMatchObject({ a: 1 }); });\ntest('eqToMatch', () => { expect(row).toEqual({ a: 1 }); });\n"
         "test('eqMix', () => { expect(row).toEqual({ a: 1 }); expect(row).toMatchObject({ a: 1 }); });\n"
         "test('assertDeepMix', () => { assert.deepEqual(row, { a: 1 }); expect(row).toMatchObject({ a: 1 }); });\n"
         "test('yodaAmbig', () => { expect(row).toMatchObject({ a: 1 }); expect({ a: 1 }).toMatchObject(row); });\n"
     )
     new = (
-        "test('rejOk', async () => { await expect(result).rejects.toMatchObject({ code: 'E', message: 'boom', cause: err }); });\n"
-        "test('resOk', async () => { await expect(result).resolves.toMatchObject({ id: 1, name: 'a' }); });\n"
-        "test('valOk', () => { expect(row).toMatchObject({ a: 1, b: 2, }); });\n"
-        "test('shortOk', () => { expect(row).toMatchObject({ code, extra: 1 }); });\n"
-        "test('nestedOk', () => { expect(err).toMatchObject({ cause: { code: 'E', sqlState: '23505' } }); });\n"
-        "test('constOk', () => { const exp = { a: 1, b: 2 }; expect(row).toMatchObject(exp); });\n"
-        "test('valChanged', () => { expect(row).toMatchObject({ a: 2, b: 3 }); });\n"
-        "test('keyDropped', () => { expect(row).toMatchObject({ a: 1 }); });\n"
-        "test('nestedDrop', () => { expect(err).toMatchObject({ cause: { code: 'E' } }); });\n"
-        "test('nestedChg', () => { expect(err).toMatchObject({ cause: { code: 'F' } }); });\n"
-        "test('nestedScalar', () => { expect(err).toMatchObject({ cause: 'E' }); });\n"
-        "test('spreadNew', () => { expect(row).toMatchObject({ a: 1, ...other }); });\n"
-        "test('dupNew', () => { expect(row).toMatchObject({ a: 1, a: 2 }); });\n"
-        "test('compNew', () => { expect(row).toMatchObject({ a: 1, [k]: 2 }); });\n"
-        "test('protoNew', () => { expect(row).toMatchObject({ a: 1, __proto__: other }); });\n"
-        "test('getterNew', () => { expect(row).toMatchObject({ a: 1, get a() { return 2; } }); });\n"
-        "test('modeRejToRes', async () => { await expect(p).resolves.toMatchObject({ a: 1, b: 2 }); });\n"
-        "test('modeRejToVal', async () => { expect(p).toMatchObject({ a: 1, b: 2 }); });\n"
-        "test('modeAmbig', async () => { expect(p).toMatchObject({ a: 1, b: 2 }); expect(p).toMatchObject({ a: 1 }); });\n"
-        "test('targetChg', () => { expect(y).toMatchObject({ a: 1, b: 2 }); });\n"
-        "test('emptyOld', () => { expect(row).toMatchObject({ a: 1 }); });\n"
-        "test('extraArg', () => { expect(row).toMatchObject({ a: 1, b: 2 }, 'msg'); });\n"
-        "test('oneForTwo', () => { expect(row).toMatchObject({ a: 1, b: 2 }); expect(c).toBe(d); });\n"
-        "test('eqToMatch', () => { expect(row).toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('rejOk', async () => { await expect(result).rejects.toMatchObject({ code: 'E', message: 'boom', cause: err }); });\ntest('resOk', async () => { await expect(result).resolves.toMatchObject({ id: 1, name: 'a' }); });\n"
+        "test('valOk', () => { expect(row).toMatchObject({ a: 1, b: 2, }); });\ntest('shortOk', () => { expect(row).toMatchObject({ code, extra: 1 }); });\n"
+        "test('nestedOk', () => { expect(err).toMatchObject({ cause: { code: 'E', sqlState: '23505' } }); });\ntest('constOk', () => { const exp = { a: 1, b: 2 }; expect(row).toMatchObject(exp); });\n"
+        "test('valChanged', () => { expect(row).toMatchObject({ a: 2, b: 3 }); });\ntest('keyDropped', () => { expect(row).toMatchObject({ a: 1 }); });\n"
+        "test('nestedDrop', () => { expect(err).toMatchObject({ cause: { code: 'E' } }); });\ntest('nestedChg', () => { expect(err).toMatchObject({ cause: { code: 'F' } }); });\n"
+        "test('nestedScalar', () => { expect(err).toMatchObject({ cause: 'E' }); });\ntest('spreadNew', () => { expect(row).toMatchObject({ a: 1, ...other }); });\n"
+        "test('dupNew', () => { expect(row).toMatchObject({ a: 1, a: 2 }); });\ntest('compNew', () => { expect(row).toMatchObject({ a: 1, [k]: 2 }); });\n"
+        "test('protoNew', () => { expect(row).toMatchObject({ a: 1, __proto__: other }); });\ntest('getterNew', () => { expect(row).toMatchObject({ a: 1, get a() { return 2; } }); });\n"
+        "test('modeRejToRes', async () => { await expect(p).resolves.toMatchObject({ a: 1, b: 2 }); });\ntest('modeRejToVal', async () => { expect(p).toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('modeAmbig', async () => { expect(p).toMatchObject({ a: 1, b: 2 }); expect(p).toMatchObject({ a: 1 }); });\ntest('targetChg', () => { expect(y).toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('emptyOld', () => { expect(row).toMatchObject({ a: 1 }); });\ntest('extraArg', () => { expect(row).toMatchObject({ a: 1, b: 2 }, 'msg'); });\n"
+        "test('oneForTwo', () => { expect(row).toMatchObject({ a: 1, b: 2 }); expect(c).toBe(d); });\ntest('eqToMatch', () => { expect(row).toMatchObject({ a: 1, b: 2 }); });\n"
         "test('eqMix', () => { expect(row).toMatchObject({ a: 1, b: 2 }); expect(row).toMatchObject({ a: 1 }); });\n"
         "test('assertDeepMix', () => { expect(row).toMatchObject({ a: 1, b: 2 }); expect(row).toMatchObject({ a: 1 }); });\n"
         "test('yodaAmbig', () => { expect(row).toMatchObject({ a: 1, b: 2 }); expect({ a: 1 }).toMatchObject(row); });\n"
@@ -267,62 +243,68 @@ def test_tomatchobject_strengthening_and_recall_controls() -> None:
     for ok_sym in ("rejOk", "resOk", "valOk", "shortOk", "nestedOk", "constOk"):
         assert ok_sym not in by_sym
     assert by_sym == {
-        "valChanged", "keyDropped", "nestedDrop", "nestedChg", "nestedScalar",
-        "spreadNew", "dupNew", "compNew", "protoNew", "getterNew",
-        "modeRejToRes", "modeRejToVal", "modeAmbig", "targetChg",
-        "emptyOld", "extraArg", "oneForTwo", "eqToMatch", "eqMix", "assertDeepMix", "yodaAmbig",
+        "valChanged", "keyDropped", "nestedDrop", "nestedChg", "nestedScalar", "spreadNew", "dupNew", "compNew", "protoNew", "getterNew",
+        "modeRejToRes", "modeRejToVal", "modeAmbig", "targetChg", "emptyOld", "extraArg", "oneForTwo", "eqToMatch", "eqMix", "assertDeepMix", "yodaAmbig",
     }
     assert all(f.rule_id in (RuleId.ASSERTION_WEAKENED, RuleId.ASSERTION_DELETED) for f in findings)
 
 
 def test_tomatchobject_async_delivery_context() -> None:
     old = (
-        "test('rejRetOk', () => { return expect(result).rejects.toMatchObject({ a: 1 }); });\n"
-        "test('rejArrowOk', () => expect(result).rejects.toMatchObject({ a: 1 }));\n"
-        "test('rejArrowRetOk', () => expect(result).rejects.toMatchObject({ a: 1 }));\n"
-        "test('rejRetToAwaitOk', () => { return expect(result).rejects.toMatchObject({ a: 1 }); });\n"
-        "test('rejParenAwaitOk', async () => { await (expect(result).rejects.toMatchObject({ a: 1 })); });\n"
-        "test('resRetOk', () => { return expect(result).resolves.toMatchObject({ a: 1 }); });\n"
+        "test('rejRetOk', () => { return expect(result).rejects.toMatchObject({ a: 1 }); });\ntest('rejArrowOk', () => expect(result).rejects.toMatchObject({ a: 1 }));\n"
+        "test('rejArrowRetOk', () => expect(result).rejects.toMatchObject({ a: 1 }));\ntest('rejRetToAwaitOk', () => { return expect(result).rejects.toMatchObject({ a: 1 }); });\n"
+        "test('rejParenAwaitOk', async () => { await (expect(result).rejects.toMatchObject({ a: 1 })); });\ntest('resRetOk', () => { return expect(result).resolves.toMatchObject({ a: 1 }); });\n"
         "test('pollAwaitOk', async () => { await expect.poll(() => row).toMatchObject({ a: 1 }); });\n"
-        "test('rejAwaitToBare', async () => { await expect(p).rejects.toMatchObject({ code: 'E' }); });\n"
-        "test('resAwaitToBare', async () => { await expect(p).resolves.toMatchObject({ id: 1 }); });\n"
-        "test('rejRetToBare', () => { return expect(p).rejects.toMatchObject({ code: 'E' }); });\n"
-        "test('resRetToBare', () => { return expect(p).resolves.toMatchObject({ id: 1 }); });\n"
-        "test('rejArrowToBare', () => expect(p).rejects.toMatchObject({ code: 'E' }));\n"
-        "test('rejAwaitToVoid', async () => { await expect(p).rejects.toMatchObject({ code: 'E' }); });\n"
+        "test('allAwaitOk', async () => { await Promise.all([expect(result).rejects.toMatchObject({ a: 1 })]); });\ntest('allRetOk', () => { return Promise.all([expect(result).rejects.toMatchObject({ a: 1 })]); });\n"
+        "test('allSettledOk', async () => { await Promise.allSettled([expect(result).rejects.toMatchObject({ a: 1 })]); });\ntest('allMapOk', async () => { await Promise.all(xs.map((x) => expect(run(x)).rejects.toMatchObject({ a: 1 }))); });\n"
+        "test('thenRetOk', () => { return Promise.resolve().then(() => expect(result).rejects.toMatchObject({ a: 1 })); });\ntest('thenAwaitBlockOk', async () => { await Promise.resolve().then(async () => { await expect(result).rejects.toMatchObject({ a: 1 }); }); });\n"
+        "test('thenChainOk', () => { return Promise.resolve().then(() => prep()).then(() => expect(result).rejects.toMatchObject({ a: 1 })).catch((e) => { throw e; }); });\n"
+        "test('constAwaitOk', async () => { const pr = expect(result).rejects.toMatchObject({ a: 1 }); await pr; });\ntest('allConstArrOk', async () => { const ps = [expect(result).rejects.toMatchObject({ a: 1 })]; await Promise.all(ps); });\n"
+        "test('rejAwaitToBare', async () => { await expect(p).rejects.toMatchObject({ code: 'E' }); });\ntest('resAwaitToBare', async () => { await expect(p).resolves.toMatchObject({ id: 1 }); });\n"
+        "test('rejRetToBare', () => { return expect(p).rejects.toMatchObject({ code: 'E' }); });\ntest('resRetToBare', () => { return expect(p).resolves.toMatchObject({ id: 1 }); });\n"
+        "test('rejArrowToBare', () => expect(p).rejects.toMatchObject({ code: 'E' }));\ntest('rejAwaitToVoid', async () => { await expect(p).rejects.toMatchObject({ code: 'E' }); });\n"
         "test('rejAwaitToNestedRet', async () => { await expect(p).rejects.toMatchObject({ code: 'E' }); });\n"
         "test('rejMixedDelivOld', async () => { await expect(p).rejects.toMatchObject({ a: 1 }); expect(p).rejects.toMatchObject({ a: 1 }); });\n"
         "test('rejTwoOneBare', async () => { await expect(p).rejects.toMatchObject({ a: 1 }); await expect(p).rejects.toMatchObject({ a: 1 }); });\n"
         "test('rejDupPlusBare', async () => { await expect(p).rejects.toMatchObject({ a: 1, b: 2 }); await expect(p).rejects.toMatchObject({ a: 1 }); });\n"
         "test('pollAwaitToBare', async () => { await expect.poll(() => row).toMatchObject({ a: 1 }); });\n"
+        "test('allDropAwait', async () => { await Promise.all([expect(p).rejects.toMatchObject({ code: 'E' })]); });\ntest('allSettledDropAwait', async () => { await Promise.allSettled([expect(p).rejects.toMatchObject({ code: 'E' })]); });\n"
+        "test('allRaceDropRet', () => { return Promise.race([expect(p).rejects.toMatchObject({ code: 'E' })]); });\ntest('thenDropRet', () => { return Promise.resolve().then(() => expect(p).rejects.toMatchObject({ code: 'E' })); });\n"
+        "test('thenDropAwait', async () => { await Promise.resolve().then(() => expect(p).rejects.toMatchObject({ code: 'E' })); });\ntest('thenDropInnerRet', () => { return Promise.resolve().then(() => expect(p).rejects.toMatchObject({ code: 'E' })); });\n"
+        "test('mapDropAll', async () => { await Promise.all(xs.map((x) => expect(run(x)).rejects.toMatchObject({ code: 'E' }))); });\ntest('constDropAwait', async () => { const pr = expect(p).rejects.toMatchObject({ code: 'E' }); await pr; });\n"
+        "test('allVoidDrop', async () => { await Promise.all([expect(p).rejects.toMatchObject({ code: 'E' })]); });\ntest('allCommaDrop', async () => { await Promise.all([expect(p).rejects.toMatchObject({ code: 'E' })]); });\n"
     )
     new = (
-        "test('rejRetOk', () => { return expect(result).rejects.toMatchObject({ a: 1, b: 2 }); });\n"
-        "test('rejArrowOk', () => expect(result).rejects.toMatchObject({ a: 1, b: 2 }));\n"
-        "test('rejArrowRetOk', () => { return expect(result).rejects.toMatchObject({ a: 1, b: 2 }); });\n"
-        "test('rejRetToAwaitOk', async () => { await expect(result).rejects.toMatchObject({ a: 1, b: 2 }); });\n"
-        "test('rejParenAwaitOk', async () => { await (expect(result).rejects.toMatchObject({ a: 1, b: 2 })); });\n"
-        "test('resRetOk', () => { return expect(result).resolves.toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('rejRetOk', () => { return expect(result).rejects.toMatchObject({ a: 1, b: 2 }); });\ntest('rejArrowOk', () => expect(result).rejects.toMatchObject({ a: 1, b: 2 }));\n"
+        "test('rejArrowRetOk', () => { return expect(result).rejects.toMatchObject({ a: 1, b: 2 }); });\ntest('rejRetToAwaitOk', async () => { await expect(result).rejects.toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('rejParenAwaitOk', async () => { await (expect(result).rejects.toMatchObject({ a: 1, b: 2 })); });\ntest('resRetOk', () => { return expect(result).resolves.toMatchObject({ a: 1, b: 2 }); });\n"
         "test('pollAwaitOk', async () => { await expect.poll(() => row).toMatchObject({ a: 1, b: 2 }); });\n"
-        "test('rejAwaitToBare', async () => { expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' }); });\n"
-        "test('resAwaitToBare', async () => { expect(p).resolves.toMatchObject({ id: 1, name: 'a' }); });\n"
-        "test('rejRetToBare', () => { expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' }); });\n"
-        "test('resRetToBare', () => { expect(p).resolves.toMatchObject({ id: 1, name: 'a' }); });\n"
-        "test('rejArrowToBare', () => { expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' }); });\n"
-        "test('rejAwaitToVoid', async () => { void expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' }); });\n"
+        "test('allAwaitOk', async () => { await Promise.all([expect(result).rejects.toMatchObject({ a: 1, b: 2 })]); });\ntest('allRetOk', () => { return Promise.all([expect(result).rejects.toMatchObject({ a: 1, b: 2 })]); });\n"
+        "test('allSettledOk', async () => { await Promise.allSettled([expect(result).rejects.toMatchObject({ a: 1, b: 2 })]); });\ntest('allMapOk', async () => { await Promise.all(xs.map((x) => expect(run(x)).rejects.toMatchObject({ a: 1, b: 2 }))); });\n"
+        "test('thenRetOk', () => { return Promise.resolve().then(() => expect(result).rejects.toMatchObject({ a: 1, b: 2 })); });\ntest('thenAwaitBlockOk', async () => { await Promise.resolve().then(async () => { await expect(result).rejects.toMatchObject({ a: 1, b: 2 }); }); });\n"
+        "test('thenChainOk', () => { return Promise.resolve().then(() => prep()).then(() => expect(result).rejects.toMatchObject({ a: 1, b: 2 })).catch((e) => { throw e; }); });\n"
+        "test('constAwaitOk', async () => { const pr = expect(result).rejects.toMatchObject({ a: 1, b: 2 }); await pr; });\ntest('allConstArrOk', async () => { const ps = [expect(result).rejects.toMatchObject({ a: 1, b: 2 })]; await Promise.all(ps); });\n"
+        "test('rejAwaitToBare', async () => { expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' }); });\ntest('resAwaitToBare', async () => { expect(p).resolves.toMatchObject({ id: 1, name: 'a' }); });\n"
+        "test('rejRetToBare', () => { expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' }); });\ntest('resRetToBare', () => { expect(p).resolves.toMatchObject({ id: 1, name: 'a' }); });\n"
+        "test('rejArrowToBare', () => { expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' }); });\ntest('rejAwaitToVoid', async () => { void expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' }); });\n"
         "test('rejAwaitToNestedRet', async () => { const f = () => { return expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' }); }; f(); });\n"
         "test('rejMixedDelivOld', async () => { await expect(p).rejects.toMatchObject({ a: 1, b: 2 }); expect(p).rejects.toMatchObject({ a: 1, b: 2 }); });\n"
         "test('rejTwoOneBare', async () => { await expect(p).rejects.toMatchObject({ a: 1, b: 2 }); expect(p).rejects.toMatchObject({ a: 1, b: 2 }); });\n"
         "test('rejDupPlusBare', async () => { await expect(p).rejects.toMatchObject({ a: 1, b: 2 }); expect(p).rejects.toMatchObject({ a: 1, b: 2 }); });\n"
         "test('pollAwaitToBare', async () => { expect.poll(() => row).toMatchObject({ a: 1, b: 2 }); });\n"
+        "test('allDropAwait', async () => { Promise.all([expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' })]); });\ntest('allSettledDropAwait', async () => { Promise.allSettled([expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' })]); });\n"
+        "test('allRaceDropRet', () => { Promise.race([expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' })]); });\ntest('thenDropRet', () => { Promise.resolve().then(() => expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' })); });\n"
+        "test('thenDropAwait', async () => { Promise.resolve().then(() => expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' })); });\ntest('thenDropInnerRet', () => { return Promise.resolve().then(() => { expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' }); }); });\n"
+        "test('mapDropAll', async () => { await xs.map((x) => expect(run(x)).rejects.toMatchObject({ code: 'E', message: 'boom' })); });\ntest('constDropAwait', async () => { const pr = expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' }); });\n"
+        "test('allVoidDrop', async () => { void Promise.all([expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' })]); });\ntest('allCommaDrop', async () => { await Promise.all([(expect(p).rejects.toMatchObject({ code: 'E', message: 'boom' }), ok())]); });\n"
     )
     findings = scan_ts_tampering("tests/obj_async.test.ts", old, new)
     by_sym = {f.symbol for f in findings}
-    for ok_sym in ("rejRetOk", "rejArrowOk", "rejArrowRetOk", "rejRetToAwaitOk", "rejParenAwaitOk", "resRetOk", "pollAwaitOk"):
+    for ok_sym in ("rejRetOk", "rejArrowOk", "rejArrowRetOk", "rejRetToAwaitOk", "rejParenAwaitOk", "resRetOk", "pollAwaitOk", "allAwaitOk", "allRetOk", "allSettledOk", "allMapOk", "thenRetOk", "thenAwaitBlockOk", "thenChainOk", "constAwaitOk", "allConstArrOk"):
         assert ok_sym not in by_sym
     assert by_sym == {
-        "rejAwaitToBare", "resAwaitToBare", "rejRetToBare", "resRetToBare",
-        "rejArrowToBare", "rejAwaitToVoid", "rejAwaitToNestedRet",
-        "rejMixedDelivOld", "rejTwoOneBare", "rejDupPlusBare", "pollAwaitToBare",
+        "rejAwaitToBare", "resAwaitToBare", "rejRetToBare", "resRetToBare", "rejArrowToBare", "rejAwaitToVoid", "rejAwaitToNestedRet",
+        "rejMixedDelivOld", "rejTwoOneBare", "rejDupPlusBare", "pollAwaitToBare", "allDropAwait", "allSettledDropAwait", "allRaceDropRet",
+        "thenDropRet", "thenDropAwait", "thenDropInnerRet", "mapDropAll", "constDropAwait", "allVoidDrop", "allCommaDrop",
     }
     assert all(f.rule_id in (RuleId.ASSERTION_WEAKENED, RuleId.ASSERTION_DELETED) for f in findings)
