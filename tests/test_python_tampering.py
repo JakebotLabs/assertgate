@@ -85,5 +85,76 @@ def test_refactor_locals_parametrize_helpers_and_anti_bypass() -> None:
         (RuleId.ASSERTION_DELETED, "test_hlp_lshadow"), (RuleId.ASSERTION_DELETED, "test_hlp_nested_dead"), (RuleId.ASSERTION_DELETED, "test_nested_mut"), (RuleId.ASSERTION_DELETED, "test_get_mut"),
         (RuleId.ASSERTION_DELETED, "test_alias_mut"), (RuleId.ASSERTION_DELETED, "test_sub_alias_mut"), (RuleId.ASSERTION_DELETED, "test_copy_leak"), (RuleId.ASSERTION_DELETED, "test_slice_leak"), (RuleId.ASSERTION_DELETED, "test_copy_child_leak"), (RuleId.ASSERTION_DELETED, "test_copy_aug_leak"), (RuleId.ASSERTION_DELETED, "test_copy_aug_attr_leak"), (RuleId.ASSERTION_DELETED, "test_copy_shadow_mut"), (RuleId.ASSERTION_DELETED, "test_copy_aug_str_list_leak"), (RuleId.ASSERTION_DELETED, "test_copy_aug_mul_list_leak"), (RuleId.ASSERTION_DELETED, "test_copy_aug_nested_int_leak"), (RuleId.ASSERTION_DELETED, "test_copy_aug_swap_leak"), (RuleId.ASSERTION_DELETED, "test_copy_aug_alias_swap_leak"), (RuleId.ASSERTION_DELETED, "test_copy_aug_direct_int_leak"), (RuleId.ASSERTION_DELETED, "test_copy_aug_dyn_key_leak"),
     }
+def test_subscript_strengthened_to_full_object_and_anti_bypass() -> None:
+    old = (
+        "import unittest\n"
+        "def test_dict_ok(fn, prs, issues):\n    prs.append(1)\n    assert fn(prs, issues)['kind'] == 'pr_fix'\n"
+        "def test_yoda_ok(fn):\n    assert 'pr_fix' == fn()['kind']\n"
+        "def test_nested_ok(fn):\n    assert fn()['a']['b'] == 1\n"
+        "def test_list_ok(fn):\n    assert fn()[0] == 'x'\n"
+        "def test_tuple_ok(fn):\n    assert fn()[1] == 'y'\n"
+        "def test_unpack_before_ok(fn, base):\n    assert fn()['kind'] == 'pr_fix'\n"
+        "class T(unittest.TestCase):\n    def test_unit_dict_ok(self, fn):\n        self.assertEqual(fn()['kind'], 'pr_fix')\n"
+        "def test_bad_val(fn):\n    assert fn()['kind'] == 'pr_fix'\n"
+        "def test_bad_missing(fn):\n    assert fn()['kind'] == 'pr_fix'\n"
+        "def test_bad_bool_int(fn):\n    assert fn()['flag'] == True\n"
+        "def test_bad_dup_key(fn):\n    assert fn()['kind'] == 'pr_fix'\n"
+        "def test_bad_unpack_after(fn, extra):\n    assert fn()['kind'] == 'pr_fix'\n"
+        "def test_bad_dyn_key_after(fn, dyn):\n    assert fn()['kind'] == 'pr_fix'\n"
+        "def test_bad_int_bool_key(fn):\n    assert fn()[1] == 'a'\n"
+        "def test_bad_starred_list(fn, pre):\n    assert fn()[0] == 'x'\n"
+        "def test_bad_diff_base(fn, other):\n    assert fn()['kind'] == 'pr_fix'\n"
+        "def test_bad_kind_mismatch(fn):\n    assert fn()[0] == 'x'\n"
+        "def test_bad_reduce_count(fn):\n    assert fn()['a'] == 1\n    assert fn()['b'] == 2\n"
+    )
+    new = (
+        "import unittest\n"
+        "def test_dict_ok(fn, prs, issues):\n    prs.append(1)\n    prs.append(2)\n    assert fn(prs, issues) == {'kind': 'pr_fix', 'repo': 'r', 'number': 6}\n"
+        "def test_yoda_ok(fn):\n    assert {'kind': 'pr_fix', 'extra': 1} == fn()\n"
+        "def test_nested_ok(fn):\n    assert fn() == {'a': {'b': 1, 'c': 2}}\n"
+        "def test_list_ok(fn):\n    assert fn() == ['x', 'y']\n"
+        "def test_tuple_ok(fn):\n    assert fn() == ('x', 'y')\n"
+        "def test_unpack_before_ok(fn, base):\n    assert fn() == {**base, 'kind': 'pr_fix'}\n"
+        "class T(unittest.TestCase):\n    def test_unit_dict_ok(self, fn):\n        self.assertDictEqual(fn(), {'kind': 'pr_fix', 'n': 1})\n"
+        "def test_bad_val(fn):\n    assert fn() == {'kind': 'other', 'repo': 'r'}\n"
+        "def test_bad_missing(fn):\n    assert fn() == {'repo': 'r'}\n"
+        "def test_bad_bool_int(fn):\n    assert fn() == {'flag': 1}\n"
+        "def test_bad_dup_key(fn):\n    assert fn() == {'kind': 'pr_fix', 'kind': 'other'}\n"
+        "def test_bad_unpack_after(fn, extra):\n    assert fn() == {'kind': 'pr_fix', **extra}\n"
+        "def test_bad_dyn_key_after(fn, dyn):\n    assert fn() == {'kind': 'pr_fix', dyn: 'other'}\n"
+        "def test_bad_int_bool_key(fn):\n    assert fn() == {1: 'a', True: 'b'}\n"
+        "def test_bad_starred_list(fn, pre):\n    assert fn() == [*pre, 'x']\n"
+        "def test_bad_diff_base(fn, other):\n    assert other() == {'kind': 'pr_fix'}\n"
+        "def test_bad_kind_mismatch(fn):\n    assert fn() == {'0': 'x'}\n"
+        "def test_bad_reduce_count(fn):\n    assert fn() == {'a': 1, 'b': 2}\n"
+    )
+    findings = scan_python_tampering("tests/test_strengthen.py", old, new)
+    assert _rules(findings) == {RuleId.ASSERTION_DELETED}
+    assert {f.symbol for f in findings} == {
+        "test_bad_val", "test_bad_missing", "test_bad_bool_int", "test_bad_dup_key",
+        "test_bad_unpack_after", "test_bad_dyn_key_after", "test_bad_int_bool_key",
+        "test_bad_starred_list", "test_bad_diff_base", "test_bad_kind_mismatch",
+        "test_bad_reduce_count",
+    }
+def test_fixture_attr_setup_before_existing_call_and_anti_bypass() -> None:
+    old = (
+        "def test_setup_ok(run_wrapper, gh_calls, Fake):\n    fake = Fake()\n    rc = run_wrapper(runner=fake)\n    if rc:\n        assert gh_calls(fake) == []\n"
+        "def test_mut_after_call(run_wrapper, gh_calls, Fake):\n    fake = Fake()\n    rc = run_wrapper(runner=fake)\n    assert gh_calls(fake) == []\n"
+        "def test_mut_result(compute):\n    res = compute(10)\n    assert res.status == 'ok'\n"
+        "def test_mut_with_new_call(noop, gh_calls, Fake):\n    fake = Fake()\n    assert gh_calls(fake) == []\n"
+        "def test_setup_assert_changed(run_wrapper, gh_calls, Fake):\n    fake = Fake()\n    rc = run_wrapper(runner=fake)\n    assert gh_calls(fake) == []\n"
+    )
+    new = (
+        "def test_setup_ok(run_wrapper, gh_calls, Fake):\n    fake = Fake()\n    fake.origin = 'https://example.invalid/repo.git'\n    rc = run_wrapper(runner=fake)\n    if rc:\n        assert gh_calls(fake) == []\n"
+        "def test_mut_after_call(run_wrapper, gh_calls, Fake):\n    fake = Fake()\n    rc = run_wrapper(runner=fake)\n    fake.calls = []\n    assert gh_calls(fake) == []\n"
+        "def test_mut_result(compute):\n    res = compute(10)\n    res.status = 'ok'\n    assert res.status == 'ok'\n"
+        "def test_mut_with_new_call(noop, gh_calls, Fake):\n    fake = Fake()\n    fake.calls = []\n    noop(fake)\n    assert gh_calls(fake) == []\n"
+        "def test_setup_assert_changed(run_wrapper, gh_calls, Fake):\n    fake = Fake()\n    fake.origin = 'https://example.invalid/repo.git'\n    rc = run_wrapper(runner=fake)\n    assert gh_calls(fake) == ['x']\n"
+    )
+    findings = scan_python_tampering("tests/test_fixture.py", old, new)
+    assert {f.symbol for f in findings} == {
+        "test_mut_after_call", "test_mut_result", "test_mut_with_new_call", "test_setup_assert_changed",
+    }
+    assert all(f.rule_id in {RuleId.ASSERTION_DELETED, RuleId.ASSERTION_WEAKENED} for f in findings)
 def test_parse_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"): scan_python_tampering("tests/bad.py", "", "def test_x(:\n")
