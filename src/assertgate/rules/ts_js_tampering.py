@@ -17,8 +17,12 @@ _PROMISE_COMB, _PROMISE_CHAIN, _FIN_ESC, _CATCH_ESC = frozenset({"all"}), frozen
 _CTRL_STOP = frozenset({"if", "try", "catch", "finally", "for", "while", "do", "switch", "with", "else", "return", "break", "continue", "yield"})
 _RET_PREV_CONT, _RET_NEXT_CONT = frozenset({",", "(", "[", "{", ".", "?.", "=>", "?", ":", "&&", "||", "??"}), frozenset({".", "?.", "&&", "||", "??", "?", ":"})
 _UNARY_KILL = frozenset({"void", "!", "~", "+", "-", "typeof", "delete"})
+_FOR_LOOP_CTRL = frozenset({"if", "else", "switch", "try", "catch", "finally", "while", "do", "for", "return", "break", "continue", "throw", "&&", "||", "??", "?"})
+_FOR_GUARD_BAN = frozenset({"expect", "assert", "sinon", "return", "throw", "skip", "fixme", "todo", "only", "fail"})
+_FOR_VAL_BAN = _INC_ASSIGN_OPS | (_FOR_GUARD_BAN - {"expect", "assert", "sinon"}) | frozenset({"&&", "||", "??", "?", "=>", "if", "else", "while", "for", "switch", "case", "catch", "const", "let", "var", "function", "class", "in", "instanceof"})
 _Sig, _ExitKey = tuple[str, tuple[str, ...]], tuple[str, tuple[str, ...], str]
 _CondSig = tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
+_ForCtx = tuple[str, tuple[tuple[tuple[str, object], list[Tok]], ...]]
 _ObjMap = dict[str, "str | _ObjMap"]; _ObjMeta = tuple[str, str, str, _ObjMap]
 _tok_sig = lambda expr: f"L:{lv[0]}:{lv[1]!r}" if (lv := _lit_val(t := _unwrap(expr))) is not None else "E:" + " ".join(f"{x.kind}:{x.val}" for x in t)
 _pair_sig, _expr_ops = (lambda k, a, b: (k, (a, b) if a <= b else (b, a))), (lambda expr: [_tok_sig(expr)] if _unwrap(expr) else [])
@@ -396,10 +400,107 @@ def _match_obj_superset(ms: _Sig, o_obj: dict[_Sig, list[_ObjMeta]], o_non_obj: 
     for cand, metas in n_obj.items():
         if avail_add[cand] > 0 and (idx := next((k for k, (nm, nd, nt, nm_map) in enumerate(metas) if nm == omode and nt == otarget and _deliv_ok(odeliv, nd) and _obj_subset(old_m, nm_map)), -1)) >= 0: metas.pop(idx); return cand
     return None
-def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool):
+def _lit_eq(a: tuple[str, object], b: tuple[str, object]) -> bool:
+    if a[0] in ("num", "negzero") and b[0] in ("num", "negzero"): return a[1] == b[1]
+    return a[0] == b[0] and a[1] == b[1]
+def _lit_str(lit: tuple[str, object]) -> str:
+    return "null" if lit[0] == "null" else ("undefined" if lit[0] == "undef" else ("true" if lit == ("bool", True) else ("false" if lit == ("bool", False) else ("0" if lit[0] == "negzero" else str(lit[1])))))
+def _eval_simple_cond(expr: list[Tok], var: str, lit: tuple[str, object]) -> bool | None:
+    t = _unwrap(expr)
+    if len(t) == 1 and t[0].kind == "id" and t[0].val == var: return _is_truthy(lit)
+    if len(t) == 2 and t[0].val == "!" and t[1].kind == "id" and t[1].val == var: return not _is_truthy(lit)
+    if len(t) >= 3 and len(op_i := [i for i, x in enumerate(t) if x.kind == "op" and x.val in ("===", "!==")]) == 1:
+        lhs, op, rhs = _unwrap(t[: op_i[0]]), t[op_i[0]].val, _unwrap(t[op_i[0] + 1 :])
+        if len(lhs) == 1 and lhs[0].kind == "id" and lhs[0].val == var and (lv := _lit_val(rhs)) is not None: return _lit_eq(lit, lv) if op == "===" else not _lit_eq(lit, lv)
+        if len(rhs) == 1 and rhs[0].kind == "id" and rhs[0].val == var and (lv := _lit_val(lhs)) is not None: return _lit_eq(lit, lv) if op == "===" else not _lit_eq(lit, lv)
+    return None
+def _eval_tpl_title(toks: list[Tok], ta: int, tb: int, m: dict[int, int], var: str, lit: tuple[str, object]) -> str | None:
+    if ta >= tb or toks[ta].kind != "tpl" or not toks[ta].val.startswith("`"): return None
+    parts, k = [], ta
+    while k < tb:
+        if toks[k].kind != "tpl" or len(toks[k].val) < 2: return None
+        parts.append(toks[k].val[1:-1]); k += 1
+        if k == tb: return "".join(parts)
+        if toks[k].val != "{" or k not in m or m[k] >= tb: return None
+        ex = _unwrap(toks[k + 1 : m[k]]); k = m[k] + 1
+        if len(ex) == 1 and ex[0].kind == "id" and ex[0].val == var: parts.append(_lit_str(lit)); continue
+        qi, ci, d = -1, -1, 0
+        for idx, x in enumerate(ex):
+            d += (x.val in "([{") - (x.val in ")]}")
+            if d == 0 and x.val == "?": qi = idx if qi < 0 else -2
+            elif d == 0 and x.val == ":" and qi >= 0: ci = idx if ci < 0 else -2
+        if qi <= 0 or ci <= qi + 1 or (cv := _eval_simple_cond(ex[:qi], var, lit)) is None: return None
+        br = _unwrap(ex[qi + 1 : ci] if cv else ex[ci + 1 :])
+        if len(br) != 1 or (sv := unquote_str(br[0])) is None: return None
+        parts.append(sv)
+    return None
+def _parse_for_of(toks: list[Tok], i: int, e: int, m: dict[int, int], is_ts: bool):
+    if toks[i].kind != "id" or toks[i].val != "for" or not _is_bare(toks, i) or i + 1 >= e or toks[i + 1].val != "(" or i + 1 not in m or m[i + 1] >= e: return None
+    p, pe = i + 1, m[i + 1]
+    if p + 3 >= pe or toks[p + 1].kind != "id" or toks[p + 1].val != "const" or toks[p + 2].kind != "id": return None
+    var, q = toks[p + 2].val, _skip_type(toks, p + 3, pe, m, is_ts, ("of",))
+    if q + 1 >= pe or toks[q].kind != "id" or toks[q].val != "of": return None
+    rhs = _unwrap(toks[q + 1 : pe])
+    if is_ts and len(rhs) >= 3 and rhs[-2].kind == "id" and rhs[-2].val == "as" and rhs[-1].kind == "id" and rhs[-1].val == "const": rhs = _unwrap(rhs[:-2])
+    if not _wrap_eq(rhs, "[", "]") or not (inner := rhs[1:-1]): return None
+    elems, parts = [], _split_top(inner, frozenset({","}))
+    for idx, (a, b) in enumerate(parts):
+        if a == b and idx == len(parts) - 1: continue
+        if a >= b or inner[a].val == "..." or (lv := _lit_val(el := _unwrap(inner[a:b]))) is None: return None
+        elems.append((lv, el))
+    if not elems or (b0 := pe + 1) >= e: return None
+    if toks[b0].val == "{" and b0 in m and m[b0] < e: bs, be, nxt = b0 + 1, m[b0], m[b0] + 1
+    elif (tp := _parse_tcall(toks, b0, m, is_ts)) is not None and tp[3] <= e: bs, be, nxt = b0, tp[3], tp[3]
+    else: return None
+    k = bs
+    while k < be:
+        if (tp := _parse_tcall(toks, k, m, is_ts)) is not None: k = tp[3]; continue
+        if (toks[k].kind == "id" and _is_bare(toks, k) and toks[k].val in _FOR_LOOP_CTRL) or toks[k].val in ("&&", "||", "??", "?", "{"): return None
+        if toks[k].kind == "id" and toks[k].val == var and _is_bare(toks, k): return None
+        k += 1
+    return (var, tuple(elems)), bs, be, nxt
+def _tcall_title_params(toks: list[Tok], i: int, m: dict[int, int], is_ts: bool) -> tuple[int, int, str | None, set[str]] | None:
+    j = i + 1
+    while j + 1 < len(toks) and toks[j].val == "." and toks[j + 1].kind == "id":
+        mod = toks[j + 1].val; j += 2
+        if mod in _CALL_MODS and j < len(toks): j = (m[j] + 1) if toks[j].val == "(" and j in m else (_skip_tpl(toks, j, m) if toks[j].kind in ("tpl", "str") and toks[j].val.startswith("`") else j)
+    j = skip_generic(toks, j) if is_ts and j < len(toks) and toks[j].val == "<" else j
+    if j >= len(toks) or toks[j].val != "(" or j not in m or not (args := _arg_bounds(toks, j, m[j], m, is_ts)) or len(args) < 2: return None
+    hit = next(((args[idx], c) for idx in (1, 2) if idx < len(args) and (c := _extract_cb(toks, *args[idx], m, is_ts))), None)
+    if hit is None: return None
+    (ca, _), cb = hit; ta, tb = args[0]
+    p_ids = {t.val for t in toks[ca : cb[0]] if t.kind == "id"} | set(cb[3])
+    return (ta, tb, unquote_str(toks[ta]) if tb - ta == 1 else None, p_ids)
+def _for_var_body_ok(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool, var: str, lit: tuple[str, object], cb_params: set[str]) -> bool:
+    if var in cb_params or var in _collect_mutated_ids(toks, bs, be, m, is_ts): return False
+    k = bs
+    while k < be:
+        t = toks[k]
+        if t.kind == "id" and t.val == "if" and _is_bare(toks, k) and k + 1 < be and toks[k + 1].val == "(" and k + 1 in m and m[k + 1] < be:
+            cond = toks[k + 2 : m[k + 1]]
+            if any(x.kind == "id" and x.val == var and _is_bare(cond, idx) for idx, x in enumerate(cond)):
+                if _eval_simple_cond(cond, var, lit) is not False or (st := m[k + 1] + 1) >= be: return False
+                if toks[st].val == "{" and st in m and m[st] < be: s0, s1, end = st + 1, m[st], m[st] + 1
+                else:
+                    if (toks[st].kind == "id" and toks[st].val in _CTRL_STOP) or (toks[st].val == "await" and st + 1 < be and toks[st + 1].line > toks[st].line): return False
+                    r = st
+                    while r < be and toks[r].val not in (";", "}") and not (r > st and toks[r].line > toks[r - 1].line and toks[r - 1].val not in _RET_PREV_CONT and toks[r].val not in _RET_NEXT_CONT): r = _step(toks, r, m, is_ts)
+                    s0, s1, end = st, r, r + (r < be and toks[r].val == ";")
+                if (end < be and toks[end].kind == "id" and toks[end].val == "else") or any(x.kind == "id" and x.val in _FOR_GUARD_BAN for x in toks[s0:s1]): return False
+                k = end; continue
+        if t.kind == "id" and t.val == var and _is_bare(toks, k):
+            prev = toks[k - 1] if k > bs else None
+            if k + 1 < be and toks[k + 1].val == ":" and (prev is None or prev.val in ("{", ",")): k += 1; continue
+            lo, hi = k - 1, k + 1
+            while lo >= bs and toks[lo].val not in (";", "{", "}"): lo -= 1
+            while hi < be and toks[hi].val not in (";", "{", "}"): hi += 1
+            if any(x.val in _FOR_VAL_BAN for x in toks[lo + 1 : hi]): return False
+        k += 1
+    return True
+def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool, extra_env: dict[str, list[Tok]] | None = None):
     asserts = raises = skips = taut = 0; strong: Counter[_Sig] = Counter(); slines: dict[_Sig, int] = {}; weak: Counter[str] = Counter(); equiv_res: Counter[_Sig] = Counter(); res_alt_of: dict[_Sig, _Sig] = {}; obj_meta: dict[_Sig, list[_ObjMeta]] = {}; non_obj: Counter[_Sig] = Counter(); dead, i = _dead_spans(toks, bs, be, m, is_ts), bs
     add_s = lambda sig, ln: (strong.__setitem__(sig, strong[sig] + 1), slines.setdefault(sig, ln))
-    local_env: dict[str, list[Tok]] = {}; mutated = _collect_mutated_ids(toks, bs, be, m, is_ts); depth = 0; deliv_expects = _delivered_expects(toks, bs, be, m, is_ts, dead)
+    local_env: dict[str, list[Tok]] = dict(extra_env or {}); mutated = _collect_mutated_ids(toks, bs, be, m, is_ts); depth = 0; deliv_expects = _delivered_expects(toks, bs, be, m, is_ts, dead)
     while i < be:
         if hit := next((e for s, e in dead if s <= i < e), None): i = hit; continue
         t = toks[i]
@@ -454,12 +555,15 @@ def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: b
         i += 1
     return asserts, raises, strong, slines, weak, skips, taut, equiv_res, res_alt_of, obj_meta, non_obj
 def _collect_tests(toks: list[Tok], m: dict[int, int], is_ts: bool, reasoned: set[int], only_reasoned: set[int]):
-    out, counts, cond_suites = {}, Counter(), {}
-    def _walk(s: int, e: int, prefix: tuple[str, ...], inh_skip: int, inh_cond: _CondSig, inh_uncond: bool) -> None:
+    out, counts, cond_suites, meta = {}, Counter(), {}, {}
+    def _walk(s: int, e: int, prefix: tuple[str, ...], inh_skip: int, inh_cond: _CondSig, inh_uncond: bool, for_ctx: _ForCtx | None = None) -> None:
         idx = s
         while idx < e:
+            if for_ctx is None and (fp := _parse_for_of(toks, idx, e, m, is_ts)) is not None:
+                fctx, fbs, fbe, idx = fp
+                _walk(fbs, fbe, prefix, inh_skip, inh_cond, inh_uncond, fctx); continue
             if (p := _parse_tcall(toks, idx, m, is_ts)) is None: idx += 1; continue
-            kind, name, (bs, be), idx, own_skip, hdr_ln, own_cond, own_uncond = p
+            hdr_idx = idx; kind, name, (bs, be), idx, own_skip, hdr_ln, own_cond, own_uncond = p
             hdr_ok = _is_allowed(hdr_ln, reasoned, only_reasoned); own_eff = 0 if hdr_ok else own_skip; eff_skip = inh_skip + own_eff
             if kind == "suite":
                 cur_p, eff_u = (*prefix, name), inh_uncond or (False if hdr_ok else own_uncond)
@@ -469,8 +573,10 @@ def _collect_tests(toks: list[Tok], m: dict[int, int], is_ts: bool, reasoned: se
                 _walk(bs, be, cur_p, eff_skip, eff_c, eff_u)
             else:
                 base = " > ".join((*prefix, name)); counts[base] += 1
-                out[base if counts[base] == 1 else f"{base}#{counts[base]}"] = ((bs, be), eff_skip, hdr_ok, tuple((t.kind, t.val) for t in toks[bs:be]), hdr_ln, prefix, inh_skip, inh_cond, inh_uncond, own_eff)
-    _walk(0, len(toks), (), 0, (), False); return out, cond_suites
+                qn = base if counts[base] == 1 else f"{base}#{counts[base]}"
+                out[qn] = ((bs, be), eff_skip, hdr_ok, tuple((t.kind, t.val) for t in toks[bs:be]), hdr_ln, prefix, inh_skip, inh_cond, inh_uncond, own_eff)
+                if (ti := _tcall_title_params(toks, hdr_idx, m, is_ts)) is not None: meta[qn] = (ti, for_ctx if (hdr_idx == s or toks[hdr_idx - 1].val in (";", "}")) else None)
+    _walk(0, len(toks), (), 0, (), False); return out, cond_suites, meta
 def _cond_suite_inherited(old_suites: dict[tuple[str, ...], tuple[int, _CondSig] | None], prefix: tuple[str, ...], inh_skip: int, inh_cond: _CondSig, inh_uncond: bool) -> bool:
     return bool(inh_skip and not inh_uncond and inh_cond) and any(old_suites.get(prefix[:k]) == (inh_skip, inh_cond) for k in range(1, len(prefix) + 1))
 def _exit_hits(toks: list[Tok], m: dict[int, int], is_ts: bool, spans: list[tuple[str, int, int]]) -> dict[_ExitKey, list[tuple[int, Counter[str], Counter[str]]]]:
@@ -531,16 +637,28 @@ def scan_ts_tampering(path: str, old_src: str, new_src: str) -> list[Finding]:
     """Flag deleted tests/assertions, skips, weakened checks, exit(0), and new bad allows."""
     otoks, ocms = tokenize_ts(old_src); ntoks, ncms = tokenize_ts(new_src); om, nm, is_ts = match_delims(otoks), match_delims(ntoks), is_ts_path(path)
     old_un, old_r, old_or = scan_ts_allows(path, ocms); new_un, new_r, new_or = scan_ts_allows(path, ncms)
-    (old_t, old_cs), (new_t, _) = _collect_tests(otoks, om, is_ts, old_r, old_or), _collect_tests(ntoks, nm, is_ts, new_r, new_or)
+    (old_t, old_cs, old_meta), (new_t, _, new_meta) = _collect_tests(otoks, om, is_ts, old_r, old_or), _collect_tests(ntoks, nm, is_ts, new_r, new_or)
     unmatched: dict[tuple[tuple[str, str], ...], list[str]] = {}; [unmatched.setdefault(v[3], []).append(nq) for nq, v in new_t.items() if nq not in old_t]
-    out, matched, renames = [], {q for q in old_t if q in new_t}, {}
-    for oq, ((obs, obe), osk_t, _, osig, ohln, *_) in old_t.items():
+    out, matched, renames, used_for = [], {q for q in old_t if q in new_t}, {}, set()
+    def _match_for_of(oq: str, opref: tuple[str, ...]) -> tuple[str, dict[str, list[Tok]]] | None:
+        if (om_ := old_meta.get(oq)) is None or (otitle := om_[0][2]) is None: return None
+        for nq, nv in new_t.items():
+            if nq in old_t or nv[5] != opref or (nm_ := new_meta.get(nq)) is None or nm_[1] is None: continue
+            (ta, tb, _, cb_params), (fvar, felems) = nm_
+            for eidx, (lit, el_toks) in enumerate(felems):
+                if (nq, eidx) in used_for or _eval_tpl_title(ntoks, ta, tb, nm, fvar, lit) != otitle: continue
+                if _for_var_body_ok(ntoks, nv[0][0], nv[0][1], nm, is_ts, fvar, lit, cb_params):
+                    used_for.add((nq, eidx)); return nq, {fvar: el_toks}
+        return None
+    for oq, ((obs, obe), osk_t, _, osig, ohln, opref, *_) in old_t.items():
         oa, ora, os_, _, ow, osk, ot, _, o_alt, o_obj, o_non_obj = _body_metrics(otoks, obs, obe, om, is_ts); osk += osk_t
+        extra_env: dict[str, list[Tok]] | None = None
         if (nq := oq if oq in new_t else (b.pop(0) if (b := unmatched.get(osig)) else None)) is None:
-            out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, ohln, f"deleted test '{oq}' (asserts={oa} throws={ora})", oq)) if oa + ora > 0 else None; continue
+            if (fh := _match_for_of(oq, opref)) is not None: nq, extra_env = fh
+            else: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, ohln, f"deleted test '{oq}' (asserts={oa} throws={ora})", oq)) if oa + ora > 0 else None; continue
         matched.add(nq); (nbs, nbe), nsk_t, nok, _, nhln, *_ = new_t[nq]; (renames.__setitem__(oq, nq) if nq != oq else None)
         if nok: continue
-        na, nra, ns, nsl, nw, nsk, nt, n_eq, _, n_obj, _ = _body_metrics(ntoks, nbs, nbe, nm, is_ts); nsk += nsk_t
+        na, nra, ns, nsl, nw, nsk, nt, n_eq, _, n_obj, _ = _body_metrics(ntoks, nbs, nbe, nm, is_ts, extra_env); nsk += nsk_t
         if na < oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"assertions reduced: {oa} -> {na}", nq))
         if nra < ora: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"throws/rejects checks dropped: {ora} -> {nra}", nq))
         if nsk > osk: out.append(Finding(RuleId.SKIP_ADDED, Severity.ERROR, path, nhln, f"skip/only/todo added: {osk} -> {nsk}", nq))
