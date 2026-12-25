@@ -505,3 +505,23 @@ def test_cond_skip_move_equiv_and_anti_bypass(tmp_path: Path) -> None:
     # 2-to-1 conditional-skip deletion consumes destination once.
     cs_dup_old = cs_old + "import unittest\nclass T:\n    @pytest.mark.skipif(shutil.which('node') is None, reason='node not available')\n    def test_console(self):\n        assert run('a') == 1\n        assert run('b') == 2\n"
     assert _del_errors(_scan_commit(tmp_path / "cs_21", {"tests/test_a.py": cs_dup_old, "tests/test_b.py": keep_b}, {"tests/test_a.py": None, "tests/test_b.py": cs_new}))
+def test_cls_helper_allows_fresh_mock_setattr_and_rejects_bypasses(tmp_path: Path) -> None:
+    old_a = "def test_case():\n    r = run()\n    assert r.ok == True\n    assert r.code == 200\n    assert r.body == 'ok'\n"
+    base_b = "from unittest.mock import MagicMock\nfrom types import SimpleNamespace\ndef _mk_mock(**kw):\n    case = MagicMock()\n    for k, v in kw.items():\n        setattr(case, k, v)\n    return case\ndef _mk_ns(**kw):\n    obj = SimpleNamespace()\n    for k, v in kw.items():\n        setattr(obj, k, v)\n    return obj\nclass TestMoved:\n    @staticmethod\n    def _check(r):\n        assert r.ok == True\n        assert r.code == 200\n    def test_case(self):\n        r = run()\n        self._check(r)\n        assert r.body == 'ok'\n"
+    assert not _scan_commit(tmp_path / "fm_ok", {"tests/test_a.py": old_a, "tests/test_b.py": ""}, {"tests/test_a.py": None, "tests/test_b.py": base_b}).has_errors
+    moved_only = base_b.replace("from unittest.mock import MagicMock\nfrom types import SimpleNamespace\n", "")
+    # Anti-bypass: shadowed setattr, reassigned fresh var, patched MagicMock, MagicMock attr store, arg MagicMock, global MagicMock, non-fresh setattr, and conditional assign stay ERROR.
+    for tag, dst in (
+        ("shadow_setattr", "from unittest.mock import MagicMock\ndef _mk(setattr, **kw):\n    case = MagicMock()\n    for k, v in kw.items():\n        setattr(case, k, v)\n    return case\n" + moved_only),
+        ("rebind_case", "from unittest.mock import MagicMock\ndef _mk(**kw):\n    case = MagicMock()\n    case = TestMoved\n    for k, v in kw.items():\n        setattr(case, k, v)\n    return case\n" + moved_only),
+        ("patch_mock", "from unittest.mock import MagicMock, patch\n@patch('unittest.mock.MagicMock')\ndef _mk(m, **kw):\n    case = MagicMock()\n    for k, v in kw.items():\n        setattr(case, k, v)\n    return case\n" + moved_only),
+        ("mock_attr_store", "from unittest.mock import MagicMock\nMagicMock.x = 1\ndef _mk(**kw):\n    case = MagicMock()\n    for k, v in kw.items():\n        setattr(case, k, v)\n    return case\n" + moved_only),
+        ("mock_with_args", "from unittest.mock import MagicMock\ndef _mk(**kw):\n    case = MagicMock(spec=TestMoved)\n    for k, v in kw.items():\n        setattr(case, k, v)\n    return case\n" + moved_only),
+        ("non_fresh_arg", "from unittest.mock import MagicMock\ndef _mk(case, **kw):\n    for k, v in kw.items():\n        setattr(case, k, v)\n    return case\n" + moved_only),
+        ("cond_assign", "from unittest.mock import MagicMock\ndef _mk(flag, **kw):\n    if flag:\n        case = MagicMock()\n    for k, v in kw.items():\n        setattr(case, k, v)\n    return case\n" + moved_only),
+        ("delattr_fresh", "from unittest.mock import MagicMock\ndef _mk(**kw):\n    case = MagicMock()\n    for k in kw:\n        delattr(case, k)\n    return case\n" + moved_only),
+        ("global_mock", "from unittest.mock import MagicMock\ndef _mk(**kw):\n    global MagicMock\n    case = MagicMock()\n    for k, v in kw.items():\n        setattr(case, k, v)\n    return case\n" + moved_only),
+        ("rel_shadow_mock", "from unittest.mock import MagicMock\nfrom .fake import MagicMock\ndef _mk(**kw):\n    case = MagicMock()\n    for k, v in kw.items():\n        setattr(case, k, v)\n    return case\n" + moved_only),
+        ("def_shadow_setattr", "from unittest.mock import MagicMock\ndef setattr(a, b, c): pass\ndef _mk(**kw):\n    case = MagicMock()\n    for k, v in kw.items():\n        setattr(case, k, v)\n    return case\n" + moved_only),
+    ):
+        assert _del_errors(_scan_commit(tmp_path / f"fm_{tag}", {"tests/test_a.py": old_a, "tests/test_b.py": ""}, {"tests/test_a.py": None, "tests/test_b.py": dst})), tag
