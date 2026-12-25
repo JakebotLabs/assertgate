@@ -493,8 +493,8 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                 fns.pop(s.name, None) if s.name in scope_gn else fns.__setitem__(s.name, (s, ha, {k: v for k, v in cur_env.items() if k not in sh}, fns)); _apply_alias(aliases, s); continue
             if isinstance(s, ast.ClassDef): [invoke(ex, fns) for ex in (*s.decorator_list, *s.bases, *(k.value for k in s.keywords))]; fns.pop(s.name, None); _apply_alias(aliases, s); continue
             if isinstance(s, ast.Assert):
-                invoke(s, fns); asserts += 1; taut += int(_bool_val(s.test))
-                for part in _and_conjuncts(s.test):
+                invoke(s, fns); conjuncts = _and_conjuncts(s.test); asserts += max(1, len({ast.dump(part) for part in conjuncts if not _bool_val(part)})); taut += int(_bool_val(s.test))
+                for part in conjuncts:
                     if isinstance(part, ast.Compare) and len(part.ops) == 1 and isinstance(part.ops[0], (ast.Eq, ast.Is)):
                         is_eq = isinstance(part.ops[0], ast.Eq)
                         for env in _row_envs(part, cur_env, param_envs):
