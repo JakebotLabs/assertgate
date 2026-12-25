@@ -187,3 +187,95 @@ def test_cli_skips_oversized_non_code_file_but_errors_on_oversized_py(tmp_path: 
     assert main(["--repo-dir", str(tmp_path), "--base", lock_head, "--head", py_head, "--format", "json"]) == 1
     py_data = json.loads(capsys.readouterr().out)
     assert any("src/huge.py" in err and "oversized" in err for err in py_data["errors"])
+
+def _repo_commit_diff(repo: Path, base_files: dict[str, str], head_files: dict[str, str | None]) -> str:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init"); _git(repo, "config", "user.email", "test@example.com"); _git(repo, "config", "user.name", "Test User")
+    for rel, txt in base_files.items():
+        p = repo / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(txt, "utf-8")
+    _git(repo, "add", "."); _git(repo, "commit", "-m", "base"); base = _git(repo, "rev-parse", "HEAD")
+    for rel, txt in head_files.items():
+        p = repo / rel
+        if txt is None: p.unlink()
+        else: p.parent.mkdir(parents=True, exist_ok=True); p.write_text(txt, "utf-8")
+    _git(repo, "add", "-A"); _git(repo, "commit", "-m", "head"); head = _git(repo, "rev-parse", "HEAD")
+    return base, head
+
+def _scan_commit(repo: Path, base_files: dict[str, str], head_files: dict[str, str | None]):
+    base, head = _repo_commit_diff(repo, base_files, head_files)
+    diff = _git(repo, "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", base, head, "--")
+    return run_scan(diff, base_ref=base, head_ref=head, repo_dir=repo)
+
+def _del_errors(rep) -> list:
+    return [f for f in rep.findings if f.rule_id == RuleId.ASSERTION_DELETED and f.severity.value == "error"]
+
+def test_cross_file_move_python_clean_and_anti_bypass(tmp_path: Path) -> None:
+    t1 = "def test_one():\n    assert add(1, 2) == 3\n"
+    t2 = "def test_two():\n    assert add(2, 3) == 5\n"
+    keep_b = "def test_keep():\n    assert add(0, 0) == 0\n"
+    rep = _scan_commit(tmp_path / "py_ok", {"tests/test_a.py": t1 + t2, "tests/test_b.py": keep_b}, {"tests/test_a.py": None, "tests/test_b.py": keep_b + "def test_one_moved():\n    assert add(1, 2) == 3\n" + t2})
+    assert rep.errors == [] and rep.findings == []
+    # Skip decorator, skipif, and module pytestmark block move matching (with preexisting unrelated b so git keeps delete+modify).
+    for tag, dest in (
+        ("skip", "import pytest\n@pytest.mark.skip(reason='later')\n" + t1),
+        ("skipif", "import pytest, sys\n@pytest.mark.skipif(sys.platform == 'win32', reason='win')\n" + t1),
+        ("modskip", "import pytest\npytestmark = pytest.mark.skip(reason='off')\n" + t1),
+    ):
+        r = _scan_commit(tmp_path / f"py_{tag}", {"tests/test_a.py": t1, "tests/test_b.py": keep_b}, {"tests/test_a.py": None, "tests/test_b.py": keep_b + dest})
+        assert _del_errors(r), tag
+    # Weakened test, mock-only theater test, and dropped parametrize row remain ERROR.
+    r_weak = _scan_commit(tmp_path / "py_weak", {"tests/test_a.py": t1, "tests/test_b.py": keep_b}, {"tests/test_a.py": None, "tests/test_b.py": keep_b + "def test_one():\n    assert add(1, 2) > 0\n"})
+    assert _del_errors(r_weak)
+    mock_t = "def test_m(m):\n    m.assert_called_once()\n"
+    r_mock = _scan_commit(tmp_path / "py_mock", {"tests/test_a.py": mock_t, "tests/test_b.py": keep_b}, {"tests/test_a.py": None, "tests/test_b.py": keep_b + mock_t})
+    assert r_mock.has_errors and any(f.rule_id == RuleId.MOCK_ONLY_THEATER and f.severity.value == "error" for f in r_mock.findings)
+    mock_h = "def test_mh(m):\n    assert True\n    m.assert_called_once()\n"
+    r_mh = _scan_commit(tmp_path / "py_mh", {"tests/test_a.py": mock_h, "tests/test_b.py": keep_b}, {"tests/test_a.py": None, "tests/test_b.py": keep_b + mock_h})
+    assert _del_errors(r_mh) and any(f.rule_id == RuleId.HOLLOW_ASSERTION and f.severity.value == "error" for f in r_mh.findings)
+    p_old = "import pytest\n@pytest.mark.parametrize('x', [1, 2])\ndef test_p(x):\n    assert x > 0\n"
+    p_new = "import pytest\n@pytest.mark.parametrize('x', [1])\ndef test_p(x):\n    assert x > 0\n"
+    assert _del_errors(_scan_commit(tmp_path / "py_param", {"tests/test_a.py": p_old, "tests/test_b.py": keep_b}, {"tests/test_a.py": None, "tests/test_b.py": keep_b + p_new}))
+    # 2-to-1 move consumes destination once; preexisting dest and pure deletion stay ERROR.
+    r_2to1 = _scan_commit(tmp_path / "py_21", {"tests/test_a.py": t1, "tests/test_c.py": t1, "tests/test_b.py": keep_b}, {"tests/test_a.py": None, "tests/test_c.py": None, "tests/test_b.py": keep_b + t1})
+    assert len(_del_errors(r_2to1)) == 1
+    r_pre = _scan_commit(tmp_path / "py_pre", {"tests/test_a.py": t1, "tests/test_b.py": t1}, {"tests/test_a.py": None, "tests/test_b.py": "# note\n" + t1})
+    assert len(_del_errors(r_pre)) == 1
+    assert len(_del_errors(_scan_commit(tmp_path / "py_del", {"tests/test_a.py": t1}, {"tests/test_a.py": None}))) == 1
+
+def test_cross_file_move_ts_clean_and_anti_bypass(tmp_path: Path) -> None:
+    t1 = "test('one', () => {\n  expect(add(1, 2)).toBe(3);\n});\n"
+    t1_rn = "test('one moved', () => {\n  expect(add(1, 2)).toBe(3);\n});\n"
+    keep_b = "test('k', () => { expect(1 + 1).toBe(2); });\n"
+    rep = _scan_commit(tmp_path / "ts_ok", {"tests/a.test.ts": t1, "tests/b.test.ts": keep_b}, {"tests/a.test.ts": None, "tests/b.test.ts": keep_b + t1_rn})
+    assert rep.errors == [] and rep.findings == []
+    for tag, dest in (
+        ("skip", "test.skip('one', () => {\n  expect(add(1, 2)).toBe(3);\n});\n"),
+        ("suite", "describe.skip('s', () => {\n" + t1 + "});\n"),
+        ("skipif", "test.skipIf(cond)('one', () => {\n  expect(add(1, 2)).toBe(3);\n});\n"),
+    ):
+        assert _del_errors(_scan_commit(tmp_path / f"ts_{tag}", {"tests/a.test.ts": t1, "tests/b.test.ts": keep_b}, {"tests/a.test.ts": None, "tests/b.test.ts": keep_b + dest})), tag
+    assert _del_errors(_scan_commit(tmp_path / "ts_weak", {"tests/a.test.ts": t1, "tests/b.test.ts": keep_b}, {"tests/a.test.ts": None, "tests/b.test.ts": keep_b + "test('one', () => {\n  expect(add(1, 2)).toBeTruthy();\n});\n"}))
+    mock_ts = "test('m', () => {\n  expect(fn).toHaveBeenCalled();\n});\n"
+    r_mock = _scan_commit(tmp_path / "ts_mock", {"tests/a.test.ts": mock_ts, "tests/b.test.ts": keep_b}, {"tests/a.test.ts": None, "tests/b.test.ts": keep_b + mock_ts})
+    assert _del_errors(r_mock) and any(f.rule_id == RuleId.MOCK_ONLY_THEATER for f in r_mock.findings)
+    r_2to1 = _scan_commit(tmp_path / "ts_21", {"tests/a.test.ts": t1, "tests/c.test.ts": t1, "tests/b.test.ts": keep_b}, {"tests/a.test.ts": None, "tests/c.test.ts": None, "tests/b.test.ts": keep_b + t1})
+    assert len(_del_errors(r_2to1)) == 1
+    assert len(_del_errors(_scan_commit(tmp_path / "ts_del", {"tests/a.test.ts": t1}, {"tests/a.test.ts": None}))) == 1
+
+def test_cli_skips_oversized_generated_files_but_keeps_nongen_and_pinned(tmp_path: Path, capsys) -> None:
+    base = _init_repo(tmp_path)
+    huge_ts = "// " + "g" * 2_050_000 + "\n"
+    gen_paths = ("sdk/packages/llms/src/catalog/catalog.generated.ts", "src/msg.pb.ts", "src/msg.pb.py", "src/msg_pb2.py", "src/schema.g.py")
+    for gp in gen_paths:
+        p = tmp_path / gp; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(huge_ts, "utf-8")
+    _git(tmp_path, "add", "."); _git(tmp_path, "commit", "-m", "gen"); gen_head = _git(tmp_path, "rev-parse", "HEAD")
+    assert main(["--repo-dir", str(tmp_path), "--base", base, "--head", gen_head, "--format", "json"]) == 0
+    gen_data = json.loads(capsys.readouterr().out)
+    assert gen_data["errors"] == [] and gen_data["files_scanned"] == len(gen_paths)
+    pin = tmp_path / "policy.json"; pin.write_text(json.dumps({"pinned_test_hashes": {gen_paths[0]: "0" * 64}}), "utf-8")
+    assert main(["--repo-dir", str(tmp_path), "--base", base, "--head", gen_head, "--policy-file", str(pin), "--format", "json"]) == 1
+    assert any(gen_paths[0] in e and "oversized" in e for e in json.loads(capsys.readouterr().out)["errors"])
+    (tmp_path / "src/huge.ts").write_text(huge_ts, "utf-8")
+    _git(tmp_path, "add", "src/huge.ts"); _git(tmp_path, "commit", "-m", "huge ts"); ts_head = _git(tmp_path, "rev-parse", "HEAD")
+    assert main(["--repo-dir", str(tmp_path), "--base", gen_head, "--head", ts_head, "--format", "json"]) == 1
+    assert any("src/huge.ts" in e and "oversized" in e for e in json.loads(capsys.readouterr().out)["errors"])

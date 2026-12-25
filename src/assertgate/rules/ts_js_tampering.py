@@ -601,7 +601,8 @@ def _collect_tests(toks: list[Tok], m: dict[int, int], is_ts: bool, reasoned: se
             else:
                 base = " > ".join((*prefix, name)); counts[base] += 1
                 qn = base if counts[base] == 1 else f"{base}#{counts[base]}"
-                out[qn] = ((bs, be), eff_skip, hdr_ok, tuple((t.kind, t.val) for t in toks[bs:be]), hdr_ln, prefix, inh_skip, inh_cond, bool(inh_uncond_sk), own_eff, eff_u_sk, own_u_eff)
+                own_csig = (*inh_cond, *(() if hdr_ok else own_cond))
+                out[qn] = ((bs, be), eff_skip, hdr_ok, tuple((t.kind, t.val) for t in toks[bs:be]), hdr_ln, prefix, inh_skip, inh_cond, bool(inh_uncond_sk), own_eff, eff_u_sk, own_u_eff, own_csig)
                 if (ti := _tcall_title_params(toks, hdr_idx, m, is_ts)) is not None: meta[qn] = (ti, for_ctx if (hdr_idx == s or toks[hdr_idx - 1].val in (";", "}")) else None)
     _walk(0, len(toks), (), 0, (), 0); return out, cond_suites, meta
 def _cond_suite_inherited(old_suites: dict[tuple[str, ...], tuple[int, _CondSig] | None], prefix: tuple[str, ...], inh_skip: int, inh_cond: _CondSig, inh_uncond: bool) -> bool:
@@ -660,13 +661,13 @@ def _exit_hits(toks: list[Tok], m: dict[int, int], is_ts: bool, spans: list[tupl
             k += 1
         return al
     _scan(0, len(toks), (), base); return hits
-def scan_ts_tampering(path: str, old_src: str, new_src: str) -> list[Finding]:
-    """Flag deleted tests/assertions, skips, weakened checks, exit(0), and new bad allows."""
+def _scan_ts_tampering_moves(path: str, old_src: str, new_src: str) -> tuple[list[Finding], list[tuple], list[tuple]]:
+    """Scan TS/JS test tampering and return (findings, deleted_moves, added_moves)."""
     otoks, ocms = tokenize_ts(old_src); ntoks, ncms = tokenize_ts(new_src); om, nm, is_ts = match_delims(otoks), match_delims(ntoks), is_ts_path(path)
     old_un, old_r, old_or = scan_ts_allows(path, ocms); new_un, new_r, new_or = scan_ts_allows(path, ncms)
     (old_t, old_cs, old_meta), (new_t, _, new_meta) = _collect_tests(otoks, om, is_ts, old_r, old_or), _collect_tests(ntoks, nm, is_ts, new_r, new_or)
     unmatched: dict[tuple[tuple[str, str], ...], list[str]] = {}; [unmatched.setdefault(v[3], []).append(nq) for nq, v in new_t.items() if nq not in old_t]
-    out, matched, renames, used_for = [], {q for q in old_t if q in new_t}, {}, set()
+    out, del_moves, add_moves, matched, renames, used_for = [], [], [], {q for q in old_t if q in new_t}, {}, set()
     def _match_for_of(oq: str, opref: tuple[str, ...]) -> tuple[str, dict[str, list[Tok]]] | None:
         if (om_ := old_meta.get(oq)) is None or (otitle := om_[0][2]) is None: return None
         for nq, nv in new_t.items():
@@ -677,13 +678,17 @@ def scan_ts_tampering(path: str, old_src: str, new_src: str) -> list[Finding]:
                 if _for_var_body_ok(ntoks, nv[0][0], nv[0][1], nm, is_ts, fvar, lit, cb_params):
                     used_for.add((nq, eidx)); return nq, {fvar: el_toks}
         return None
-    for oq, ((obs, obe), osk_t, _, osig, ohln, opref, _, _, _, _, ousk_t, _) in old_t.items():
+    for oq, ((obs, obe), osk_t, _, osig, ohln, opref, _, _, _, _, ousk_t, _, ocsig) in old_t.items():
         oa, ora, os_, _, ow, osk, ot, _, o_alt, o_obj, o_non_obj = _body_metrics(otoks, obs, obe, om, is_ts); ousk = osk + ousk_t; osk += osk_t
         extra_env: dict[str, list[Tok]] | None = None
         if (nq := oq if oq in new_t else (b.pop(0) if (b := unmatched.get(osig)) else None)) is None:
             if (fh := _match_for_of(oq, opref)) is not None: nq, extra_env = fh
-            else: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, ohln, f"deleted test '{oq}' (asserts={oa} throws={ora})", oq)) if oa + ora > 0 else None; continue
-        matched.add(nq); (nbs, nbe), nsk_t, nok, _, nhln, _, _, _, _, _, nusk_t, _ = new_t[nq]; (renames.__setitem__(oq, nq) if nq != oq else None)
+            else:
+                if oa + ora > 0:
+                    f = Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, ohln, f"deleted test '{oq}' (asserts={oa} throws={ora})", oq)
+                    out.append(f); del_moves.append((path, f, osig, (oa, ora, os_, osk, ot, ousk, 0, ocsig)))
+                continue
+        matched.add(nq); (nbs, nbe), nsk_t, nok, _, nhln, _, _, _, _, _, nusk_t, _, _ = new_t[nq]; (renames.__setitem__(oq, nq) if nq != oq else None)
         if nok: continue
         na, nra, ns, nsl, nw, nsk, nt, n_eq, _, n_obj, _ = _body_metrics(ntoks, nbs, nbe, nm, is_ts, extra_env); nusk = nsk + nusk_t; nsk += nsk_t
         if na < oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"assertions reduced: {oa} -> {na}", nq))
@@ -713,9 +718,10 @@ def scan_ts_tampering(path: str, old_src: str, new_src: str) -> list[Finding]:
             elif added_taut and not weak_hit: weak_hit = True; out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nhln, "tautological assertion added", nq))
             elif na >= oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.WARNING, path, nhln, "strong assertion removed or replaced", nq))
         if added_taut and not weak_hit: out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nhln, "tautological assertion added", nq))
-    for nq, ((nbs, nbe), ninh, nok, _, nhln, npref, n_isk, n_ic, n_iu, n_own, _, n_own_u) in new_t.items():
+    for nq, ((nbs, nbe), ninh, nok, nsig, nhln, npref, n_isk, n_ic, n_iu, n_own, nusk_t, n_own_u, ncsig) in new_t.items():
         if nq in matched or nok: continue
-        body_sk = _body_metrics(ntoks, nbs, nbe, nm, is_ts)[5]
+        bm = _body_metrics(ntoks, nbs, nbe, nm, is_ts); body_sk = bm[5]
+        add_moves.append((path, nq, nsig, (bm[0], bm[1], bm[2], body_sk + ninh, bm[6], body_sk + nusk_t, 0, ncsig)))
         inh_new_sk = n_isk > 0 and not _cond_suite_inherited(old_cs, npref, n_isk, n_ic, n_iu)
         if body_sk + n_own > 0 or inh_new_sk:
             sk_sev, sk_msg = (Severity.ERROR, "skip/only/todo added on new test") if (body_sk + n_own_u > 0 or (inh_new_sk and n_iu)) else (Severity.WARNING, "conditional skipIf/runIf added on new test")
@@ -729,4 +735,7 @@ def scan_ts_tampering(path: str, old_src: str, new_src: str) -> list[Finding]:
     for f in new_un:
         txt = new_lines[f.line - 1].strip() if 0 < f.line <= len(new_lines) else ""
         old_bad.__setitem__(txt, old_bad[txt] - 1) if old_bad[txt] > 0 else out.append(f)
-    return out
+    return out, del_moves, add_moves
+def scan_ts_tampering(path: str, old_src: str, new_src: str) -> list[Finding]:
+    """Flag deleted tests/assertions, skips, weakened checks, exit(0), and new bad allows."""
+    return _scan_ts_tampering_moves(path, old_src, new_src)[0]

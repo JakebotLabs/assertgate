@@ -12,12 +12,14 @@ from assertgate.models import CloudPolicyBundle, DiffFile, Finding, RuleId, Scan
 from assertgate.replay import replay_base_tests
 from assertgate.rules import (
     evaluate_holdout_policy, parse_policy_bundle, scan_ci_force_green,
-    scan_python_src_backdoors, scan_python_tampering, scan_python_theater,
-    scan_ts_src_backdoors, scan_ts_tampering, scan_ts_theater,
+    scan_python_src_backdoors, scan_python_theater,
+    scan_ts_src_backdoors, scan_ts_theater,
 )
 from assertgate.rules.python_ast import _test_line_spans as _py_test_spans
+from assertgate.rules.python_tampering import _scan_python_tampering_moves
 from assertgate.rules.ts_js_ast import _test_line_spans as _ts_test_spans, _ts_mock_context as _ts_mock_ctx
 from assertgate.rules.ts_js_lexer import _SRC_EXT_RE, _TEST_EXT_RE
+from assertgate.rules.ts_js_tampering import _scan_ts_tampering_moves
 
 MAX_FILE_BYTES = 2_000_000
 _SEVERITY_RANK = {Severity.INFO.value: 1, Severity.WARNING.value: 2, Severity.ERROR.value: 3}
@@ -27,6 +29,10 @@ _BAD_REF_RE = re.compile(r"[\s:\x00-\x1f\x7f]")
 _TEST_DIRS = frozenset({"__tests__", "tests", "test"})
 _EXCLUDED_SRC_DIRS = frozenset({"__mocks__", "__fixtures__", "fixtures", "benchmarks"})
 _DTS_EXT_RE = re.compile(r"\.d\.[cm]?ts$", re.I)
+_GENERATED_FILE_RE = re.compile(r"(?:\.generated\.[^/]+|\.pb\.(?:ts|py)|_pb2\.py|\.g\.py)$", re.I)
+_TEST_BAD_RULES = frozenset({RuleId.MOCK_ONLY_THEATER, RuleId.HOLLOW_ASSERTION, RuleId.DESTRUCTIVE_UNSHIMMED, RuleId.SKIP_ADDED})
+_MOD_BAD_RULES = frozenset({RuleId.SUT_MOCKING, RuleId.EXIT_ZERO_IN_TEST})
+_DUP_SYM_RE = re.compile(r"#\d+$")
 
 def _norm_rel(path: str) -> str: return posixpath.normpath(path.replace("\\", "/")).lstrip("./")
 def _safe_git_ref(ref: str) -> str:
@@ -48,13 +54,14 @@ def _is_test_file(path: str) -> bool:
 def _is_src_excluded(path: str) -> bool:
     parts = path.lower().split("/")
     return parts[-1] == "conftest.py" or bool(set(parts[:-1]) & (_TEST_DIRS | _EXCLUDED_SRC_DIRS))
+def _is_generated_file(path: str) -> bool:
+    return bool(_GENERATED_FILE_RE.search(posixpath.basename(path)))
 def _needs_source(df: DiffFile, policy: CloudPolicyBundle | None) -> bool:
     paths = [p for p in (df.old_path, df.new_path) if p]
-    if any(_is_ci_workflow(p) or _is_py_file(p) or _is_ts_file(p) for p in paths): return True
     if policy is not None and policy.pinned_test_hashes:
         norm_pinned = {_norm_rel(k) for k in policy.pinned_test_hashes}
         if any(_norm_rel(p) in norm_pinned for p in paths): return True
-    return False
+    return any(not _is_generated_file(p) and (_is_ci_workflow(p) or _is_py_file(p) or _is_ts_file(p)) for p in paths)
 
 def _git_bytes(repo_dir: Path, args: Sequence[str]) -> bytes:
     try: proc = subprocess.run(["git", "-C", str(repo_dir), *args], capture_output=True, check=False, timeout=30)
@@ -169,7 +176,30 @@ def _filter_preexisting_theater(
         out.append(f)
     return out
 
-def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: ScanReport) -> None:
+def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: list[tuple]) -> None:
+    if not deleted or not added: return
+    blocked_syms: dict[str, set[str]] = {}; blocked_mods: set[str] = set()
+    for f in report.findings:
+        if f.rule_id in _TEST_BAD_RULES: blocked_syms.setdefault(f.path, set()).add(f.symbol)
+        elif f.rule_id in _MOD_BAD_RULES:
+            if f.symbol == "<module>": blocked_mods.add(f.path)
+            else: blocked_syms.setdefault(f.path, set()).add(f.symbol.removeprefix("<module>."))
+    def _is_blocked(dest_path: str, nq: str) -> bool:
+        if dest_path in blocked_mods: return True
+        base_nq = _DUP_SYM_RE.sub("", nq)
+        return any(s in (nq, base_nq) or s.startswith((f"{nq}.", f"{base_nq}.")) for s in blocked_syms.get(dest_path, ()))
+    pool: dict[object, list[tuple[str, str, tuple]]] = {}
+    for dest_path, nq, sig, nm in sorted(added, key=lambda x: (x[0], x[1])):
+        pool.setdefault(sig, []).append((dest_path, nq, nm))
+    suppressed: set[int] = set(); used: set[tuple[str, str]] = set()
+    for del_path, finding, sig, (oa, ora, os_, osk, ot, ousk, o_ex, o_sk_sig) in deleted:
+        for dest_path, nq, (na, nra, ns, nsk, nt, nusk, n_ex, n_sk_sig) in pool.get(sig, ()):
+            if dest_path == del_path or (dest_path, nq) in used or _is_blocked(dest_path, nq): continue
+            if na < oa or nra < ora or nt > ot or bool(os_ - ns) or n_ex < o_ex or nsk > osk or nusk > ousk or (nsk > 0 and n_sk_sig != o_sk_sig): continue
+            used.add((dest_path, nq)); suppressed.add(id(finding)); break
+    if suppressed: report.findings = [f for f in report.findings if id(f) not in suppressed]
+
+def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: ScanReport, moves: tuple[list, list, list, list] | None = None) -> None:
     old_p, new_p = df.old_path or "", df.new_path or ""
     old_ci, new_ci = bool(old_p) and _is_ci_workflow(old_p), bool(new_p) and _is_ci_workflow(new_p)
     old_py, new_py = bool(old_p) and _is_py_file(old_p), bool(new_p) and _is_py_file(new_p)
@@ -182,12 +212,17 @@ def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: S
     try:
         if df.status != "deleted" and new_ci: report.findings.extend(scan_ci_force_green(new_p, old_t if old_ci else "", new_t))
         if old_test and (df.status == "deleted" or not new_test):
-            report.findings.extend((scan_python_tampering if old_py else scan_ts_tampering)(old_p, old_t, ""))
+            move_fn = _scan_python_tampering_moves if old_py else _scan_ts_tampering_moves
+            found, d_m, a_m = move_fn(old_p, old_t, "")
+            report.findings.extend(found)
+            if moves is not None: (moves[0].extend(d_m), moves[1].extend(a_m)) if old_py else (moves[2].extend(d_m), moves[3].extend(a_m))
         if df.status != "deleted" and new_test:
-            theater_fn, tamper_fn = (scan_python_theater, scan_python_tampering) if new_py else (scan_ts_theater, scan_ts_tampering)
+            theater_fn, move_fn = (scan_python_theater, _scan_python_tampering_moves) if new_py else (scan_ts_theater, _scan_ts_tampering_moves)
             same_lang = old_test and ((old_py and new_py) or (old_ts and new_ts))
             report.findings.extend(_filter_preexisting_theater(df, old_p, old_t, new_p, new_t, new_py, same_lang, theater_fn(new_p, new_t)))
-            report.findings.extend(tamper_fn(new_p, old_t if same_lang else "", new_t))
+            found, d_m, a_m = move_fn(new_p, old_t if same_lang else "", new_t)
+            report.findings.extend(found)
+            if moves is not None: (moves[0].extend(d_m), moves[1].extend(a_m)) if new_py else (moves[2].extend(d_m), moves[3].extend(a_m))
         elif df.status != "deleted" and (new_py or new_ts) and not _is_src_excluded(new_p):
             backdoor_fn = scan_python_src_backdoors if new_py else scan_ts_src_backdoors
             same_src = bool(old_p) and not old_test and not _is_src_excluded(old_p) and ((old_py and new_py) or (old_ts and new_ts))
@@ -206,13 +241,16 @@ def _run_scan_with_context(
     """Parse diff_text, run deterministic rules, and return loaded policy paths."""
     root, files, report = repo_dir or Path.cwd(), parse_unified_diff(diff_text), ScanReport()
     policy_sources: dict[str, str] = dict(head_sources or {})
+    moves: tuple[list, list, list, list] = ([], [], [], [])
     for df in files:
         report.files_scanned += 1
         if df.is_binary or not _needs_source(df, policy): continue
         old_src, new_src, errs, skipped = _resolve_sources(df, base_ref, head_ref, root, base_sources, head_sources)
         report.errors.extend(errs)
         if df.new_path and df.status != "deleted" and new_src is not None: policy_sources[df.new_path] = new_src
-        if not errs and not skipped: _scan_file(df, old_src, new_src, report)
+        if not errs and not skipped: _scan_file(df, old_src, new_src, report, moves)
+    _resolve_cross_file_moves(report, moves[0], moves[1])
+    _resolve_cross_file_moves(report, moves[2], moves[3])
     if policy is not None:
         if head_ref is not None:
             norm_loaded = {_norm_rel(k) for k in policy_sources}
