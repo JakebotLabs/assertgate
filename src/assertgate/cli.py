@@ -204,10 +204,11 @@ def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: l
     if preset == "standard":
         rem_del = [(dp, fn, m) for dp, fn, _, m in deleted if id(fn) not in suppressed]
         if rem_del:
-            _tot = lambda m: m[8] if len(m) > 8 else ((m[0] + m[1]) * max(1, m[6]), m[1] * max(1, m[6]), m[2].total())
-            dt = [_tot(m) for _, _, m in rem_del]
+            _add_tot = lambda m: m[8] if len(m) > 8 else ((m[0] + m[1]) * max(1, m[6]), m[1] * max(1, m[6]), m[2].total())
+            _del_tot = lambda m: (max(m[8][0], (m[0] + m[1]) * max(1, m[6])), max(m[8][1], m[1] * max(1, m[6])), max(m[8][2], m[2].total())) if len(m) > 8 else ((m[0] + m[1]) * max(1, m[6]), m[1] * max(1, m[6]), m[2].total())
+            dt = [_del_tot(m) for _, _, m in rem_del]
             del_checks, del_raises, del_strong = sum(t[0] for t in dt), sum(t[1] for t in dt), sum(t[2] for t in dt)
-            clean_add = [_tot(m) for dest_p, nq, _, m in added if (dest_p, nq) not in used and not _is_blocked(dest_p, nq) and m[3] == 0 and m[4] == 0 and m[5] == 0 and (m[0] + m[1]) > 0]
+            clean_add = [_add_tot(m) for dest_p, nq, _, m in added if (dest_p, nq) not in used and not _is_blocked(dest_p, nq) and m[3] == 0 and m[4] == 0 and m[5] == 0 and (m[0] + m[1]) > 0]
             add_checks, add_raises, add_strong = sum(t[0] for t in clean_add), sum(t[1] for t in clean_add), sum(t[2] for t in clean_add)
             if add_checks > 0 and add_checks >= del_checks and add_raises >= del_raises and add_strong >= del_strong: demote_ids = {id(fn) for _, fn, _ in rem_del}
     if suppressed or demote_ids:

@@ -345,9 +345,26 @@ def test_preset_standard_vs_strict_and_anti_bypass(tmp_path: Path, capsys) -> No
         ("aliased", "import pytest\nCASES = {'k1': ('a', 1), 'k2': ('b', 2), 'k3': ('c', 3)}\n_ = CASES\n@pytest.mark.parametrize('inp, want', CASES.values())\ndef test_all(inp, want):\n    assert run(inp) == want\n"),
         ("skip_val", "import pytest\nCASES = {'k1': ('a', 1), 'k2': ('b', 2), 'k3': pytest.param('c', 3, marks=pytest.mark.skip(reason='off'))}\n@pytest.mark.parametrize('inp, want', CASES.values())\ndef test_all(inp, want):\n    assert run(inp) == want\n"),
         ("indirect", "import pytest\nCASES = {'k1': ('a', 1), 'k2': ('b', 2), 'k3': ('c', 3)}\n@pytest.mark.parametrize('inp, want', CASES.values(), indirect=True)\ndef test_all(inp, want):\n    assert run(inp) == want\n"),
+        ("pos_ind", "import pytest\nCASES = {'k1': ('a', 1), 'k2': ('b', 2), 'k3': ('c', 3)}\n@pytest.mark.parametrize('inp, want', CASES.values(), True)\ndef test_all(inp, want):\n    assert run(inp) == want\n"),
+        ("starred", "import pytest\nARGS = ('inp, want', [('a', 1), ('b', 2), ('c', 3)])\n@pytest.mark.parametrize(*ARGS)\ndef test_all(inp, want):\n    assert run(inp) == want\n"),
+        ("star_val", "import pytest\nCASES = [('a', 1), ('b', 2), ('c', 3)]\n@pytest.mark.parametrize('inp, want', *CASES)\ndef test_all(inp, want):\n    assert run(inp) == want\n"),
         ("globals", "import pytest\nCASES = {'k1': ('a', 1), 'k2': ('b', 2), 'k3': ('c', 3)}\ndef _wipe():\n    globals()['CASES'].clear()\n@pytest.mark.parametrize('inp, want', CASES.values())\ndef test_all(inp, want):\n    assert run(inp) == want\n"),
         ("arity", "import pytest\nCASES = ['a', 'b', 'c']\n@pytest.mark.parametrize('inp, want', CASES)\ndef test_all(inp, want):\n    assert run(inp) == want\n"),
         ("star", "import pytest\nfrom mod import *\nCASES = {'k1': ('a', 1), 'k2': ('b', 2), 'k3': ('c', 3)}\n@pytest.mark.parametrize('inp, want', CASES.values())\ndef test_all(inp, want):\n    assert run(inp) == want\n"),
     ):
         assert _del_errors(_scan_commit(tmp_path / f"py_pd_{tag}", {"tests/test_a.py": p3_old}, {"tests/test_a.py": bad_new})), tag
+    # Parametrized with pytest.raises (body parameter) + parameter-derived locals: N-to-1 passes standard, drops/bypasses stay ERROR.
+    r3_old = "import pytest\ndef test_r1():\n    with pytest.raises(ValueError):\n        parse('')\ndef test_r2():\n    with pytest.raises(ValueError):\n        parse('x')\ndef test_r3():\n    with pytest.raises(ValueError):\n        parse(None)\n"
+    r3_new = "import pytest\n@pytest.mark.parametrize('bad', ['', 'x', None])\ndef test_r(bad):\n    with pytest.raises(ValueError):\n        parse(bad)\n"
+    r_rs_std = _scan_commit(tmp_path / "py_raises_param", {"tests/test_a.py": r3_old}, {"tests/test_a.py": r3_new})
+    assert not r_rs_std.has_errors and any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity.value == "warning" for f in r_rs_std.findings)
+    r_loc_std = _scan_commit(tmp_path / "py_loc_param", {"tests/test_a.py": p3_old}, {"tests/test_a.py": "import pytest\n@pytest.mark.parametrize('inp, want', [('a', 1), ('b', 2), ('c', 3)])\ndef test_all(inp, want):\n    res = run(inp)\n    assert res == want\n"})
+    assert not r_loc_std.has_errors and any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity.value == "warning" for f in r_loc_std.findings)
+    assert _del_errors(_scan_commit(tmp_path / "py_raises_drop", {"tests/test_a.py": "import pytest\n@pytest.mark.parametrize('x', [1, 2])\ndef test_r(x):\n    with pytest.raises(ValueError):\n        parse(x)\n", "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": py_keep_b + "import pytest\n@pytest.mark.parametrize('x', [1])\ndef test_r(x):\n    with pytest.raises(ValueError):\n        parse(x)\n"}))
+    assert _del_errors(_scan_commit(tmp_path / "py_raises_1", {"tests/test_a.py": r3_new}, {"tests/test_a.py": "import pytest\ndef test_r_one():\n    with pytest.raises(ValueError):\n        parse('')\n"}))
+    assert _del_errors(_scan_commit(tmp_path / "py_raises_fake", {"tests/test_a.py": r3_old}, {"tests/test_a.py": "import pytest\n@pytest.mark.parametrize('bad', ['', 'x', None])\ndef test_r(bad):\n    with pytest.raises(ValueError):\n        parse('fixed')\n"}))
+    loc2_old = "import pytest\n@pytest.mark.parametrize('x', [1, 2])\ndef test_p(x):\n    res = compute(x)\n    assert res > 0\n"
+    assert _del_errors(_scan_commit(tmp_path / "py_loc_drop", {"tests/test_a.py": loc2_old, "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": py_keep_b + "import pytest\n@pytest.mark.parametrize('x', [1])\ndef test_p(x):\n    res = compute(x)\n    assert res > 0\n"}))
+    assert _del_errors(_scan_commit(tmp_path / "py_loc_1", {"tests/test_a.py": "import pytest\n@pytest.mark.parametrize('inp', ['a', 'b', 'c'])\ndef test_p(inp):\n    res = run(inp)\n    assert res == 'ok'\n"}, {"tests/test_a.py": "def test_p_one():\n    assert run('a') == 'ok'\n"}))
+    assert _del_errors(_scan_commit(tmp_path / "py_loc_over", {"tests/test_a.py": p3_old}, {"tests/test_a.py": "import pytest\n@pytest.mark.parametrize('inp, want', [('a', 1), ('b', 2), ('c', 3)])\ndef test_all(inp, want):\n    res = run(inp)\n    res = run('a')\n    assert res == 1\n"}))
     with pytest.raises(ValueError, match="invalid preset"): run_scan("", preset="relaxed")
