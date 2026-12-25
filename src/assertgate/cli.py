@@ -205,11 +205,17 @@ def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: l
         rem_del = [(dp, fn, m) for dp, fn, _, m in deleted if id(fn) not in suppressed]
         if rem_del:
             _add_tot = lambda m: m[8] if len(m) > 8 else ((m[0] + m[1]) * max(1, m[6]), m[1] * max(1, m[6]), m[2].total())
-            _del_tot = lambda m: (max(m[8][0], (m[0] + m[1]) * max(1, m[6])), max(m[8][1], m[1] * max(1, m[6])), max(m[8][2], m[2].total())) if len(m) > 8 else ((m[0] + m[1]) * max(1, m[6]), m[1] * max(1, m[6]), m[2].total())
-            dt = [_del_tot(m) for _, _, m in rem_del]
+            _del_fb = lambda m: (max(m[8][0], (m[0] + m[1]) * max(1, m[6])), max(m[8][1], m[1] * max(1, m[6])), max(m[8][2], m[2].total())) if len(m) > 8 else ((m[0] + m[1]) * max(1, m[6]), m[1] * max(1, m[6]), m[2].total())
+            clean_items = sorted([(dest_p, nq, m) for dest_p, nq, _, m in added if (dest_p, nq) not in used and not _is_blocked(dest_p, nq) and m[3] == 0 and m[4] == 0 and m[5] == 0 and (m[0] + m[1]) > 0], key=lambda x: (x[0], x[1]))
+            paired_add: set[tuple[str, str]] = set(); dt = []
+            for dp, fn, m in rem_del:
+                leaf = _DUP_SYM_RE.sub("", fn.symbol).rsplit(".", 1)[-1]
+                hit = next(((ap, nq) for ap, nq, am in clean_items if ap != dp and (ap, nq) not in paired_add and len(m) > 8 and len(am) > 8 and m[6] > 1 and am[6] >= m[6] and _DUP_SYM_RE.sub("", nq).rsplit(".", 1)[-1] == leaf and am[0] >= m[0] and am[1] >= m[1] and am[2].total() >= m[2].total() and all(am[8][i] >= m[8][i] for i in range(3))), None)
+                if hit is not None: paired_add.add(hit); dt.append(m[8])
+                else: dt.append(_del_fb(m))
             del_checks, del_raises, del_strong = sum(t[0] for t in dt), sum(t[1] for t in dt), sum(t[2] for t in dt)
-            clean_add = [_add_tot(m) for dest_p, nq, _, m in added if (dest_p, nq) not in used and not _is_blocked(dest_p, nq) and m[3] == 0 and m[4] == 0 and m[5] == 0 and (m[0] + m[1]) > 0]
-            add_checks, add_raises, add_strong = sum(t[0] for t in clean_add), sum(t[1] for t in clean_add), sum(t[2] for t in clean_add)
+            at = [_add_tot(m) for _, _, m in clean_items]
+            add_checks, add_raises, add_strong = sum(t[0] for t in at), sum(t[1] for t in at), sum(t[2] for t in at)
             if add_checks > 0 and add_checks >= del_checks and add_raises >= del_raises and add_strong >= del_strong: demote_ids = {id(fn) for _, fn, _ in rem_del}
     if suppressed or demote_ids:
         report.findings = [Finding(f.rule_id, Severity.WARNING, f.path, f.line, f.message, f.symbol) if id(f) in demote_ids else f for f in report.findings if id(f) not in suppressed]

@@ -211,16 +211,16 @@ def _param_argnames(dec: ast.Call) -> list[str]:
     return []
 def _param_rows_arity_ok(items: list[ast.expr], n_args: int) -> bool:
     return n_args == 1 or all(isinstance(el, (ast.List, ast.Tuple)) and len(el.elts) == n_args and not any(isinstance(x, ast.Starred) for x in el.elts) for el in items)
-def _safe_mod_param_seqs(tree: ast.Module, mod_a: dict[str, str]) -> dict[str, tuple[str, int, int, list[ast.expr]]]:
-    if _mod_rebound(tree, skip_imports=False)[0]: return {}
+def _collect_param_cands(stmts: list[ast.stmt]) -> dict[str, tuple[str, ast.List | ast.Tuple | ast.Dict]]:
     cands: dict[str, tuple[str, ast.List | ast.Tuple | ast.Dict]] = {}
-    for s in tree.body:
+    for s in stmts:
         if isinstance(s, (ast.Assign, ast.AnnAssign)) and (t := _single_target_name(s)) is not None and isinstance(s.value, (ast.List, ast.Tuple, ast.Dict)):
             cands[t.id] = ("dict" if isinstance(s.value, ast.Dict) else "seq", s.value)
-    if not cands: return {}
-    store_cnt: Counter[str] = Counter(); blocked: set[str] = set(); allowed_loads: set[int] = set()
-    for n in ast.walk(tree):
-        if _is_dyn_ns(n): return {}
+    return cands
+def _scan_param_scope(root: ast.AST) -> tuple[bool, Counter[str], set[str]]:
+    store_cnt: Counter[str] = Counter(); blocked: set[str] = set()
+    for n in ast.walk(root):
+        if _is_dyn_ns(n): return True, store_cnt, blocked
         if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)): store_cnt[n.id] += 1
         elif isinstance(n, (*_FN, ast.ClassDef)): blocked.add(n.name)
         elif isinstance(n, ast.arg): blocked.add(n.arg)
@@ -229,14 +229,19 @@ def _safe_mod_param_seqs(tree: ast.Module, mod_a: dict[str, str]) -> dict[str, t
         elif isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name: blocked.add(n.name)
         elif isinstance(n, ast.MatchMapping) and n.rest: blocked.add(n.rest)
         elif _TYPE_ALIAS and isinstance(n, _TYPE_ALIAS) and isinstance(n.name, ast.Name): blocked.add(n.name.id)
-    for fn, _ in _iter_tests(tree).values():
+    return False, store_cnt, blocked
+def _allowed_param_loads(fns: list[ast.FunctionDef | ast.AsyncFunctionDef], cands: dict[str, tuple[str, ast.List | ast.Tuple | ast.Dict]], mod_a: dict[str, str], dec_binds: frozenset[str] = frozenset()) -> set[int]:
+    allowed: set[int] = set()
+    for fn in fns:
         for d in fn.decorator_list:
             if not (isinstance(d, ast.Call) and _resolve(d.func, mod_a) == "pytest.mark.parametrize"): continue
-            if len(d.args) != 2 or any(isinstance(a, ast.Starred) for a in d.args) or any(k.arg != "ids" for k in d.keywords): continue
+            if ((ch := _chain(d.func)) and ch.split(".", 1)[0] in dec_binds) or len(d.args) != 2 or any(isinstance(a, ast.Starred) for a in d.args) or any(k.arg != "ids" for k in d.keywords): continue
             for arg in (d.args[1], *(kw.value for kw in d.keywords if kw.arg == "ids")):
-                if isinstance(arg, ast.Name) and arg.id in cands and cands[arg.id][0] == "seq": allowed_loads.add(id(arg))
-                elif isinstance(arg, ast.Call) and not arg.args and not arg.keywords and isinstance(arg.func, ast.Attribute) and arg.func.attr in ("values", "keys", "items") and isinstance(arg.func.value, ast.Name) and arg.func.value.id in cands and cands[arg.func.value.id][0] == "dict": allowed_loads.add(id(arg.func.value))
-    for n in ast.walk(tree):
+                if isinstance(arg, ast.Name) and arg.id in cands and cands[arg.id][0] == "seq": allowed.add(id(arg))
+                elif isinstance(arg, ast.Call) and not arg.args and not arg.keywords and isinstance(arg.func, ast.Attribute) and arg.func.attr in ("values", "keys", "items") and isinstance(arg.func.value, ast.Name) and arg.func.value.id in cands and cands[arg.func.value.id][0] == "dict": allowed.add(id(arg.func.value))
+    return allowed
+def _finalize_param_seqs(root: ast.AST, cands: dict[str, tuple[str, ast.List | ast.Tuple | ast.Dict]], store_cnt: Counter[str], blocked: set[str], allowed_loads: set[int], mod_a: dict[str, str]) -> dict[str, tuple[str, int, int, list[ast.expr]]]:
+    for n in ast.walk(root):
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in cands and id(n) not in allowed_loads: blocked.add(n.id)
     out: dict[str, tuple[str, int, int, list[ast.expr]]] = {}
     for nm, (kind, node) in cands.items():
@@ -247,6 +252,21 @@ def _safe_mod_param_seqs(tree: ast.Module, mod_a: dict[str, str]) -> dict[str, t
         elif isinstance(node, ast.Dict) and node.values and _const_dict_keys_unique(node.keys) and not any(_skip_hits(k, mod_a) > 0 for k in node.keys if k is not None) and not any(_skip_hits(v, mod_a) > 0 for v in node.values):
             out[nm] = (kind, len({ast.dump(v) for v in node.values}), len(node.keys), node.values)
     return out
+def _safe_mod_param_seqs(tree: ast.Module, mod_a: dict[str, str]) -> dict[str, tuple[str, int, int, list[ast.expr]]]:
+    if _mod_rebound(tree, skip_imports=False)[0] or not (cands := _collect_param_cands(tree.body)): return {}
+    dyn, store_cnt, blocked = _scan_param_scope(tree)
+    if dyn: return {}
+    return _finalize_param_seqs(tree, cands, store_cnt, blocked, _allowed_param_loads([fn for fn, _ in _iter_tests(tree).values()], cands, mod_a), mod_a)
+def _safe_cls_param_seqs(tree: ast.Module, cls_node: ast.ClassDef, mod_a: dict[str, str]) -> dict[str, tuple[str, int, int, list[ast.expr]]]:
+    if cls_node.bases or cls_node.keywords or cls_node.decorator_list or _mod_rebound(tree, skip_imports=False)[0] or not (cands := _collect_param_cands(cls_node.body)): return {}
+    dyn, store_cnt, blocked = _scan_param_scope(cls_node)
+    if dyn: return {}
+    for n in ast.walk(tree):
+        if _is_dyn_ns(n): return {}
+        if isinstance(n, ast.Attribute) and n.attr in cands: blocked.add(n.attr)
+    dec_binds = frozenset().union(*({st.name} if isinstance(st, _FN) else _block_binds(st) for st in cls_node.body))
+    fns = [st for st in cls_node.body if isinstance(st, _FN) and st.name.startswith("test_")]
+    return _finalize_param_seqs(cls_node, cands, store_cnt, blocked, _allowed_param_loads(fns, cands, mod_a, dec_binds), mod_a)
 def _fn_param_count(fn: ast.FunctionDef | ast.AsyncFunctionDef, mod_a: dict[str, str], mod_seqs: dict[str, tuple[str, int, int, list[ast.expr]]] | None) -> tuple[int, frozenset[str]]:
     mult = 1; pnames: set[str] = set(); seqs = mod_seqs or {}
     for d in fn.decorator_list:
@@ -632,7 +652,7 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                     wa = _bind(wa, it.optional_vars); [wf.pop(n.id, None) for n in (ast.walk(it.optional_vars) if it.optional_vars is not None else ()) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)]
                 bh = walk(s.body, wa, cur_env, wf, scope_gn, False, False, wt)
                 for it, ih in r_items:
-                    it_hit = ih | bh; rm = rmult(it.context_expr, taint, extra=it_hit); raises += 1; eff_raises += rm; eff_checks += rm
+                    it_hit = ih | bh; rm = param_mult if (param_mult > 1 and it_hit) else 1; raises += 1; eff_raises += rm; eff_checks += rm
                     if it.optional_vars is not None: _taint_targets(wt, it.optional_vars, it_hit, overwrite=True)
                 taint.clear(); taint.update(wt); used_taint |= ctx_hits | bh; [fns.pop(k, None) for k in _block_binds(s)]
             elif isinstance(s, ast.Raise) and s.exc is not None:
@@ -757,12 +777,15 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str) -> tuple
     for s in new_tree.body: _apply_alias(new_a, s)
     old_r, reasoned = _scan_allows(old_tree, old_src, path)[1], _scan_allows(new_tree, new_src, path)[1]; old_t, new_t = _iter_tests(old_tree), _iter_tests(new_tree)
     old_seqs, new_seqs = _safe_mod_param_seqs(old_tree, old_a), _safe_mod_param_seqs(new_tree, new_a)
+    old_cls_cache: dict[int, dict[str, tuple[str, int, int, list[ast.expr]]]] = {}; new_cls_cache: dict[int, dict[str, tuple[str, int, int, list[ast.expr]]]] = {}
+    _seqs = lambda tr, ma, ms, cache, cls: ms if cls is None else {**ms, **cache.setdefault(id(cls), _safe_cls_param_seqs(tr, cls, ma))}
     mod_skip = _has_module_skip(new_tree, new_a)
     unmatched_new: dict[tuple[str, str, str, str], list[str]] = {}
     [unmatched_new.setdefault(_fn_sig(nfn), []).append(nq) for nq, (nfn, _) in new_t.items() if nq not in old_t]
     out: list[Finding] = []; del_moves: list[tuple] = []; add_moves: list[tuple] = []; matched_new = {q for q in old_t if q in new_t}; renames: dict[str, str] = {}
     for oq, (ofn, ocls) in old_t.items():
-        oa, ora, os_, _, ow, osk, ot, o_eq, _, ousk, o_tot, o_pm = _fn_metrics(ofn, ocls, old_a, old_r, mod_seqs=old_seqs)
+        oseqs = _seqs(old_tree, old_a, old_seqs, old_cls_cache, ocls)
+        oa, ora, os_, _, ow, osk, ot, o_eq, _, ousk, o_tot, o_pm = _fn_metrics(ofn, ocls, old_a, old_r, mod_seqs=oseqs)
         osig = _fn_sig(ofn)
         nq = oq if oq in new_t else (b.pop(0) if (b := unmatched_new.get(osig)) else None)
         if nq is None:
@@ -773,9 +796,10 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str) -> tuple
         matched_new.add(nq); nfn, ncls = new_t[nq]
         if nq != oq: renames[f"<module>.{oq}"] = f"<module>.{nq}"
         if _fn_allows(nfn, reasoned): continue
+        nseqs = _seqs(new_tree, new_a, new_seqs, new_cls_cache, ncls)
         if skip_env := _stable_call_fixtures(ofn, nfn, old_a, new_a) | _with_patch_wrapped_assigns(new_tree, ofn, nfn, old_a, new_a) | _helper_poll_kw_assigns(old_tree, new_tree, ofn, nfn, old_a, new_a):
-            oa, ora, os_, _, ow, osk, ot, o_eq, _, ousk, _, _ = _fn_metrics(ofn, ocls, old_a, old_r, skip_env, old_seqs)
-        na, nra, ns, nsl, nw, nsk, nt, _, n_full, nusk, _, _ = _fn_metrics(nfn, ncls, new_a, reasoned, skip_env, new_seqs)
+            oa, ora, os_, _, ow, osk, ot, o_eq, _, ousk, _, _ = _fn_metrics(ofn, ocls, old_a, old_r, skip_env, oseqs)
+        na, nra, ns, nsl, nw, nsk, nt, _, n_full, nusk, _, _ = _fn_metrics(nfn, ncls, new_a, reasoned, skip_env, nseqs)
         if na < oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"assertions reduced: {oa} -> {na}", nq))
         if nra < ora: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"raises checks dropped: {ora} -> {nra}", nq))
         if nsk > osk or nusk > ousk:
@@ -797,7 +821,7 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str) -> tuple
         if added_taut and not weak_hit: out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nfn.lineno, "tautological assertion added", nq))
     for nq, (nfn, ncls) in new_t.items():
         if nq in matched_new or _fn_allows(nfn, reasoned): continue
-        nm = _fn_metrics(nfn, ncls, new_a, reasoned, mod_seqs=new_seqs)
+        nm = _fn_metrics(nfn, ncls, new_a, reasoned, mod_seqs=_seqs(new_tree, new_a, new_seqs, new_cls_cache, ncls))
         if not mod_skip: add_moves.append((path, nq, _fn_sig(nfn), (nm[0], nm[1], nm[2], nm[5], nm[6], nm[9], nm[11], _skip_dec_sig(nfn, ncls, new_a), nm[10])))
         if nm[5] > 0:
             sk_sev, sk_msg = (Severity.ERROR, "skip/xfail added on new test") if nm[9] > 0 else (Severity.WARNING, "conditional skip added on new test")
