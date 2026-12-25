@@ -688,8 +688,11 @@ def scan_ts_tampering(path: str, old_src: str, new_src: str) -> list[Finding]:
         na, nra, ns, nsl, nw, nsk, nt, n_eq, _, n_obj, _ = _body_metrics(ntoks, nbs, nbe, nm, is_ts, extra_env); nusk = nsk + nusk_t; nsk += nsk_t
         if na < oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"assertions reduced: {oa} -> {na}", nq))
         if nra < ora: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"throws/rejects checks dropped: {ora} -> {nra}", nq))
-        if nsk > osk:
-            sk_sev, sk_msg = (Severity.ERROR, f"skip/only/todo added: {osk} -> {nsk}") if nusk > ousk else (Severity.WARNING, f"conditional skipIf/runIf added: {osk} -> {nsk}")
+        if nsk > osk or nusk > ousk:
+            if nusk > ousk:
+                sk_sev, sk_msg = Severity.ERROR, (f"skip/only/todo added: {osk} -> {nsk}" if nsk > osk else f"conditional skip escalated to unconditional skip: {ousk} -> {nusk}")
+            else:
+                sk_sev, sk_msg = Severity.WARNING, f"conditional skipIf/runIf added: {osk} -> {nsk}"
             out.append(Finding(RuleId.SKIP_ADDED, sk_sev, path, nhln, sk_msg, nq))
         added_s, added_w, added_taut, weak_hit = ns - os_, nw - ow, nt > ot, False
         added_nl = {o: nsl[s] for s in added_s for o in s[1] if o.startswith("E:")}
@@ -706,7 +709,7 @@ def scan_ts_tampering(path: str, old_src: str, new_src: str) -> list[Finding]:
             if (hit_s := _match_obj_superset(ms, o_obj, o_non_obj, n_avail, avail_add)) is not None: avail_add[hit_s] -= 1; continue
             ops = {o for o in ms[1] if o.startswith("E:")} or set(ms[1])
             if ops & added_w.keys(): weak_hit = True; out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nhln, "assertion operator softened", nq))
-            elif (hit := next((o for o in ops if o in added_nl), None)) is not None: weak_hit = True; out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.WARNING, path, added_nl[hit], "expected value rewritten in assertion", nq))
+            elif (hit := next((o for o in ops if o in added_nl), None)) is not None: out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.WARNING, path, added_nl[hit], "expected value rewritten in assertion", nq))
             elif added_taut and not weak_hit: weak_hit = True; out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nhln, "tautological assertion added", nq))
             elif na >= oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.WARNING, path, nhln, "strong assertion removed or replaced", nq))
         if added_taut and not weak_hit: out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nhln, "tautological assertion added", nq))

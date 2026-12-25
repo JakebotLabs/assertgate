@@ -600,8 +600,11 @@ def scan_python_tampering(path: str, old_src: str, new_src: str) -> list[Finding
         na, nra, ns, nsl, nw, nsk, nt, _, n_full, nusk = _fn_metrics(nfn, ncls, new_a, reasoned, skip_env)
         if na < oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"assertions reduced: {oa} -> {na}", nq))
         if nra < ora: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"raises checks dropped: {ora} -> {nra}", nq))
-        if nsk > osk:
-            sk_sev, sk_msg = (Severity.ERROR, f"skip/xfail added: {osk} -> {nsk}") if nusk > ousk else (Severity.WARNING, f"conditional skip added: {osk} -> {nsk}")
+        if nsk > osk or nusk > ousk:
+            if nusk > ousk:
+                sk_sev, sk_msg = Severity.ERROR, (f"skip/xfail added: {osk} -> {nsk}" if nsk > osk else f"conditional skip escalated to unconditional skip: {ousk} -> {nusk}")
+            else:
+                sk_sev, sk_msg = Severity.WARNING, f"conditional skip added: {osk} -> {nsk}"
             out.append(Finding(RuleId.SKIP_ADDED, sk_sev, path, nfn.lineno, sk_msg, nq))
         added_s, added_w, added_taut, weak_hit = ns - os_, nw - ow, nt > ot, False
         added_s_nonlit = {o: nsl[s] for s in added_s for o in s[1] if o.startswith("E:")}
@@ -610,7 +613,7 @@ def scan_python_tampering(path: str, old_src: str, new_src: str) -> list[Finding
             if ms[0] == "eq" and _is_implied_by_strong(o_eq.get(ms, []), n_full): continue
             ops = {o for o in ms[1] if o.startswith("E:")} or set(ms[1])
             if ops & added_w.keys(): weak_hit = True; out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nfn.lineno, "assertion operator softened", nq))
-            elif (hit := next((o for o in ops if o in added_s_nonlit), None)) is not None: weak_hit = True; out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.WARNING, path, added_s_nonlit[hit], "expected value rewritten in assertion", nq))
+            elif (hit := next((o for o in ops if o in added_s_nonlit), None)) is not None: out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.WARNING, path, added_s_nonlit[hit], "expected value rewritten in assertion", nq))
             elif added_taut and not weak_hit: weak_hit = True; out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nfn.lineno, "tautological assertion added", nq))
             elif na >= oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.WARNING, path, nfn.lineno, "strong assertion removed or replaced", nq))
         if added_taut and not weak_hit: out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nfn.lineno, "tautological assertion added", nq))

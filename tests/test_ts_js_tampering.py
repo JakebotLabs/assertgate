@@ -452,3 +452,36 @@ def test_severity_tiering_warning_vs_error() -> None:
     assert by_sym["newSuite > suiteCond"][:2] == (RuleId.SKIP_ADDED, Severity.WARNING)
     for err_sym in ("gone", "shrink", "soft", "uncondSkip", "trueSkipIf", "throwsDrop", "mixedSkip", "bodySkipNew"):
         assert by_sym[err_sym][1] == Severity.ERROR, (err_sym, by_sym.get(err_sym))
+def test_rewrite_does_not_suppress_tautology_and_cond_skip_escalation() -> None:
+    from assertgate.models import Severity
+    old = (
+        "test('rwAssert', () => { assert.strictEqual(compute(), 42); });\n"
+        "test('rwExpect', () => { expect(compute()).toBe(42); });\n"
+        "test.skipIf(isWindows)('escSkip', () => { expect(1).toBe(1); });\n"
+        "test.skipIf(isWindows)('escTrue', () => { expect(1).toBe(1); });\n"
+        "test.skipIf(isWindows)('escBody', (t) => { expect(1).toBe(1); });\n"
+        "describe.skipIf(isWindows)('escSuite', () => { test('m', () => { expect(1).toBe(1); }); });\n"
+        "test.skipIf(isWindows)('keepCond', () => { expect(1).toBe(1); });\n"
+        "test.skip('downgrade', () => { expect(1).toBe(1); });\n"
+    )
+    new = (
+        "test('rwAssert', () => { assert.strictEqual(compute(), 99); assert.notStrictEqual(1, 2); });\n"
+        "test('rwExpect', () => { expect(compute()).toBe(99); expect(true).toBe(true); });\n"
+        "test.skip('escSkip', () => { expect(1).toBe(1); });\n"
+        "test.skipIf(true)('escTrue', () => { expect(1).toBe(1); });\n"
+        "test('escBody', (t) => { t.skip(); expect(1).toBe(1); });\n"
+        "describe.skip('escSuite', () => { test('m', () => { expect(1).toBe(1); }); });\n"
+        "test.skipIf(isWindows)('keepCond', () => { expect(1).toBe(1); });\n"
+        "test.skipIf(isWindows)('downgrade', () => { expect(1).toBe(1); });\n"
+    )
+    findings = scan_ts_tampering("tests/r2.test.ts", old, new)
+    by_sym: dict[str, list[tuple[RuleId, Severity, str]]] = {}
+    for f in findings: by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity, f.message))
+    for sym in ("rwAssert", "rwExpect"):
+        items = by_sym[sym]
+        assert any(sev == Severity.WARNING and "expected value rewritten" in msg for _, sev, msg in items), sym
+        assert any(rid == RuleId.ASSERTION_WEAKENED and sev == Severity.ERROR and "tautological assertion added" in msg for rid, sev, msg in items), sym
+    for sym in ("escSkip", "escTrue", "escBody", "escSuite > m"):
+        assert [(r, s) for r, s, _ in by_sym[sym]] == [(RuleId.SKIP_ADDED, Severity.ERROR)], sym
+        assert "conditional skip escalated to unconditional skip" in by_sym[sym][0][2], sym
+    assert "keepCond" not in by_sym and "downgrade" not in by_sym

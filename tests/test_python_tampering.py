@@ -370,3 +370,56 @@ def test_severity_tiering_warning_vs_error() -> None:
     assert by_sym["U.test_u_cond"][:2] == (RuleId.SKIP_ADDED, Severity.WARNING)
     for err_sym in ("test_gone", "test_shrink", "test_soft", "test_taut", "test_uncond_skip", "test_const_skipif", "test_taut_skipif", "test_no_reason_skipif", "test_blank_reason_skipif", "test_raises_drop"):
         assert by_sym[err_sym][1] == Severity.ERROR, (err_sym, by_sym.get(err_sym))
+def test_rewrite_does_not_suppress_tautology_and_cond_skip_escalation() -> None:
+    from assertgate.models import Severity
+    old = (
+        "import pytest, unittest\n"
+        "def test_rw_cmp(compute):\n    assert compute() == 42\n"
+        "def test_rw_or(compute, v):\n    assert compute() == 42\n"
+        "class U(unittest.TestCase):\n"
+        "    def test_rw_neq(self, compute):\n        self.assertEqual(compute(), 42)\n"
+        "    def test_rw_none(self, compute):\n        self.assertEqual(compute(), 42)\n"
+        "@pytest.mark.skipif(not has_gpu(), reason='GPU')\n"
+        "def test_esc_skip():\n    assert 1 == 1\n"
+        "@pytest.mark.skipif(not has_gpu(), reason='GPU')\n"
+        "def test_esc_const():\n    assert 1 == 1\n"
+        "@pytest.mark.skipif(not has_gpu(), reason='GPU')\n"
+        "def test_esc_drop_reason():\n    assert 1 == 1\n"
+        "@unittest.skipIf(is_win(), 'POSIX')\n"
+        "class EscCls(unittest.TestCase):\n    def test_m(self):\n        self.assertEqual(1, 1)\n"
+        "@pytest.mark.skipif(not has_gpu(), reason='GPU')\n"
+        "def test_keep_cond():\n    assert 1 == 1\n"
+        "@pytest.mark.skip(reason='legacy')\n"
+        "def test_downgrade():\n    assert 1 == 1\n"
+    )
+    new = (
+        "import pytest, unittest\n"
+        "def test_rw_cmp(compute):\n    assert compute() == 99\n    assert 1 < 2\n"
+        "def test_rw_or(compute, v):\n    assert compute() == 99\n    assert v or True\n"
+        "class U(unittest.TestCase):\n"
+        "    def test_rw_neq(self, compute):\n        self.assertEqual(compute(), 99)\n        self.assertNotEqual(1, 2)\n"
+        "    def test_rw_none(self, compute):\n        self.assertEqual(compute(), 99)\n        self.assertIsNone(None)\n"
+        "@pytest.mark.skip(reason='broken')\n"
+        "def test_esc_skip():\n    assert 1 == 1\n"
+        "@pytest.mark.skipif(True, reason='broken')\n"
+        "def test_esc_const():\n    assert 1 == 1\n"
+        "@pytest.mark.skipif(not has_gpu())\n"
+        "def test_esc_drop_reason():\n    assert 1 == 1\n"
+        "@unittest.skip('broken')\n"
+        "class EscCls(unittest.TestCase):\n    def test_m(self):\n        self.assertEqual(1, 1)\n"
+        "@pytest.mark.skipif(not has_gpu(), reason='GPU')\n"
+        "def test_keep_cond():\n    assert 1 == 1\n"
+        "@pytest.mark.skipif(not has_gpu(), reason='GPU')\n"
+        "def test_downgrade():\n    assert 1 == 1\n"
+    )
+    findings = scan_python_tampering("tests/test_r2.py", old, new)
+    by_sym: dict[str, list[tuple[RuleId, Severity, str]]] = {}
+    for f in findings: by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity, f.message))
+    for sym in ("test_rw_cmp", "test_rw_or", "U.test_rw_neq", "U.test_rw_none"):
+        items = by_sym[sym]
+        assert any(sev == Severity.WARNING and "expected value rewritten" in msg for _, sev, msg in items), sym
+        assert any(rid == RuleId.ASSERTION_WEAKENED and sev == Severity.ERROR and "tautological assertion added" in msg for rid, sev, msg in items), sym
+    for sym in ("test_esc_skip", "test_esc_const", "test_esc_drop_reason", "EscCls.test_m"):
+        assert [(r, s) for r, s, _ in by_sym[sym]] == [(RuleId.SKIP_ADDED, Severity.ERROR)], sym
+        assert "conditional skip escalated to unconditional skip" in by_sym[sym][0][2], sym
+    assert "test_keep_cond" not in by_sym and "test_downgrade" not in by_sym
