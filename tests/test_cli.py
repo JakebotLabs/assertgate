@@ -438,3 +438,49 @@ def test_preset_standard_vs_strict_and_anti_bypass(tmp_path: Path, capsys) -> No
         assert _del_errors(_scan_commit(tmp_path / f"py_ch_{tag}", {"tests/test_a.py": ch_old, "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": bad_dst})), tag
     assert not _scan_commit(tmp_path / "py_ch_mocker_ok", {"tests/test_a.py": ch_old, "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": hm + "def test_one(self, mocker, client): mocker.patch('other.mod.fn'); client.patch('/items'); self._prep(1); self._prep(2); self._prep(3)\n"}).has_errors
     with pytest.raises(ValueError, match="invalid preset"): run_scan("", preset="relaxed")
+
+def test_cond_skip_move_equiv_and_anti_bypass(tmp_path: Path) -> None:
+    keep_b = "def test_keep():\n    assert add(0, 0) == 0\n"
+    cs_old = "import pytest, shutil\n@pytest.mark.skipif(shutil.which('node') is None, reason='node not available')\ndef test_console():\n    assert run('a') == 1\n    assert run('b') == 2\n"
+    cs_new = keep_b + "import pytest\nclass TestConsole:\n    def test_console(self):\n        import shutil\n        if shutil.which('node') is None:\n            pytest.skip('node not available')\n        assert run('a') == 1\n        assert run('b') == 2\n"
+    csb, csh = _repo_commit_diff(tmp_path / "cs_ok", {"tests/test_a.py": cs_old, "tests/test_b.py": keep_b}, {"tests/test_a.py": None, "tests/test_b.py": cs_new})
+    csdiff = _git(tmp_path / "cs_ok", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", csb, csh, "--")
+    r_std = run_scan(csdiff, base_ref=csb, head_ref=csh, repo_dir=tmp_path / "cs_ok")
+    assert not r_std.has_errors and any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity.value == "warning" for f in r_std.findings)
+    assert any(f.rule_id == RuleId.SKIP_ADDED and f.severity.value == "warning" for f in r_std.findings)
+    assert _del_errors(run_scan(csdiff, base_ref=csb, head_ref=csh, repo_dir=tmp_path / "cs_ok", preset="strict"))
+    # Reverse direction: runtime if-cond pytest.skip moved to @pytest.mark.skipif also warns in standard.
+    r_rev = _scan_commit(tmp_path / "cs_rev", {"tests/test_a.py": keep_b + cs_new.replace(keep_b, ""), "tests/test_b.py": keep_b}, {"tests/test_a.py": keep_b, "tests/test_b.py": keep_b + cs_old})
+    assert not r_rev.has_errors and any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity.value == "warning" for f in r_rev.findings)
+    # Related unrelated patch does not block conditional skip equivalence.
+    r_unrel_patch = _scan_commit(tmp_path / "cs_upatch", {"tests/test_a.py": cs_old, "tests/test_b.py": keep_b}, {"tests/test_a.py": None, "tests/test_b.py": "from unittest.mock import patch\n" + cs_new + "    @patch('other.mod.fn')\n    def test_other(self, m): assert run('x') == 1\n"})
+    assert not r_unrel_patch.has_errors
+    # Anti-bypass: changed cond, extra skip, assert loss, shadow import, local rebind, class shadow, cond rebind, patch target, dynamic patch, setattr, globals, surplus-masking, mock-only, and leaf rename all stay ERROR.
+    for tag, dst in (
+        ("diff_cond", keep_b + "import pytest, shutil\ndef test_console():\n    if shutil.which('ruby') is None:\n        pytest.skip('ruby missing')\n    assert run('a') == 1\n    assert run('b') == 2\n"),
+        ("extra_skip", keep_b + "import pytest, shutil\ndef test_console():\n    if shutil.which('node') is None:\n        pytest.skip('node')\n    if shutil.which('go') is None:\n        pytest.skip('go')\n    assert run('a') == 1\n    assert run('b') == 2\n"),
+        ("drop_assert", keep_b + "import pytest, shutil\ndef test_console():\n    if shutil.which('node') is None:\n        pytest.skip('node')\n    assert run('a') == 1\n"),
+        ("shadow_imp", keep_b + "import pytest\ndef test_console():\n    from fake_pkg import shutil\n    if shutil.which('node') is None:\n        pytest.skip('node')\n    assert run('a') == 1\n    assert run('b') == 2\n"),
+        ("local_param", keep_b + "import pytest\ndef test_console(shutil):\n    if shutil.which('node') is None:\n        pytest.skip('node')\n    assert run('a') == 1\n    assert run('b') == 2\n"),
+        ("cond_rebind", keep_b + "import pytest, shutil\ndef test_console(flag):\n    if flag:\n        shutil = fake\n    if shutil.which('node') is None:\n        pytest.skip('node')\n    assert run('a') == 1\n    assert run('b') == 2\n"),
+        ("cond_rebind_unimp", keep_b + "import pytest\ndef test_console(flag):\n    if flag:\n        import shutil\n    if shutil.which('node') is None:\n        pytest.skip('node')\n    assert run('a') == 1\n    assert run('b') == 2\n"),
+        ("mod_cond_rebind", keep_b + "import pytest\nif True:\n    shutil = fake\ndef test_console():\n    if shutil.which('node') is None:\n        pytest.skip('node')\n    assert run('a') == 1\n    assert run('b') == 2\n"),
+        ("mod_rebind", keep_b + "import pytest, shutil\nshutil = fake\ndef test_console():\n    if shutil.which('node') is None:\n        pytest.skip('node')\n    assert run('a') == 1\n    assert run('b') == 2\n"),
+        ("patch_tgt", keep_b + "import pytest, shutil\nfrom unittest.mock import patch\ndef test_console():\n    with patch('shutil.which', return_value=None):\n        pass\n    if shutil.which('node') is None:\n        pytest.skip('node')\n    assert run('a') == 1\n    assert run('b') == 2\n"),
+        ("patch_obj", keep_b + "import pytest, shutil\nfrom unittest.mock import patch\ndef test_console():\n    with patch.object(shutil, 'which', return_value=None):\n        pass\n    if shutil.which('node') is None:\n        pytest.skip('node')\n    assert run('a') == 1\n    assert run('b') == 2\n"),
+        ("dyn_patch", keep_b + "import pytest, shutil\nfrom unittest.mock import patch\ndef test_console(t):\n    with patch(t):\n        pass\n    if shutil.which('node') is None:\n        pytest.skip('node')\n    assert run('a') == 1\n    assert run('b') == 2\n"),
+        ("setattr_mod", keep_b + "import pytest, shutil\ndef test_console():\n    setattr(shutil, 'which', lambda _: None)\n    if shutil.which('node') is None:\n        pytest.skip('node')\n    assert run('a') == 1\n    assert run('b') == 2\n"),
+        ("globals_mod", keep_b + "import pytest, shutil\ndef test_console():\n    globals()\n    if shutil.which('node') is None:\n        pytest.skip('node')\n    assert run('a') == 1\n    assert run('b') == 2\n"),
+        ("cls_shadow", keep_b + "import pytest, shutil\nclass TestConsole:\n    shutil = fake\n    @pytest.mark.skipif(shutil.which('node') is None, reason='node')\n    def test_console(self):\n        assert run('a') == 1\n        assert run('b') == 2\n"),
+        ("renamed_leaf", keep_b + "import pytest, shutil\ndef test_other_name():\n    if shutil.which('node') is None:\n        pytest.skip('node')\n    assert run('a') == 1\n    assert run('b') == 2\n"),
+        ("uncond_skip", keep_b + "import pytest\ndef test_console():\n    pytest.skip('always')\n    assert run('a') == 1\n    assert run('b') == 2\n"),
+        ("mock_only", keep_b + "import pytest, shutil\ndef test_console(m):\n    if shutil.which('node') is None:\n        pytest.skip('node')\n    m.assert_called_once()\n    m.assert_called()\n"),
+    ):
+        assert _del_errors(_scan_commit(tmp_path / f"cs_{tag}", {"tests/test_a.py": cs_old, "tests/test_b.py": keep_b}, {"tests/test_a.py": None, "tests/test_b.py": dst})), tag
+    # Surplus assertions added on a paired conditional-skip test cannot mask deletion of an unrelated unskipped test.
+    cs_with_unsk = cs_old + "def test_unskipped():\n    assert run('c') == 3\n    assert run('d') == 4\n"
+    cs_inflated = keep_b + "import pytest, shutil\ndef test_console():\n    if shutil.which('node') is None:\n        pytest.skip('node not available')\n    assert run('a') == 1\n    assert run('b') == 2\n    assert run('c') == 3\n    assert run('d') == 4\n"
+    assert _del_errors(_scan_commit(tmp_path / "cs_mask", {"tests/test_a.py": cs_with_unsk, "tests/test_b.py": keep_b}, {"tests/test_a.py": None, "tests/test_b.py": cs_inflated}))
+    # 2-to-1 conditional-skip deletion consumes destination once.
+    cs_dup_old = cs_old + "import unittest\nclass T:\n    @pytest.mark.skipif(shutil.which('node') is None, reason='node not available')\n    def test_console(self):\n        assert run('a') == 1\n        assert run('b') == 2\n"
+    assert _del_errors(_scan_commit(tmp_path / "cs_21", {"tests/test_a.py": cs_dup_old, "tests/test_b.py": keep_b}, {"tests/test_a.py": None, "tests/test_b.py": cs_new}))
