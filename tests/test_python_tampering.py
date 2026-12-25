@@ -540,13 +540,28 @@ def test_parametrize_raises_body_and_derived_local_eff_counts() -> None:
         "class TestSafe:\n"
         "    SAFE_ROWS = [pytest.param('a'), pytest.param('b'), pytest.param('c')]\n"
         "    @pytest.mark.parametrize('val', SAFE_ROWS)\n"
-        "    def test_ok(self, val):\n        assert run(val) == 1\n"
+        "    def test_ok(self, val):\n        import json\n        assert run(val) == 1\n"
         "class TestAttrLeak:\n"
         "    LEAK_ROWS = ['a', 'b']\n"
         "    @pytest.mark.parametrize('val', LEAK_ROWS)\n"
         "    def test_bad(self, val):\n        assert run(val) == 1\n"
         "TestAttrLeak.LEAK_ROWS.clear()\n"
+        "class TestOrder:\n"
+        "    @pytest.mark.parametrize('val', LATE_ROWS)\n"
+        "    def test_early(self, val):\n        assert run(val) == 1\n"
+        "    LATE_ROWS = ['a', 'b', 'c']\n"
+        "class TestImp:\n"
+        "    from pytest import mark as m\n"
+        "    IMP_ROWS = ['a', 'b', pytest.param('c', marks=m.skip(reason='off'))]\n"
+        "    @pytest.mark.parametrize('val', IMP_ROWS)\n"
+        "    def test_imp(self, val):\n        assert run(val) == 1\n"
+        "class TestWalrus:\n"
+        "    WAL_ROWS = ['a', 'b', 'c']\n"
+        "    def helper(self, x=(pytest := Fake)):\n        pass\n"
+        "    @pytest.mark.parametrize('val', WAL_ROWS)\n"
+        "    def test_wal(self, val):\n        assert run(val) == 1\n"
     )
     tree = _parse(cls_src, "c.py")
     assert set(_safe_cls_param_seqs(tree, tree.body[1], {"pytest": "pytest"})) == {"SAFE_ROWS"}
-    assert _safe_cls_param_seqs(tree, tree.body[2], {"pytest": "pytest"}) == {}
+    for idx in (2, 4, 5, 6):
+        assert _safe_cls_param_seqs(tree, tree.body[idx], {"pytest": "pytest"}) == {}, idx

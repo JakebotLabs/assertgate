@@ -132,7 +132,8 @@ def _scope_info(stmts: list[ast.stmt]) -> tuple[set[str], set[str], set[str]]:
     def rec(node: ast.AST) -> None:
         if isinstance(node, (*_FN, ast.ClassDef)):
             locs.add(node.name)
-            for ex in (*node.decorator_list, *(node.bases if isinstance(node, ast.ClassDef) else (*node.args.defaults, *(d for d in node.args.kw_defaults if d)))): rec(ex)
+            exs = (*node.bases, *(k.value for k in node.keywords)) if isinstance(node, ast.ClassDef) else (*node.args.defaults, *(d for d in node.args.kw_defaults if d), *(a.annotation for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs, node.args.vararg, node.args.kwarg) if a and a.annotation), *([node.returns] if node.returns else ()))
+            for ex in (*node.decorator_list, *exs): rec(ex)
             return
         if isinstance(node, ast.Lambda): return
         if isinstance(node, (ast.Global, ast.Nonlocal)): (globs if isinstance(node, ast.Global) else nonlocs).update(node.names); return
@@ -211,12 +212,18 @@ def _param_argnames(dec: ast.Call) -> list[str]:
     return []
 def _param_rows_arity_ok(items: list[ast.expr], n_args: int) -> bool:
     return n_args == 1 or all(isinstance(el, (ast.List, ast.Tuple)) and len(el.elts) == n_args and not any(isinstance(x, ast.Starred) for x in el.elts) for el in items)
-def _collect_param_cands(stmts: list[ast.stmt]) -> dict[str, tuple[str, ast.List | ast.Tuple | ast.Dict]]:
-    cands: dict[str, tuple[str, ast.List | ast.Tuple | ast.Dict]] = {}
-    for s in stmts:
+def _collect_param_cands(stmts: list[ast.stmt]) -> dict[str, tuple[str, ast.List | ast.Tuple | ast.Dict, int]]:
+    cands: dict[str, tuple[str, ast.List | ast.Tuple | ast.Dict, int]] = {}
+    for i, s in enumerate(stmts):
         if isinstance(s, (ast.Assign, ast.AnnAssign)) and (t := _single_target_name(s)) is not None and isinstance(s.value, (ast.List, ast.Tuple, ast.Dict)):
-            cands[t.id] = ("dict" if isinstance(s.value, ast.Dict) else "seq", s.value)
+            cands[t.id] = ("dict" if isinstance(s.value, ast.Dict) else "seq", s.value, i)
     return cands
+def _has_scope_import(stmts: list[ast.stmt]) -> bool:
+    def rec(node: ast.AST) -> bool:
+        if isinstance(node, (*_FN, ast.ClassDef)): return False
+        if isinstance(node, (ast.Import, ast.ImportFrom)): return True
+        return any(rec(ch) for ch in ast.iter_child_nodes(node))
+    return any(rec(st) for st in stmts)
 def _scan_param_scope(root: ast.AST) -> tuple[bool, Counter[str], set[str]]:
     store_cnt: Counter[str] = Counter(); blocked: set[str] = set()
     for n in ast.walk(root):
@@ -230,21 +237,21 @@ def _scan_param_scope(root: ast.AST) -> tuple[bool, Counter[str], set[str]]:
         elif isinstance(n, ast.MatchMapping) and n.rest: blocked.add(n.rest)
         elif _TYPE_ALIAS and isinstance(n, _TYPE_ALIAS) and isinstance(n.name, ast.Name): blocked.add(n.name.id)
     return False, store_cnt, blocked
-def _allowed_param_loads(fns: list[ast.FunctionDef | ast.AsyncFunctionDef], cands: dict[str, tuple[str, ast.List | ast.Tuple | ast.Dict]], mod_a: dict[str, str], dec_binds: frozenset[str] = frozenset()) -> set[int]:
+def _allowed_param_loads(fns: list[tuple[int, ast.FunctionDef | ast.AsyncFunctionDef]], cands: dict[str, tuple[str, ast.List | ast.Tuple | ast.Dict, int]], mod_a: dict[str, str], dec_binds: frozenset[str] = frozenset()) -> set[int]:
     allowed: set[int] = set()
-    for fn in fns:
+    for fn_idx, fn in fns:
         for d in fn.decorator_list:
             if not (isinstance(d, ast.Call) and _resolve(d.func, mod_a) == "pytest.mark.parametrize"): continue
             if ((ch := _chain(d.func)) and ch.split(".", 1)[0] in dec_binds) or len(d.args) != 2 or any(isinstance(a, ast.Starred) for a in d.args) or any(k.arg != "ids" for k in d.keywords): continue
             for arg in (d.args[1], *(kw.value for kw in d.keywords if kw.arg == "ids")):
-                if isinstance(arg, ast.Name) and arg.id in cands and cands[arg.id][0] == "seq": allowed.add(id(arg))
-                elif isinstance(arg, ast.Call) and not arg.args and not arg.keywords and isinstance(arg.func, ast.Attribute) and arg.func.attr in ("values", "keys", "items") and isinstance(arg.func.value, ast.Name) and arg.func.value.id in cands and cands[arg.func.value.id][0] == "dict": allowed.add(id(arg.func.value))
+                if isinstance(arg, ast.Name) and (cd := cands.get(arg.id)) is not None and cd[0] == "seq" and fn_idx > cd[2]: allowed.add(id(arg))
+                elif isinstance(arg, ast.Call) and not arg.args and not arg.keywords and isinstance(arg.func, ast.Attribute) and arg.func.attr in ("values", "keys", "items") and isinstance(arg.func.value, ast.Name) and (cd := cands.get(arg.func.value.id)) is not None and cd[0] == "dict" and fn_idx > cd[2]: allowed.add(id(arg.func.value))
     return allowed
-def _finalize_param_seqs(root: ast.AST, cands: dict[str, tuple[str, ast.List | ast.Tuple | ast.Dict]], store_cnt: Counter[str], blocked: set[str], allowed_loads: set[int], mod_a: dict[str, str]) -> dict[str, tuple[str, int, int, list[ast.expr]]]:
+def _finalize_param_seqs(root: ast.AST, cands: dict[str, tuple[str, ast.List | ast.Tuple | ast.Dict, int]], store_cnt: Counter[str], blocked: set[str], allowed_loads: set[int], mod_a: dict[str, str]) -> dict[str, tuple[str, int, int, list[ast.expr]]]:
     for n in ast.walk(root):
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in cands and id(n) not in allowed_loads: blocked.add(n.id)
     out: dict[str, tuple[str, int, int, list[ast.expr]]] = {}
-    for nm, (kind, node) in cands.items():
+    for nm, (kind, node, _) in cands.items():
         if store_cnt[nm] != 1 or nm in blocked: continue
         if isinstance(node, (ast.List, ast.Tuple)):
             if not node.elts or any(isinstance(e, ast.Starred) or _skip_hits(e, mod_a) > 0 for e in node.elts): continue
@@ -256,16 +263,18 @@ def _safe_mod_param_seqs(tree: ast.Module, mod_a: dict[str, str]) -> dict[str, t
     if _mod_rebound(tree, skip_imports=False)[0] or not (cands := _collect_param_cands(tree.body)): return {}
     dyn, store_cnt, blocked = _scan_param_scope(tree)
     if dyn: return {}
-    return _finalize_param_seqs(tree, cands, store_cnt, blocked, _allowed_param_loads([fn for fn, _ in _iter_tests(tree).values()], cands, mod_a), mod_a)
+    stmt_idx = {id(st): i for i, st in enumerate(tree.body)}
+    fns = [(stmt_idx[id(cls or fn)], fn) for fn, cls in _iter_tests(tree).values()]
+    return _finalize_param_seqs(tree, cands, store_cnt, blocked, _allowed_param_loads(fns, cands, mod_a), mod_a)
 def _safe_cls_param_seqs(tree: ast.Module, cls_node: ast.ClassDef, mod_a: dict[str, str]) -> dict[str, tuple[str, int, int, list[ast.expr]]]:
-    if cls_node.bases or cls_node.keywords or cls_node.decorator_list or _mod_rebound(tree, skip_imports=False)[0] or not (cands := _collect_param_cands(cls_node.body)): return {}
+    if cls_node.bases or cls_node.keywords or cls_node.decorator_list or _has_scope_import(cls_node.body) or _mod_rebound(tree, skip_imports=False)[0] or not (cands := _collect_param_cands(cls_node.body)): return {}
     dyn, store_cnt, blocked = _scan_param_scope(cls_node)
     if dyn: return {}
     for n in ast.walk(tree):
         if _is_dyn_ns(n): return {}
         if isinstance(n, ast.Attribute) and n.attr in cands: blocked.add(n.attr)
-    dec_binds = frozenset().union(*({st.name} if isinstance(st, _FN) else _block_binds(st) for st in cls_node.body))
-    fns = [st for st in cls_node.body if isinstance(st, _FN) and st.name.startswith("test_")]
+    dec_binds = frozenset().union(*(_block_binds(st) for st in cls_node.body))
+    fns = [(i, st) for i, st in enumerate(cls_node.body) if isinstance(st, _FN) and st.name.startswith("test_")]
     return _finalize_param_seqs(cls_node, cands, store_cnt, blocked, _allowed_param_loads(fns, cands, mod_a, dec_binds), mod_a)
 def _fn_param_count(fn: ast.FunctionDef | ast.AsyncFunctionDef, mod_a: dict[str, str], mod_seqs: dict[str, tuple[str, int, int, list[ast.expr]]] | None) -> tuple[int, frozenset[str]]:
     mult = 1; pnames: set[str] = set(); seqs = mod_seqs or {}
