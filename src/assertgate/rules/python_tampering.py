@@ -382,6 +382,9 @@ def _safe_cls_param_seqs(tree: ast.Module, cls_node: ast.ClassDef, mod_a: dict[s
     fns = [(i, st) for i, st in enumerate(cls_node.body) if isinstance(st, _FN) and st.name.startswith("test_")]
     return _finalize_param_seqs(cls_node, cands, store_cnt, blocked, _allowed_param_loads(fns, cands, mod_a, dec_binds), mod_a)
 _CLS_SAFE_DECS, _ATTR_MUT_CALLS, _DYN_NS_NAMES = frozenset({"staticmethod", "classmethod"}), frozenset({"setattr", "delattr", "__setattr__", "__delattr__"}), frozenset({"eval", "exec", "globals", "locals", "vars"})
+_SAFE_FRESH_CTORS = frozenset({"unittest.mock.MagicMock", "unittest.mock.AsyncMock", "mock.MagicMock", "mock.AsyncMock", "types.SimpleNamespace"})
+_SAFE_FRESH_LEAVES, _SAFE_FRESH_ROOTS = frozenset({"MagicMock", "AsyncMock", "SimpleNamespace", "__new__", "__bases__", "__class__", "__globals__", "__builtins__"}), frozenset({"unittest", "mock", "types", "builtins", "setattr"})
+_SAFE_FRESH_PFXS, _FRESH_MODS, _FRESH_NS, _is_fresh_tgt = ("unittest.mock", "mock", "types.SimpleNamespace"), frozenset({"unittest", "unittest.mock", "mock", "types", "builtins", "inspect"}), frozenset({"__globals__", "__builtins__"}), (lambda r: r in ("types", "unittest", "builtins.setattr") or any(r == p or r.startswith(p + ".") for p in _SAFE_FRESH_PFXS))
 _ENV_ITEM_MUT_CALLS = frozenset({"setenv", "delenv", "setitem", "delitem", "putenv", "unsetenv"})
 _UNSAFE_HELPER_NAMES = frozenset({"skip", "xfail", "SkipTest", "exit", "quit", "_exit", "eval", "exec", "globals", "locals"})
 _UNSAFE_HELPER_LEAVES = frozenset({"skipTest", "SkipTest", "eval", "exec", "globals", "locals"})
@@ -396,6 +399,11 @@ def _resolve_ex(node: ast.AST, al: dict[str, set[str]]) -> tuple[set[str], bool]
         base, bad = _resolve_ex(node.value, al)
         return (({sv}, bad) if (sv := _cstr(node.slice)) else (set(), True)) if any(_is_sm(b) for b in base) else (set(), bad)
     if isinstance(node, ast.NamedExpr): return _resolve_ex(node.value, al)
+    if isinstance(node, ast.IfExp): br, bb = _resolve_ex(node.body, al); er, eb = _resolve_ex(node.orelse, al); return br | er, bb or eb
+    if isinstance(node, ast.BoolOp):
+        res: set[str] = set(); bad = False
+        for v in node.values: vr, vb = _resolve_ex(v, al); res |= vr; bad = bad or vb
+        return res, bad
     if isinstance(node, ast.Call):
         f_res, f_bad = _resolve_ex(node.func, al); no_kw = not node.keywords and not any(isinstance(a, ast.Starred) for a in node.args)
         if f_res & {"getattr", "builtins.getattr"}:
@@ -525,6 +533,82 @@ def _count_assert_conjuncts(test: ast.expr) -> tuple[int, int] | None:
     return (chk, strong) if chk > 0 else None
 def _count_cls_defs(stmts: list[ast.stmt], out: Counter[str]) -> None:
     [out.__setitem__(st.name, out[st.name] + 1) if isinstance(st, (*_FN, ast.ClassDef)) else _count_cls_defs(_sub_stmts(st), out) for st in stmts]
+def _has_sm_mut(tree: ast.Module, al_u: dict[str, set[str]]) -> bool:
+    base_al, sm_arg, checked_pd = _init_al(al_u), (lambda a: {f"__arg_{a}"}), set()
+    is_sys = lambda r: r == "sys" or r.endswith(".sys")
+    nm_vals = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load) and n.attr != "modules"}
+    def vs(s: ast.stmt, al: dict[str, set[str]]) -> bool:
+        if isinstance(s, ast.ImportFrom): return is_sys(s.module or "") and any(a.name == "modules" for a in s.names)
+        if isinstance(s, ast.Import): return any(_is_sm(a.name) for a in s.names)
+        return isinstance(s, ast.AugAssign) and (lambda rs, b: b or any(_is_sm(r) or is_sys(r) for r in rs))(*_resolve_ex(s.target, al))
+    def vp(n: ast.AST, al: dict[str, set[str]]) -> bool:
+        if isinstance(n, (ast.Name, ast.Attribute, ast.Call)):
+            rs, bad = _resolve_ex(n, al)
+            if any(_is_sm(r) for r in rs) or (id(n) not in nm_vals and any(is_sys(r) for r in rs)): return True
+            if isinstance(n, ast.Attribute) and bad and (n.attr == "modules" or isinstance(n.ctx, (ast.Store, ast.Del))): return True
+            if id(n) not in checked_pd and any(r.endswith(".patch.dict") for r in rs): return True
+        if isinstance(n, ast.Call):
+            f_res, f_bad = _resolve_ex(n.func, al)
+            if f_bad: return True
+            if (f_res & {"getattr", "builtins.getattr"}) and (not n.args or len(n.args) < 2 or not _cstr(n.args[1]) or n.keywords or any(isinstance(a, ast.Starred) for a in n.args)):
+                if not n.args or (lambda rs, b: b or any(is_sys(r) or _is_sm(r) for r in rs))(*_resolve_ex(n.args[0], al)): return True
+            if any(r.endswith(".patch.dict") for r in f_res):
+                checked_pd.add(id(n.func))
+                if any(isinstance(a, ast.Starred) for a in n.args) or any(k.arg is None for k in n.keywords): return True
+                kw = {k.arg: k.value for k in n.keywords if k.arg}; tgt = n.args[0] if n.args else kw.get("in_dict")
+                if tgt is None: return True
+                if not isinstance(tgt, ast.Dict) and ((ts := _cstr(tgt)) is None or _is_sm(ts)):
+                    rs, bad = _resolve_ex(tgt, al)
+                    if ts is not None or bad or not rs or any(_is_sm(r) for r in rs): return True
+        return False
+    return any(_walk_stmts_al([st], _cp_al(base_al), vp, vs, arg_fn=sm_arg) for st in tree.body)
+def _fresh_safe_setattrs(tree: ast.Module, cls_node: ast.ClassDef, mod_a: dict[str, str], al_u: dict[str, set[str]], mut_leaves: set[str]) -> set[int]:
+    if (mut_leaves & (_SAFE_FRESH_LEAVES | _SAFE_FRESH_ROOTS | {"modules", "sys", "sys.modules"})) or any(_is_fresh_tgt(m) for m in mut_leaves) or _has_sm_mut(tree, al_u): return set()
+    mod_rb, top_defs = _mod_rebound(tree, skip_imports=True)[1], {st.name for st in tree.body if isinstance(st, (*_FN, ast.ClassDef))}
+    rel_shadowed, all_globs = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.level > 0 for a in n.names}, {nm for n in ast.walk(tree) if isinstance(n, ast.Global) for nm in n.names}
+    if "setattr" in mod_rb | top_defs | rel_shadowed | all_globs or (al_u.get("setattr", {"setattr"}) - {"setattr", "builtins.setattr"}): return set()
+    bad_attr, mod_vals = _SAFE_FRESH_LEAVES | _SAFE_FRESH_ROOTS, {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load)}
+    if any((isinstance(n, ast.Name) and n.id in _FRESH_NS) or (isinstance(n, ast.Attribute) and n.attr in _FRESH_NS) or (isinstance(n, ast.Constant) and n.value in _FRESH_NS) for n in ast.walk(tree)): return set()
+    def _bad_tgt(n: ast.AST, al: dict[str, set[str]]) -> bool:
+        if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)): return n.attr in bad_attr or any(_is_fresh_tgt(r) or r == "builtins" for r in _resolve_all(n.value, al))
+        if isinstance(n, (ast.Name, ast.Attribute, ast.Call)) and (nrs := _resolve_all(n, al)) and (any(r == "inspect.getmodule" or r.endswith(".inspect.getmodule") for r in nrs) or ((isinstance(n, ast.Call) or isinstance(n.ctx, ast.Load)) and id(n) not in mod_vals and bool(nrs & _FRESH_MODS))): return True
+        if not isinstance(n, ast.Call): return False
+        rs, kw = _resolve_all(n.func, al), {k.arg: k.value for k in n.keywords if k.arg}
+        if (rs & {"importlib.import_module", "__import__", "builtins.__import__"}) and _resolve_ex(n, al)[1]: return True
+        if any(r in _PATCH_ALL_CALLS or r == "mocker.patch" or r.endswith((".patch.object", ".patch.multiple")) for r in rs):
+            if (tgt := n.args[0] if n.args else kw.get("target")) is None: return True
+            ts, trs = _cstr(tgt), _resolve_all(tgt, al)
+            return bool(ts and _is_fresh_tgt(ts)) or (any(r.endswith((".object", ".multiple")) for r in rs) and any(_is_fresh_tgt(r) for r in trs)) or (any(r.endswith(".multiple") for r in rs) and ts is None and not trs)
+        return (n.func.id if isinstance(n.func, ast.Name) else (n.func.attr if isinstance(n.func, ast.Attribute) else "")) in _ATTR_MUT_CALLS and len(n.args) >= 2 and any(_is_fresh_tgt(r) for r in _resolve_all(n.args[0], al))
+    if any(_walk_stmts_al([st], _cp_al(_init_al(al_u)), _bad_tgt, arg_fn=lambda a: {"mocker"} if a == "mocker" else {f"__arg_{a}"}) for st in tree.body): return set()
+    attr_store_del = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del))}
+    safe_ids: set[int] = set()
+    for fn in tree.body:
+        if not isinstance(fn, _FN) or fn.name == cls_node.name: continue
+        globs, nonlocs, locs = _fn_scope_info(fn); params = _fn_args(fn); fn_bound = globs | nonlocs | locs | params
+        if "setattr" in fn_bound or any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names) for n in ast.walk(fn)): continue
+        name_sd: Counter[str] = Counter(); bad_nm: set[str] = set(params | globs | nonlocs)
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)): name_sd[n.id] += 1
+            elif isinstance(n, (*_FN, ast.ClassDef)) and n is not fn: bad_nm.add(n.name)
+            elif isinstance(n, (ast.Import, ast.ImportFrom)): bad_nm.update(a.asname or a.name.split(".", 1)[0] for a in n.names)
+            elif isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name: bad_nm.add(n.name)
+            elif isinstance(n, ast.MatchMapping) and n.rest: bad_nm.add(n.rest)
+        fn_bound |= bad_nm; fresh: dict[str, int] = {}
+        for idx, st in enumerate(fn.body):
+            if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) and isinstance(st.value, ast.Call) and not st.value.args and not st.value.keywords:
+                nm = st.targets[0].id; res = _resolve_all(st.value.func, al_u); croot = (_chain(st.value.func) or "").split(".", 1)[0]
+                if nm != cls_node.name and nm not in bad_nm and name_sd[nm] == 1 and len(res) == 1 and res <= _SAFE_FRESH_CTORS and _resolve(st.value.func, mod_a) in _SAFE_FRESH_CTORS and croot and croot not in fn_bound | mod_rb | top_defs | rel_shadowed | all_globs | mut_leaves | attr_store_del:
+                    fresh[nm] = idx
+        if not fresh: continue
+        def collect_in(node: ast.AST, tgt: str) -> None:
+            if isinstance(node, (*_FN, ast.ClassDef, ast.Lambda)): return
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr" and len(node.args) == 3 and not node.keywords and not any(isinstance(a, ast.Starred) for a in node.args) and isinstance(node.args[0], ast.Name) and node.args[0].id == tgt:
+                safe_ids.add(id(node.func))
+            [collect_in(ch, tgt) for ch in ast.iter_child_nodes(node)]
+        for nm, aidx in fresh.items():
+            for st in fn.body[aidx + 1:]: collect_in(st, nm)
+    return safe_ids
 def _safe_cls_helpers(tree: ast.Module, cls_node: ast.ClassDef, mod_a: dict[str, str], reasoned: set[int], mod_al: dict[str, set[str]] | None = None) -> dict[str, tuple[int, int, bool]]:
     if cls_node.bases or cls_node.keywords or cls_node.decorator_list or _has_scope_import(cls_node.body) or _mod_rebound(tree, skip_imports=False)[0]: return {}
     cands: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {st.name: st for st in cls_node.body if isinstance(st, _FN) and not st.name.startswith("test_")}
@@ -534,15 +618,18 @@ def _safe_cls_helpers(tree: ast.Module, cls_node: ast.ClassDef, mod_a: dict[str,
     dyn, cls_stores, _ = _scan_param_scope(cls_node)
     if dyn or sum(1 for st in tree.body if isinstance(st, (*_FN, ast.ClassDef)) and st.name == cls_node.name) != 1: return {}
     blocked: set[str] = {nm for nm in cands if name_cnt[nm] != 1 or cls_stores[nm] > 0}
-    checked_attr_refs: set[int] = set(); checked_patch_ids: set[int] = set()
+    checked_attr_refs: set[int] = set(); checked_patch_ids: set[int] = set(); dyn_setattrs: list[ast.Call] = []; mut_leaves: set[str] = set()
     for n in ast.walk(tree):
         if _is_dyn_ns(n) or (isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.id == cls_node.name) or (isinstance(n, ast.Name) and n.id in (_DYN_NS_NAMES | _OVERRIDE_DUNDERS)) or (isinstance(n, ast.Attribute) and n.attr in (_DYN_NS_NAMES | _OVERRIDE_DUNDERS)) or (isinstance(n, (ast.Import, ast.ImportFrom)) and any(a.name in _DYN_NS_NAMES for a in n.names)) or (isinstance(n, _FN) and n.name == "__getattribute__"): return {}
         if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.attr in cands: blocked.add(n.attr)
         if isinstance(n, ast.Call) and (fn_leaf := n.func.id if isinstance(n.func, ast.Name) else (n.func.attr if isinstance(n.func, ast.Attribute) else "")) in _ATTR_MUT_CALLS:
             checked_attr_refs.add(id(n.func)); is_del = fn_leaf in ("delattr", "__delattr__")
             attr_arg = None if (n.keywords or any(isinstance(a, ast.Starred) for a in n.args)) else (n.args[1] if len(n.args) >= (2 if is_del else 3) else (n.args[0] if not is_del and len(n.args) == 2 else None))
-            if not (isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str)) or attr_arg.value in _OVERRIDE_DUNDERS or (leaf_a := attr_arg.value.rsplit(".", 1)[-1]) in _OVERRIDE_DUNDERS or leaf_a == cls_node.name: return {}
-            blocked.update({attr_arg.value, leaf_a} & cands.keys())
+            if not (isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str)):
+                if fn_leaf == "setattr" and len(n.args) == 3 and not n.keywords and not any(isinstance(a, ast.Starred) for a in n.args): dyn_setattrs.append(n); continue
+                return {}
+            if attr_arg.value in _OVERRIDE_DUNDERS or (leaf_a := attr_arg.value.rsplit(".", 1)[-1]) in _OVERRIDE_DUNDERS or leaf_a == cls_node.name: return {}
+            mut_leaves.update({attr_arg.value, leaf_a}); blocked.update({attr_arg.value, leaf_a} & cands.keys())
     if any(((isinstance(n, ast.Name) and n.id in _ATTR_MUT_CALLS) or (isinstance(n, ast.Attribute) and n.attr in _ATTR_MUT_CALLS)) and id(n) not in checked_attr_refs for n in ast.walk(tree)): return {}
     al_u = _mod_may_aliases(tree) if mod_al is None else mod_al
     if mod_al is None: [al_u.setdefault(k, set()).add(v) for k, v in mod_a.items() if v and k not in al_u]
@@ -557,12 +644,13 @@ def _safe_cls_helpers(tree: ast.Module, cls_node: ast.ClassDef, mod_a: dict[str,
             kw = {k.arg: k.value for k in n.keywords if k.arg}
             if any(r.endswith(".multiple") for r in res_s):
                 if any(k in _OVERRIDE_DUNDERS or k == cls_node.name for k in kw): return True
-                blocked.update(kw.keys() & cands.keys()); return False
+                mut_leaves.update(kw.keys()); blocked.update(kw.keys() & cands.keys()); return False
             arg = (n.args[1] if len(n.args) >= 2 else kw.get("attribute")) if any(r.endswith(".object") for r in res_s) else (n.args[0] if n.args else kw.get("target"))
             if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value) or arg.value in _OVERRIDE_DUNDERS or (leaf_p := arg.value.rsplit(".", 1)[-1]) in _OVERRIDE_DUNDERS or leaf_p == cls_node.name: return True
-            blocked.update({arg.value, leaf_p} & cands.keys()); return False
+            mut_leaves.update({arg.value, leaf_p}); blocked.update({arg.value, leaf_p} & cands.keys()); return False
         return isinstance(n, (ast.Name, ast.Attribute)) and id(n) not in checked_patch_ids and bool(_patch_res(n, cur_al))
     if any(_walk_stmts_al([st], _cp_al(base_al), visit_patch_expr, arg_fn=_patch_arg) for st in tree.body): return {}
+    if dyn_setattrs and not ({id(c.func) for c in dyn_setattrs} <= _fresh_safe_setattrs(tree, cls_node, mod_a, al_u, mut_leaves)): return {}
     out: dict[str, tuple[int, int, bool]] = {}; mod_rb = _mod_rebound(tree, True)[1]
     for nm, hfn in cands.items():
         if nm in blocked or _fn_allows(hfn, reasoned) or len(hfn.decorator_list) > 1 or _has_unsafe_node(hfn, al_u): continue
