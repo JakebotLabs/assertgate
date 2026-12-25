@@ -74,3 +74,52 @@ def test_allow_markers_and_suite_suppression() -> None:
     assert scan_ts_theater("src/parser.test.ts", "// assertgate: allow - testing re-export\nvi.mock('./parser');\n") == []
     assert _rules(scan_ts_theater("a.test.ts", "it('bad', () => expect(m).toHaveBeenCalled()); // theater: allow\n")) == {RuleId.UNREASONED_ALLOW, RuleId.MOCK_ONLY_THEATER}
     assert _rules(scan_ts_theater("a.test.ts", "it('p', () => expect(m).toHaveBeenCalled()); // assertgate: allow: todo\n")) == {RuleId.UNREASONED_ALLOW, RuleId.MOCK_ONLY_THEATER}
+def test_outer_helpers_and_anti_bypass() -> None:
+    mastra_like = (
+        "describe('s', () => {\n"
+        "  async function step(n: number) {\n"
+        "    for (let i = 0; i < 2; i++) { add(i, { abort: () => { throw new Error('x'); } }); }\n"
+        "    const rec = await get(n); expect(rec?.obs).toContain('ok'); return spy;\n"
+        "  }\n"
+        "  it.each([1, 2])('c %s', async n => { const s = await step(n); expect(s).not.toHaveBeenCalled(); });\n"
+        "});\n"
+    )
+    assert scan_ts_theater("a.test.ts", mastra_like) == []
+    assert scan_ts_theater("a.test.ts", "function h() { expect(get()).toBe(1); }\nit('hoist', () => { h2(); expect(m).toHaveBeenCalled(); });\nfunction h2() { h(); }\n") == []
+    assert scan_ts_theater("a.test.ts", "const h = () => { assert.strictEqual(get(), 1); };\nit('c', () => { h(); expect(m).toHaveBeenCalled(); });\n") == []
+    assert scan_ts_theater("a.test.ts", "async function h() { await expect(get()).resolves.toBe(1); }\nit('r', async () => { return await h(); });\n") == []
+    bypasses = [
+        "describe('s', () => { async function h() { expect(get()).toBe(1); } it('noaw', async () => { h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { async function h() { expect(get()).resolves.toBe(1); } it('unaw', async () => { await h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { function h() { expect(m2).toHaveBeenCalled(); } it('mk', () => { h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { function h() { expect(true).toBe(true); } it('hl', () => { h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { function h() { if (f) { expect(get()).toBe(1); } } it('br', () => { h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { function h() { return; expect(get()).toBe(1); } it('rt', () => { h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { function h() { if (f) return; expect(get()).toBe(1); } it('cr', () => { h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { function h() { process.exit(0); expect(get()).toBe(1); } it('ex', () => { h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { function h() { expect(get()).toBe(1); } it('if', () => { if (f) h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { function h() { expect(get()).toBe(1); } it('and', () => { f && h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { function h() { expect(get()).toBe(1); } it('try', () => { try { h(); } catch {} expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { function h() { expect(get()).toBe(1); } it('er', () => { if (f) return; h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { function h() { expect(get()).toBe(1); } it('sh', () => { const h = () => {}; h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { function h() { expect(get()).toBe(1); } it('ps', h => { h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { if (f) { function h() { expect(get()).toBe(1); } } it('nd', () => { h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { beforeEach(() => { function h() { expect(get()).toBe(1); } }); it('hk', () => { h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('a', () => { function h() { expect(get()).toBe(1); } }); describe('b', () => { it('lx', () => { h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { let h = () => { expect(get()).toBe(1); }; it('lt', () => { h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { function h() { expect(get()).toBe(1); } h = () => {}; it('ra', () => { h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { function h() { expect(get()).toBe(1); } ({ h } = obj); it('ds', () => { h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { it('tdz', () => { h(); expect(m).toHaveBeenCalled(); }); const h = () => { expect(get()).toBe(1); }; });\n",
+        "function h() { expect(get()).toBe(1); } function h() {} it('dup', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); } eval('1'); it('ev', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); } globalThis.expect = fake; it('gt', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); } Object.defineProperty(x, 'expect', {}); it('dp', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); } expect.extend({}); it('ex', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); } vi.stubGlobal('expect', f); it('sg', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "import { fake as expect } from './x'; function h() { expect(get()).toBe(1); } it('ia', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h(expect) { expect(get()).toBe(1); } it('ep', () => { h(x); expect(m).toHaveBeenCalled(); });\n",
+        "describe('s', () => { async function h() { expect(get()).toBe(1); } it('ret', () => { return h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "describe('s', () => { function h() { expect(get()).toBe(1); } it('t', () => { test.skip(); h(); expect(m).toHaveBeenCalled(); }); });\n",
+    ]
+    for src in bypasses:
+        assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", src)), src

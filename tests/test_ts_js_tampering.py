@@ -1,6 +1,6 @@
 """Tests for TS/JS/JSX/TSX test-tampering and process.exit(0) evasion rules."""
 from __future__ import annotations
-from assertgate.models import RuleId
+from assertgate.models import RuleId, Severity
 from assertgate.rules import scan_ts_tampering
 _pairs = lambda findings: {(f.rule_id, f.symbol) for f in findings}
 def test_deleted_test_reduced_assertions_and_dropped_throws() -> None:
@@ -485,3 +485,16 @@ def test_rewrite_does_not_suppress_tautology_and_cond_skip_escalation() -> None:
         assert [(r, s) for r, s, _ in by_sym[sym]] == [(RuleId.SKIP_ADDED, Severity.ERROR)], sym
         assert "conditional skip escalated to unconditional skip" in by_sym[sym][0][2], sym
     assert "keepCond" not in by_sym and "downgrade" not in by_sym
+def test_outer_helper_tampering_extract_and_drop() -> None:
+    old = "describe('s', () => { it('t', async () => { const r = await get(); expect(r.v).toContain('a'); expect(r.k).toContain('b'); }); });\n"
+    new_ok = "describe('s', () => { async function h() { const r = await get(); expect(r.v).toContain('a'); return r; } it('t', async () => { const r = await h(); expect(r.k).toContain('b'); }); });\n"
+    new_no_aw = "describe('s', () => { async function h() { const r = await get(); expect(r.v).toContain('a'); return r; } it('t', async () => { h(); expect(r.k).toContain('b'); }); });\n"
+    new_drop = "describe('s', () => { async function h() { return await get(); } it('t', async () => { const r = await h(); expect(r.k).toContain('b'); }); });\n"
+    assert [f for f in scan_ts_tampering("a.test.ts", old, new_ok) if f.severity == Severity.ERROR] == []
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("a.test.ts", old, new_no_aw))
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("a.test.ts", old, new_drop))
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("a.test.ts", new_ok, new_drop))
+    old_th = "describe('s', () => { it('t', () => { expect(f).toThrow(); }); });\n"
+    new_th = "describe('s', () => { function h() { expect(f).toThrow(); } it('t', () => { h(); }); });\n"
+    assert [f for f in scan_ts_tampering("a.test.ts", old_th, new_th) if f.severity == Severity.ERROR] == []
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and "throws/rejects" in f.message for f in scan_ts_tampering("a.test.ts", new_th, "describe('s', () => { function h() {} it('t', () => { h(); }); });\n"))

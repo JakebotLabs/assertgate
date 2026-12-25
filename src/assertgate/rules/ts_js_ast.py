@@ -11,6 +11,10 @@ _EQ_MATCHERS, _ASSERT_EQ, _MOCK_PROPS = frozenset({"toBe", "toEqual", "toStrictE
 _MOCK_ROOTS, _MOCK_METHODS, _LOCAL_PREF = frozenset({"vi", "vitest", "jest", "mock"}), frozenset({"mock", "doMock", "unstable_mockModule", "module"}), (".", "/", "@/", "~/")
 _DECL_PREV, _IMPURE, _LIT_IDS = frozenset({".", "?.", "function", "class", "const", "let", "var", "import", "export"}), frozenset({"(", "++", "--", "=", "new", "await", "yield", "=>"}), {"true": ("bool", True), "false": ("bool", False), "null": ("null", None), "undefined": ("undef", None)}
 _CONT_OPS, _CLS_MODS = frozenset({".", "?.", ",", "(", "[", "{", "=>", "+", "-", "*", "/", "&&", "||", "??", "?", ":", "=", "===", "!==", "==", "!="}), frozenset({"public", "private", "protected", "static", "async", "readonly", "override", "abstract", "declare", "get", "set"})
+_ASSERT_IDS, _EARLY_EXIT_IDS, _CTRL_KW = frozenset({"expect", "assert", "sinon"}), frozenset({"return", "yield"}), frozenset({"if", "for", "while", "do", "switch", "try", "catch", "finally", "with"})
+_STOP_AFTER_CALL, _SKIP_PROP_CALLS, _MUT_PROP_CALLS = frozenset({"&&", "||", "??", "?", ":", ","}), frozenset({"skip", "fixme", "todo"}), frozenset({"defineProperty", "defineProperties", "setPrototypeOf", "set"})
+_ASSIGN_OPS = frozenset({"=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??=", "&=", "|=", "^=", "<<=", ">>=", ">>>="})
+_H_TYPE = dict[str, tuple[int, int, bool, int, tuple[str, ...]] | None]
 def _is_bare(toks: list[Tok], i: int) -> bool: return i == 0 or toks[i - 1].kind not in ("punc", "op") or toks[i - 1].val not in (".", "?.")
 def _step(toks: list[Tok], k: int, m: dict[int, int], is_ts: bool) -> int: return m[k] + 1 if k in m else (g if is_ts and toks[k].val == "<" and (g := skip_generic(toks, k)) > k else k + 1)
 def _unwrap(toks: list[Tok]) -> list[Tok]:
@@ -225,6 +229,176 @@ def _ts_mock_context(path: str, source: str) -> tuple[set[int], dict[int, list[t
     toks, _ = tokenize_ts(source); m, is_ts = match_delims(toks), is_ts_path(path)
     _, _, det_spans, mock_spans = _collect_imports_and_mocks(toks, m, is_ts, posixpath.dirname(path.replace("\\", "/")))
     return {ln for s, e in det_spans for ln in range(s, e + 1)}, mock_spans
+def _skip_fn_type(toks: list[Tok], q: int, e: int, m: dict[int, int], is_ts: bool) -> int:
+    q += is_ts and q < e and toks[q].val == ":"
+    while is_ts and q < e and toks[q].val not in ("=", ";", ","): q = _step(toks, q, m, is_ts)
+    return q
+def _stmt_end(toks: list[Tok], start: int, e: int, m: dict[int, int], is_ts: bool) -> int:
+    k = start
+    while k < e and toks[k].val not in (";", "}") and not (k > start and toks[k].line > toks[k - 1].line and toks[k - 1].val not in _CONT_OPS and toks[k].val not in _CONT_OPS): k = _step(toks, k, m, is_ts)
+    return k
+def _skip_stmt_body(toks: list[Tok], k: int, e: int, m: dict[int, int], is_ts: bool) -> int:
+    if k < e and toks[k].val == "{" and k in m and m[k] < e: return m[k] + 1
+    while k < e:
+        if toks[k].kind == "id" and toks[k].val in ("if", "for", "while", "switch", "with", "catch") and _is_bare(toks, k):
+            p = k + 1 + (toks[k].val == "for" and k + 1 < e and toks[k + 1].val == "await")
+            if p < e and toks[p].val == "(" and p in m and m[p] < e: k = _skip_stmt_body(toks, m[p] + 1, e, m, is_ts); continue
+        if toks[k].kind == "id" and toks[k].val in ("else", "try", "finally", "do") and _is_bare(toks, k): k = _skip_stmt_body(toks, k + 1, e, m, is_ts); continue
+        if toks[k].val == "{" and k in m and m[k] < e: return m[k] + 1
+        se = _stmt_end(toks, k, e, m, is_ts); return se + (se < e and toks[se].val == ";")
+    return e
+def _has_early_exit(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool) -> bool:
+    k = s
+    while k < e:
+        t = toks[k]
+        if (cb := _extract_cb(toks, k, e, m, is_ts, True)) is not None and (k == s or toks[k - 1].val not in (".", "?.", "new")): k = cb[2]; continue
+        if t.kind == "id" and _is_bare(toks, k):
+            if t.val in _EARLY_EXIT_IDS or (t.val in ("break", "continue") and k + 1 < e and toks[k + 1].kind == "id" and toks[k + 1].line == t.line): return True
+            if (t.val in ("process", "Deno") and k + 2 < e and toks[k + 1].val == "." and toks[k + 2].val == "exit") or (t.val in ("t", "ctx", "context", "test", "it", "this") and k + 2 < e and toks[k + 1].val == "." and toks[k + 2].val in _SKIP_PROP_CALLS): return True
+            if t.val == "class" and (cl := _parse_class(toks, k, e, m, is_ts)): k = cl[4]; continue
+        k += 1
+    return False
+def _assert_globals_mutated(toks: list[Tok], m: dict[int, int]) -> bool:
+    for i, t in enumerate(toks):
+        if t.kind != "id": continue
+        prev = toks[i - 1].val if i > 0 else ""
+        if (t.val in ("eval", "with") and _is_bare(toks, i) and i + 1 < len(toks) and toks[i + 1].val == "(") or (t.val == "Function" and prev == "new"): return True
+        if t.val in ("globalThis", "window", "global") and _is_bare(toks, i) and i + 1 < len(toks) and toks[i + 1].val in (".", "["): return True
+        if t.val in _MUT_PROP_CALLS and i >= 2 and toks[i - 1].val == "." and toks[i - 2].val in ("Object", "Reflect"): return True
+        if t.val == "stubGlobal" and i >= 2 and toks[i - 1].val == "." and toks[i - 2].val in _MOCK_ROOTS: return True
+        if t.val == "assign" and i >= 3 and toks[i - 1].val == "." and toks[i - 2].val == "Object" and toks[i + 1].val == "(" and i + 1 in m and any(x.kind == "id" and x.val in ("globalThis", "window", "global") for x in toks[i + 2 : m[i + 1]]): return True
+        if t.val in _ASSERT_IDS and ((prev == "as") or (_is_bare(toks, i) and (prev in ("function", "class", "const", "let", "var", "delete", "++", "--") or (i + 1 < len(toks) and toks[i + 1].val in (_ASSIGN_OPS | {"++", "--"}))))): return True
+        if t.val in _ASSERT_IDS and i + 2 < len(toks) and toks[i - 1].val == "." and toks[i + 1].val == "extend": return True
+        if t.val == "extend" and i >= 2 and toks[i - 1].val == "." and toks[i - 2].val == "expect": return True
+        if t.val in ("const", "let", "var") and _is_bare(toks, i) and i + 1 < len(toks) and toks[i + 1].val in ("{", "[") and i + 1 in m:
+            if any(x.kind == "id" and x.val in _ASSERT_IDS and _is_bare(toks[i + 2 : m[i + 1]], j) and (i + 2 + j + 1 >= m[i + 1] or toks[i + 2 + j + 1].val != ":") for j, x in enumerate(toks[i + 2 : m[i + 1]])): return True
+    return False
+def _file_mutated_names(toks: list[Tok], m: dict[int, int]) -> set[str]:
+    bad: set[str] = set()
+    for i, t in enumerate(toks):
+        if t.val in ("{", "[") and i in m and m[i] + 1 < len(toks) and toks[m[i] + 1].val in _ASSIGN_OPS:
+            bad.update(x.val for x in toks[i + 1 : m[i]] if x.kind == "id")
+        if t.kind != "id" or not _is_bare(toks, i): continue
+        prev, nxt_v = (toks[i - 1].val if i > 0 else ""), (toks[i + 1].val if i + 1 < len(toks) else "")
+        if prev in ("delete", "++", "--", "let", "var") or (nxt_v in (_ASSIGN_OPS | {"++", "--"}) and not (prev == "const" and nxt_v == "=")) or (prev == "const" and nxt_v in ("of", "in")): bad.add(t.val)
+        if t.val == "import":
+            j = i + 1
+            while j < len(toks) and toks[j].val not in (";", "from"):
+                if toks[j].kind == "id" and toks[j].val != "type" and (j + 1 >= len(toks) or toks[j + 1].val != "as"): bad.add(toks[j].val)
+                j += 1
+        elif t.val in ("let", "var") and i + 1 < len(toks) and toks[i + 1].val in ("{", "[") and i + 1 in m:
+            bad.update(x.val for x in toks[i + 2 : m[i + 1]] if x.kind == "id")
+    return bad
+def _collect_outer_helpers(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool, parent: _H_TYPE | None = None, file_mut: set[str] | None = None, blocked: bool = False) -> _H_TYPE:
+    if blocked: return {}
+    out: _H_TYPE = dict(parent) if parent else {}; mut = _file_mutated_names(toks, m) if file_mut is None else file_mut; seen: dict[str, int] = {}; i = s
+    def _reg(nm: str, ent: tuple[int, int, bool, int, tuple[str, ...]]) -> None:
+        seen[nm] = seen.get(nm, 0) + 1; out[nm] = None if (nm in mut or nm in _ASSERT_IDS or seen[nm] > 1 or bool(set(ent[4]) & _ASSERT_IDS)) else ent
+    while i < e:
+        t = toks[i]
+        if (tp := _parse_test_call(toks, i, m, is_ts)) is not None: i = tp[3]; continue
+        if t.kind == "id" and _is_bare(toks, i) and t.val in ("beforeEach", "afterEach", "beforeAll", "afterAll") and i + 1 < e and toks[i + 1].val == "(" and i + 1 in m: i = m[i + 1] + 1; continue
+        if t.kind == "id" and _is_bare(toks, i) and t.val == "class" and (cl := _parse_class(toks, i, e, m, is_ts)): (out.__setitem__(cl[0], None) if cl[0] else None); i = cl[4]; continue
+        if t.kind == "id" and _is_bare(toks, i) and t.val in _CTRL_KW: i = _skip_stmt_body(toks, i, e, m, is_ts); continue
+        if t.kind == "id" and _is_bare(toks, i) and (t.val == "function" or (t.val == "async" and i + 1 < e and toks[i + 1].val == "function")):
+            is_a = t.val == "async"; fi = i + int(is_a)
+            if fi + 1 < e and toks[fi + 1].kind == "id" and (cb := _extract_cb(toks, i, e, m, is_ts)): _reg(toks[fi + 1].val, (cb[0], cb[1], is_a, -1, tuple(cb[3]))); i = cb[2]; continue
+        if t.kind == "id" and _is_bare(toks, i) and t.val == "const" and i + 1 < e and toks[i + 1].kind == "id":
+            nm = toks[i + 1].val; q = _skip_fn_type(toks, i + 2, e, m, is_ts)
+            if q + 1 < e and toks[q].val == "=" and (cb := _extract_cb(toks, q + 1, e, m, is_ts, True)): _reg(nm, (cb[0], cb[1], toks[q + 1].kind == "id" and toks[q + 1].val == "async", i, tuple(cb[3]))); i = cb[2]; continue
+            out[nm] = None; i = _stmt_end(toks, i + 1, e, m, is_ts) + 1; continue
+        if t.kind == "id" and _is_bare(toks, i) and t.val in ("let", "var") and i + 1 < e and toks[i + 1].kind == "id": out[toks[i + 1].val] = None
+        if t.val in ("{", "(", "[") and i in m and m[i] < e: i = m[i] + 1; continue
+        i += 1
+    return out
+def _local_bindings(toks: list[Tok], s: int, e: int, m: dict[int, int], init: tuple[str, ...] = ()) -> set[str]:
+    out = set(init); i = s
+    while i < e:
+        t = toks[i]
+        if t.kind == "id" and _is_bare(toks, i) and i + 1 < e:
+            if t.val in ("const", "let", "var", "function", "class") and toks[i + 1].kind == "id": out.add(toks[i + 1].val)
+            elif ((t.val in ("const", "let", "var") and toks[i + 1].val in ("{", "[")) or (t.val == "catch" and toks[i + 1].val == "(")) and i + 1 in m: out.update(x.val for x in toks[i + 2 : m[i + 1]] if x.kind == "id")
+        i += 1
+    return out
+def _cb_meta_at(toks: list[Tok], bs: int) -> tuple[bool, tuple[str, ...]]:
+    if (k := bs - 1) < 0: return False, ()
+    p = k - 1 if toks[k].val == "{" else k
+    if p >= 0 and toks[p].val == "=>": p -= 1
+    if p >= 0 and toks[p].val == ")":
+        d = 1; p -= 1
+        while p >= 0 and (d := d + (toks[p].val == ")") - (toks[p].val == "(")) > 0: p -= 1
+        params = tuple(toks[x].val for x in range(max(0, p + 1), k) if toks[x].kind == "id")
+        fn_i = p - 1 if p > 0 and toks[p - 1].kind == "id" and toks[p - 1].val != "function" else p
+        fn_i = fn_i - 1 if fn_i > 0 and toks[fn_i - 1].kind == "id" and toks[fn_i - 1].val == "function" else fn_i
+        return (fn_i > 0 and toks[fn_i - 1].kind == "id" and toks[fn_i - 1].val == "async"), params
+    return (p > 0 and toks[p - 1].kind == "id" and toks[p - 1].val == "async"), ((toks[p].val,) if p >= 0 and toks[p].kind == "id" else ())
+def _eval_helper_asserts(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool, helpers: _H_TYPE, hdr_idx: int, is_test: bool, is_async_fn: bool, cb_params: tuple[str, ...], seen: frozenset[str] = frozenset()) -> tuple[int, int, int, int]:
+    if not helpers or s >= e or ((shadow := _local_bindings(toks, s, e, m, cb_params)) & _ASSERT_IDS): return (0, 0, 0, 0)
+    real_n = mock_n = throws_n = taut_n = 0; i = s
+    def _credit(pos: int, had_aw: bool, is_ret: bool) -> int:
+        nonlocal real_n, mock_n, throws_n, taut_n
+        if pos >= e or toks[pos].kind != "id" or not _is_bare(toks, pos) or pos + 1 >= e or toks[pos + 1].val != "(" or pos + 1 not in m or m[pos + 1] >= e: return -1
+        nm, nxt = toks[pos].val, m[pos + 1] + 1
+        if (nxt < e and toks[nxt].val in (_STOP_AFTER_CALL | {".", "?."})) or nm in shadow or nm in seen or (ent := helpers.get(nm)) is None: return -1
+        hbs, hbe, h_async, h_decl, h_ps = ent
+        if h_decl >= hdr_idx or (h_async and not had_aw and not (is_ret and is_async_fn)): return -1
+        r, mk, th, tt = _eval_helper_asserts(toks, hbs, hbe, m, is_ts, helpers, hdr_idx, False, h_async, h_ps, seen | {nm})
+        real_n += r; mock_n += mk; throws_n += th; taut_n += tt; return nxt
+    while i < e:
+        while i < e and toks[i].val == ";": i += 1
+        if i >= e: break
+        t = toks[i]
+        if t.kind == "id" and _is_bare(toks, i) and t.val in ("function", "class"):
+            if (cb := _extract_cb(toks, i, e, m, is_ts)) is not None: i = cb[2]; continue
+            if t.val == "class" and (cl := _parse_class(toks, i, e, m, is_ts)): i = cl[4]; continue
+        if t.kind == "id" and _is_bare(toks, i) and t.val in _CTRL_KW:
+            nxt = _skip_stmt_body(toks, i, e, m, is_ts)
+            if _has_early_exit(toks, i, nxt, m, is_ts): break
+            i = nxt; continue
+        if t.val == "{" and i in m and m[i] < e:
+            if _has_early_exit(toks, i + 1, m[i], m, is_ts): break
+            i = m[i] + 1; continue
+        if t.kind == "id" and _is_bare(toks, i) and t.val in ("throw", "yield", "break", "continue"): break
+        if t.kind == "id" and _is_bare(toks, i) and t.val == "return":
+            p = i + 1; had_aw = p < e and toks[p].kind == "id" and toks[p].val == "await"; _credit(p + int(had_aw), had_aw, True); break
+        if t.kind == "id" and _is_bare(toks, i) and ((t.val in ("process", "Deno") and i + 2 < e and toks[i + 1].val == "." and toks[i + 2].val == "exit") or (t.val in ("t", "ctx", "context", "test", "it", "this") and i + 2 < e and toks[i + 1].val == "." and toks[i + 2].val in _SKIP_PROP_CALLS)): break
+        p = i
+        if t.kind == "id" and _is_bare(toks, i) and t.val in ("const", "let", "var") and i + 1 < e:
+            q = i + 2 if toks[i + 1].kind == "id" else (m[i + 1] + 1 if toks[i + 1].val in ("{", "[") and i + 1 in m else -1)
+            if q > 0 and (q := _skip_fn_type(toks, q, e, m, is_ts)) < e and toks[q].val == "=": p = q + 1
+        had_aw = p < e and toks[p].kind == "id" and toks[p].val == "await" and _is_bare(toks, p); p += int(had_aw)
+        if (nxt := _credit(p, had_aw, False)) > 0: i = nxt + (nxt < e and toks[nxt].val == ";"); continue
+        if not is_test and p < e and toks[p].kind == "id" and toks[p].val == "expect" and _is_bare(toks, p) and p + 1 < e and toks[p + 1].val != "." and (j := skip_generic(toks, p + 1) if is_ts and toks[p + 1].val == "<" else p + 1) < e and toks[j].val == "(" and j in m and m[j] < e:
+            actual, k, neg, is_rej, is_res, ok = toks[j + 1 : m[j]], m[j] + 1, False, False, False, False
+            while k + 1 < e and toks[k].val == "." and toks[k + 1].kind == "id":
+                if (prop := toks[k + 1].val) in ("not", "resolves", "rejects"): neg ^= (prop == "not"); is_rej |= (prop == "rejects" and not neg); is_res |= (prop == "resolves" and not neg); k += 2; continue
+                if k + 2 < e and toks[k + 2].val == "(" and k + 2 in m and m[k + 2] < e:
+                    margs, nxt, ok = split_args(toks, k + 2, m[k + 2], m, is_ts=is_ts), m[k + 2] + 1, True
+                    if (nxt >= e or toks[nxt].val not in _STOP_AFTER_CALL) and (not (is_rej or is_res) or (is_async_fn and had_aw)):
+                        is_m = prop in _MOCK_MATCHERS or _is_mock_expr(actual); is_h = (not is_m) and _is_hollow_expect(actual, prop, margs, neg)
+                        is_th = prop in ("toThrow", "toThrowError", "toThrowErrorMatchingSnapshot", "toThrowErrorMatchingInlineSnapshot") and not neg
+                        throws_n += int(is_rej or is_th); taut_n += int((prop not in _MOCK_MATCHERS) and is_h); mock_n += int(is_m); real_n += int((not is_m) and (not is_h) and (not is_th))
+                    i = nxt + (nxt < e and toks[nxt].val == ";"); break
+                k += 2
+            if ok: continue
+            i = _stmt_end(toks, p, e, m, is_ts) + 1; continue
+        if not is_test and p < e and toks[p].kind == "id" and toks[p].val == "assert" and _is_bare(toks, p):
+            if p + 1 < e and toks[p + 1].val == "(" and p + 1 in m and m[p + 1] < e:
+                args, nxt = split_args(toks, p + 1, m[p + 1], m, is_ts=is_ts), m[p + 1] + 1
+                if args and (nxt >= e or toks[nxt].val not in _STOP_AFTER_CALL):
+                    is_m = _is_mock_expr(args[0]); is_h = (not is_m) and bool((la := _lit_val(args[0])) and _is_truthy(la))
+                    mock_n += int(is_m); taut_n += int(is_h); real_n += int(not is_m and not is_h)
+                i = nxt + (nxt < e and toks[nxt].val == ";"); continue
+            if p + 3 < e and toks[p + 1].val == "." and toks[p + 2].kind == "id" and toks[p + 3].val == "(" and p + 3 in m and m[p + 3] < e:
+                meth, args, nxt = toks[p + 2].val, split_args(toks, p + 3, m[p + 3], m, is_ts=is_ts), m[p + 3] + 1
+                if nxt >= e or toks[nxt].val not in _STOP_AFTER_CALL:
+                    is_th = meth in ("throws", "rejects"); is_m = any(_is_mock_expr(a) for a in args[:2]); is_h = (not is_m) and ((meth == "ok" and bool(args) and bool((la := _lit_val(args[0])) and _is_truthy(la))) or (meth in _ASSERT_EQ and len(args) >= 2 and _is_hollow_eq(args[0], args[1])))
+                    throws_n += int(is_th); mock_n += int(is_m); taut_n += int(is_h); real_n += int(not is_m and not is_h and not is_th)
+                i = nxt + (nxt < e and toks[nxt].val == ";"); continue
+        se = _stmt_end(toks, i, e, m, is_ts)
+        if _has_early_exit(toks, i, se, m, is_ts): break
+        i = se + (se < e and toks[se].val == ";")
+    return (real_n, mock_n, throws_n, taut_n)
 def scan_ts_theater(path: str, source: str) -> list[Finding]:
     """Flag mock-only theater, hollow assertions, SUT mocks, and unreasoned allows in TS/JS tests."""
     toks, comments = tokenize_ts(source); m, is_ts, sut_stem = match_delims(toks), is_ts_path(path), norm_mod_stem(path)
@@ -233,11 +407,18 @@ def scan_ts_theater(path: str, source: str) -> list[Finding]:
     for ln, spec, key, stem in mocked:
         if spec.startswith(_LOCAL_PREF) and len(sut_stem) >= 3 and stem == sut_stem: emitted_sut.add(key); (None if _is_allowed(ln, reasoned, only_reasoned) else findings.append(Finding(RuleId.SUT_MOCKING, Severity.ERROR, path, ln, f"mocks test target '{spec}'", "<module>")))
     if local_imports and local_imports <= mocked_local and local_imports != emitted_sut and not _is_allowed((last_ln := max(ln for ln, spec, key, _ in mocked if spec.startswith(_LOCAL_PREF) and key in local_imports)), reasoned, only_reasoned): findings.append(Finding(RuleId.SUT_MOCKING, Severity.ERROR, path, last_ln, f"all local imports mocked ({len(local_imports)}/{len(local_imports)})", "<module>"))
-    def _walk(s: int, e: int, prefix: tuple[str, ...], allowed: bool) -> None:
+    blk_h = _assert_globals_mutated(toks, m); fmut = set() if blk_h else _file_mutated_names(toks, m)
+    top_h = _collect_outer_helpers(toks, 0, len(toks), m, is_ts, None, fmut, blk_h)
+    def _walk(s: int, e: int, prefix: tuple[str, ...], allowed: bool, outer_h: _H_TYPE) -> None:
         idx = s
         while idx < e:
             if (parsed := _parse_test_call(toks, idx, m, is_ts)) is None: idx += 1; continue
-            kind, name, (bs, be), nxt = parsed; hdr_ln, hdr_ok, idx = toks[idx].line, allowed or _is_allowed(toks[idx].line, reasoned, only_reasoned), nxt
-            if kind == "suite": _walk(bs, be, (*prefix, name), hdr_ok); continue
-            if not hdr_ok: qname, (mock_n, real_n, hollow) = " > ".join((*prefix, name)), _analyze_body(toks, bs, be, m, is_ts); (findings.append(Finding(RuleId.MOCK_ONLY_THEATER, Severity.ERROR, path, hdr_ln, f"mock_asserts={mock_n} real_asserts=0", qname)) if mock_n > 0 and real_n == 0 else None); findings.extend(Finding(RuleId.HOLLOW_ASSERTION, Severity.ERROR, path, hln, "hollow constant or tautological assertion", qname) for hln in hollow if not _is_allowed(hln, reasoned, only_reasoned))
-    _walk(0, len(toks), (), False); return findings
+            hdr_idx = idx; kind, name, (bs, be), nxt = parsed; hdr_ln, hdr_ok, idx = toks[idx].line, allowed or _is_allowed(toks[idx].line, reasoned, only_reasoned), nxt
+            if kind == "suite": _walk(bs, be, (*prefix, name), hdr_ok, _collect_outer_helpers(toks, bs, be, m, is_ts, outer_h, fmut, blk_h)); continue
+            if not hdr_ok:
+                qname, (mock_n, real_n, hollow) = " > ".join((*prefix, name)), _analyze_body(toks, bs, be, m, is_ts)
+                ia, ps = _cb_meta_at(toks, bs); er, em, _, _ = _eval_helper_asserts(toks, bs, be, m, is_ts, outer_h, hdr_idx, True, ia, ps)
+                mock_n += em; real_n += er
+                (findings.append(Finding(RuleId.MOCK_ONLY_THEATER, Severity.ERROR, path, hdr_ln, f"mock_asserts={mock_n} real_asserts=0", qname)) if mock_n > 0 and real_n == 0 else None)
+                findings.extend(Finding(RuleId.HOLLOW_ASSERTION, Severity.ERROR, path, hln, "hollow constant or tautological assertion", qname) for hln in hollow if not _is_allowed(hln, reasoned, only_reasoned))
+    _walk(0, len(toks), (), False, top_h); return findings
