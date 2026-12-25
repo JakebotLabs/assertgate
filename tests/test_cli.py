@@ -410,4 +410,31 @@ def test_preset_standard_vs_strict_and_anti_bypass(tmp_path: Path, capsys) -> No
         ("cls_globals", "import pytest\nclass TestAll:\n    CASES = [('a', 1), ('b', 2), ('c', 3)]\n    @pytest.mark.parametrize('inp, want', CASES)\n    def test_all(self, inp, want):\n        globals()\n        assert run(inp) == want\n"),
     ):
         assert _del_errors(_scan_commit(tmp_path / f"py_cp_{tag}", {"tests/test_a.py": p3_old}, {"tests/test_a.py": bad_cls})), tag
+    # Cross-file move with assertions factored into same-class helper warns in standard, errors in strict.
+    ch_old = "def test_one():\n    assert prep(1) == 200\n    assert prep(2) == 200\n    assert run() == 1\n"
+    ch_new = py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v): assert prep(v) == 200\n    def test_one(self):\n        self._prep(1)\n        for _ in range(1): pass\n        self._prep(2); assert run() == 1\n"
+    chb, chh = _repo_commit_diff(tmp_path / "py_ch", {"tests/test_a.py": ch_old, "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": ch_new})
+    chdiff = _git(tmp_path / "py_ch", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", chb, chh, "--")
+    r_ch_std = run_scan(chdiff, base_ref=chb, head_ref=chh, repo_dir=tmp_path / "py_ch")
+    assert not r_ch_std.has_errors and any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity.value == "warning" for f in r_ch_std.findings)
+    assert _del_errors(run_scan(chdiff, base_ref=chb, head_ref=chh, repo_dir=tmp_path / "py_ch", preset="strict"))
+    ch_only = py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v): assert prep(v) == 200\n    def test_one(self): self._prep(1); self._prep(2); self._prep(3)\n"
+    cob, coh = _repo_commit_diff(tmp_path / "py_cho", {"tests/test_a.py": ch_old, "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": ch_only})
+    codiff = _git(tmp_path / "py_cho", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", cob, coh, "--")
+    r_cho_std = run_scan(codiff, base_ref=cob, head_ref=coh, repo_dir=tmp_path / "py_cho")
+    assert not r_cho_std.has_errors and any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity.value == "warning" for f in r_cho_std.findings)
+    assert _del_errors(run_scan(codiff, base_ref=cob, head_ref=coh, repo_dir=tmp_path / "py_cho", preset="strict"))
+    hm = py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v): assert prep(v) == 200\n    "
+    for tag, bad_dst in (
+        ("dup_call", hm + "def test_one(self): self._prep(1); self._prep(1); assert run() == 1\n"), ("early_ret_loop", hm + "def test_one(self):\n        self._prep(1)\n        for x in items: return\n        self._prep(2); assert run() == 1\n"),
+        ("unawaited", py_keep_b + "class TestMoved:\n    @staticmethod\n    async def _prep(v): assert prep(v) == 200\n    async def test_one(self): self._prep(1); self._prep(2); assert run() == 1\n"), ("alias_setattr", hm + "def test_one(self): fn = setattr; fn(TestMoved, '_prep', lambda v: None); self._prep(1); self._prep(2); assert run() == 1\n"),
+        ("alias_mp_setattr", hm + "def test_one(self, monkeypatch): fn = monkeypatch.setattr; fn(TestMoved, '_prep', lambda v: None); self._prep(1); self._prep(2); assert run() == 1\n"), ("dict_override", hm + "def test_one(self): TestMoved.__dict__['_prep'] = lambda v: None; self._prep(1); self._prep(2); assert run() == 1\n"),
+        ("patch_obj", "from unittest.mock import patch\n" + hm + "def test_one(self):\n        with patch.object(TestMoved, '_prep', lambda v: None): self._prep(1); self._prep(2)\n        assert run() == 1\n"), ("skip_rebind", "import pytest\n" + py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v): pytest.skip('off'); import math as pytest; assert prep(v) == 200\n    def test_one(self): self._prep(1); self._prep(2); assert run() == 1\n"),
+        ("test_alias_skip", "import pytest\n" + hm + "def test_one(self): p = pytest; p.skip('off'); self._prep(1); self._prep(2); self._prep(3)\n"), ("test_alias_exit", "import sys\n" + hm + "def test_one(self): s = sys; s.exit(0); self._prep(1); self._prep(2); self._prep(3)\n"),
+        ("test_cond_imp_skip", hm + "def test_one(self):\n        if True: import pytest as p\n        p.skip('off'); self._prep(1); self._prep(2); self._prep(3)\n"), ("dflt_skip_bot", "import pytest\n" + py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v, _s=pytest.skip): _s('off'); assert prep(v) == 200\n    def test_one(self): self._prep(1); self._prep(2); self._prep(3)\nimport math as pytest\n"),
+        ("late_patch", hm + "def setup_method(self): patch.object(TestMoved, '_prep', lambda s, v: None).start()\n    def test_one(self): self._prep(1); self._prep(2); self._prep(3)\nfrom unittest.mock import patch\n"), ("mocker_obj", hm + "def test_one(self, mocker): mocker.patch.object(TestMoved, '_prep', lambda s, v: None); self._prep(1); self._prep(2); self._prep(3)\n"),
+        ("mocker_str", hm + "def test_one(self, mocker): mocker.patch('tests.test_b.TestMoved._prep', lambda s, v: None); self._prep(1); self._prep(2); self._prep(3)\n"), ("if_helper", py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v):\n        if v: assert prep(v) == 200\n    def test_one(self): self._prep(1); self._prep(2); assert run() == 1\n"),
+    ):
+        assert _del_errors(_scan_commit(tmp_path / f"py_ch_{tag}", {"tests/test_a.py": ch_old, "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": bad_dst})), tag
+    assert not _scan_commit(tmp_path / "py_ch_mocker_ok", {"tests/test_a.py": ch_old, "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": hm + "def test_one(self, mocker, client): mocker.patch('other.mod.fn'); client.patch('/items'); self._prep(1); self._prep(2); self._prep(3)\n"}).has_errors
     with pytest.raises(ValueError, match="invalid preset"): run_scan("", preset="relaxed")

@@ -206,7 +206,7 @@ def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: l
         if rem_del:
             _add_tot = lambda m: m[8] if len(m) > 8 else ((m[0] + m[1]) * max(1, m[6]), m[1] * max(1, m[6]), m[2].total())
             _del_fb = lambda m: (max(m[8][0], (m[0] + m[1]) * max(1, m[6])), max(m[8][1], m[1] * max(1, m[6])), max(m[8][2], m[2].total())) if len(m) > 8 else ((m[0] + m[1]) * max(1, m[6]), m[1] * max(1, m[6]), m[2].total())
-            clean_items = sorted([(dest_p, nq, m) for dest_p, nq, _, m in added if (dest_p, nq) not in used and not _is_blocked(dest_p, nq) and m[3] == 0 and m[4] == 0 and m[5] == 0 and (m[0] + m[1]) > 0], key=lambda x: (x[0], x[1]))
+            clean_items = sorted([(dest_p, nq, m) for dest_p, nq, _, m in added if (dest_p, nq) not in used and not _is_blocked(dest_p, nq) and m[3] == 0 and m[4] == 0 and m[5] == 0 and ((m[0] + m[1]) > 0 or (len(m) > 8 and m[8][0] > 0))], key=lambda x: (x[0], x[1]))
             paired_add: set[tuple[str, str]] = set(); dt = []
             for dp, fn, m in rem_del:
                 leaf = _DUP_SYM_RE.sub("", fn.symbol).rsplit(".", 1)[-1]

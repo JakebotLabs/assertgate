@@ -565,3 +565,54 @@ def test_parametrize_raises_body_and_derived_local_eff_counts() -> None:
     assert set(_safe_cls_param_seqs(tree, tree.body[1], {"pytest": "pytest"})) == {"SAFE_ROWS"}
     for idx in (2, 4, 5, 6):
         assert _safe_cls_param_seqs(tree, tree.body[idx], {"pytest": "pytest"}) == {}, idx
+
+def test_safe_cls_helpers_and_bypasses() -> None:
+    import ast; from assertgate.rules.python_ast import _parse
+    from assertgate.rules.python_tampering import _cls_helper_eff, _safe_cls_helpers
+    src = (
+        "import pytest\nclass TestOk:\n"
+        "    @staticmethod\n    def _check(v):\n        r = call(v)\n        assert r.status_code == 200\n        return r\n"
+        "    @classmethod\n    async def _acheck(cls, v):\n        r = await acall(v)\n        assert r.code == 201 and r.ok is True\n"
+        "    async def test_ok(self):\n        self._check(1); self._check(1)\n        for _ in range(1): pass\n"
+        "        def _loc(): return 1\n        self._check(2); item = next(x for x in (await self._acheck(3)) if x); self._acheck(4); assert item == 1\n"
+        "    @staticmethod\n    def test_static(self): self._check(1)\n"
+        "    def test_rebind(self): self._check(1); self = Fake()\n"
+        "    def test_p_alias(self): p = pytest; p.skip('off'); self._check(1)\n"
+        "    def test_dflt_p(self, _p=pytest): _p.skip('off'); self._check(1)\n"
+        "class TestUnsafe:\n    def _if(self, f):\n        if f: assert ok() == 1\n"
+        "    def _ret(self): return 1; assert ok() == 1\n    def _taut(self): assert True\n"
+        "    def _gen(self): assert ok() == 1; yield 1\n"
+        "    def _skip(self): from pytest import skip as sk; assert ok() == 1; sk('off')\n"
+        "    def _dup(self): assert ok() == 1\n    if True:\n        def _dup(self): pass\n"
+        "class TestAttr:\n    def _h(self): assert ok() == 1\nTestAttr._h = lambda self: None\n"
+    )
+    tree, ma = _parse(src, "h.py"), {"pytest": "pytest"}
+    ok_cls = tree.body[1]
+    hlps = _safe_cls_helpers(tree, ok_cls, ma, set())
+    assert hlps == {"_check": (1, 1, False), "_acheck": (2, 2, True)}
+    assert _cls_helper_eff(ok_cls.body[2], hlps, ma) == (4, 4)
+    for idx in (3, 4, 5, 6): assert _cls_helper_eff(ok_cls.body[idx], hlps, ma) == (0, 0), idx
+    assert _safe_cls_helpers(tree, tree.body[2], ma, set()) == {} and _safe_cls_helpers(tree, tree.body[3], ma, set()) == {}
+    dyn_tree = _parse("class TestDyn:\n    def _h(self): assert ok() == 1\ndef f(o, k, v): setattr(o, k, v)\n", "d.py")
+    assert _safe_cls_helpers(dyn_tree, dyn_tree.body[0], ma, set()) == {}
+    for bad_helper in (
+        "import pytest\nclass T:\n    def _h(self): pytest.skip('off'); import math as pytest; assert ok() == 1\n", "class T:\n    def _h(self): import pytest as p; p.skip('off'); import math as p; assert ok() == 1\n",
+        "import pytest\nclass T:\n    def _h(self): sk = pytest.skip; sk('off'); assert ok() == 1\n", "import sys\nclass T:\n    def _h(self): ex = sys.exit; ex(0); assert ok() == 1\n",
+        "import pytest\nclass T:\n    def _h(self):\n        if False: import math as pytest\n        pytest.skip('off'); assert ok() == 1\n",
+        "import pytest\nclass T:\n    def _h(self, _s=pytest.skip): _s('off'); assert ok() == 1\nimport math as pytest\n", "import pytest\nclass T:\n    def _h(self, _p=pytest): _p.skip('off'); assert ok() == 1\n",
+    ):
+        bt = _parse(bad_helper, "bh.py")
+        assert _safe_cls_helpers(bt, next(n for n in bt.body if isinstance(n, ast.ClassDef)), ma, set()) == {}, bad_helper
+    t_h = "class T:\n    def _h(self): assert ok() == 1\n    "
+    for bad_mod in (
+        t_h + "def test_x(self, monkeypatch): fn = monkeypatch.setattr; fn(T, '_h', lambda s: None)\n", t_h + "def test_x(self): fn = object.__setattr__; fn(self, '_h', lambda: None)\n",
+        t_h + "def test_x(self): self.__dict__['_h'] = lambda: None\n", t_h + "def test_x(self): vars(self)['_h'] = lambda: None\n", t_h + "def __getattribute__(self, n): return lambda: None\n",
+        "import builtins\n" + t_h + "def test_x(self): builtins.exec('pass')\n", "from unittest.mock import patch\n" + t_h + "def test_x(self):\n        with patch.object(T, '_h', lambda s: None): self._h()\n",
+        "from unittest.mock import patch\n" + t_h + "def test_x(self, tgt):\n        with patch(tgt): self._h()\n", "from unittest.mock import patch\n" + t_h + "def test_x(self): p = patch.object; p(T, '_h')\n",
+        t_h + "def setup_method(self): patch.object(T, '_h', lambda s: None).start()\nfrom unittest.mock import patch\n", "import math as patch\n" + t_h + "def setup_method(self): patch.object(T, '_h', lambda s: None).start()\nfrom unittest.mock import patch\n",
+        t_h + "def test_x(self, mocker): mocker.patch.object(T, '_h', lambda s: None)\n", t_h + "def test_x(self, mocker): mocker.patch('tests.test_b.T._h', lambda s: None)\n",
+        t_h + "def test_x(self, mocker): mocker.patch.multiple(T, _h=lambda s: None)\n", t_h + "def test_x(self, custom): po = custom.patch.object; po(T, '_h')\n",
+    ):
+        bm = _parse(bad_mod, "bm.py"); assert _safe_cls_helpers(bm, next(n for n in bm.body if isinstance(n, ast.ClassDef)), {"pytest": "pytest", "unittest": "unittest"}, set()) == {}, bad_mod
+    ok_patch = _parse("from unittest.mock import patch\nclass T:\n    def _h(self): assert ok() == 1\n    def test_x(self, client, mocker):\n        with patch('other.mod.fn'), mocker.patch('other.mod.g'):\n            client.patch('/items', json={'a': 1}); self._h()\n", "okp.py")
+    assert _safe_cls_helpers(ok_patch, ok_patch.body[1], {}, set()) == {"_h": (1, 1, False)}
