@@ -277,3 +277,142 @@ def test_tomatchobject_async_delivery_context() -> None:
     for ok_sym in ("rejRetOk", "rejArrowOk", "rejArrowRetOk", "rejRetToAwaitOk", "rejParenAwaitOk", "resRetOk", "pollAwaitOk", "allAwaitOk", "allRetOk", "allMapOk", "thenRetOk", "thenAwaitBlockOk", "thenChainOk", "constAwaitOk", "allConstArrOk", "finOk", "thenFulOk", "thenRethrowOk", "thenNullRejOk", "catchRethrowOk", "tryRethrowOk", "tryOptRethrowOk", "tryLogRethrowOk", "tryLogAsiOk", "tryIfLogRethrowOk", "tryTryLogRethrowOk", "tryCbRetRethrowOk", "catchLogRethrowOk", "tryFinCleanOk", "tryRetNoAwaitOk"): assert ok_sym not in by_sym
     assert by_sym == {"allSettledStay", "rejAwaitToBare", "resAwaitToBare", "rejRetToBare", "resRetToBare", "rejArrowToBare", "rejAwaitToVoid", "rejAwaitToNestedRet", "rejMixedDelivOld", "rejTwoOneBare", "rejDupPlusBare", "pollAwaitToBare", "allDropAwait", "allSettledDropAwait", "allRaceDropRet", "thenDropRet", "thenDropAwait", "thenDropInnerRet", "mapDropAll", "constDropAwait", "allVoidDrop", "allCommaDrop", "toAllSettled", "toRace", "toAny", "toCatchSwallow", "toThenSwallow", "toCatchFn", "toCatchCond", "toCatchGen", "toCatchEmpty", "toThenFulRej", "toThenSpread", "toCatchSpread", "toAllCatch", "toConstRace", "toCatchAsserts", "toOptCatch", "toBracketCatch", "toSwallowMethod", "toOrBypass", "tryAwaitSwallow", "tryOptSwallow", "thenTrySwallow", "tryRetAwaitSwallow", "tryNestedSwallow", "tryFinRet", "tryRetFinRet", "tryCondCatch", "tryAllSwallow", "tryConstAwait", "tryRetPromAwait", "tryCatchFinRet", "tryFinBreak", "tryConstBindAwait", "tryTernAwaitCb", "tryLogIfThrow", "tryLogIfElseThrow", "tryLogIfRet", "tryLogTrySwallow", "tryLogLblBreak", "tryLogFinRet", "tryLogNoSemiIfThrow"}
     assert all(f.rule_id in (RuleId.ASSERTION_WEAKENED, RuleId.ASSERTION_DELETED) for f in findings)
+
+
+def test_for_of_parameterization_and_recall_controls() -> None:
+    def scan(old: str, new: str) -> set[tuple[RuleId, str]]:
+        return _pairs(scan_ts_tampering("tests/param.spec.ts", old, new))
+
+    # Playwright RO-089 shape: wraps test in for-of with template title and false-guarded setup
+    old_ro = (
+        "it('RO-089 propagate headers cross origin redirect', { annotation: [{ type: 'issue', description: 'a' }] }, async ({ page }) => {\n"
+        "  await page.goto('/empty.html');\n"
+        "  expect(text).toBe('done');\n"
+        "  expect.soft(hdr).toBe('foo');\n"
+        "});\n"
+    )
+    new_ro = (
+        "for (const intercept of [false, true]) {\n"
+        "  it(`RO-089 propagate headers cross origin redirect${intercept ? ' with interception' : ''}`, { annotation: [{ type: 'issue', description: 'a' }] }, async ({ page }) => {\n"
+        "    await page.goto('/empty.html');\n"
+        "    if (intercept)\n"
+        "      await page.route('**/*', route => route.continue());\n"
+        "    expect(text).toBe('done');\n"
+        "    expect.soft(hdr).toBe('foo');\n"
+        "  });\n"
+        "}\n"
+    )
+    assert scan(old_ro, new_ro) == set()
+
+    # Value substitution, braceless for-of, as const, and 2-to-1 consolidation
+    assert scan(
+        "it('case 1', () => { expect(fn(1)).toBe(1); });\nit('case 2', () => { expect(fn(2)).toBe(2); });\n",
+        "for (const x of [1, 2] as const) it(`case ${x}`, () => { expect(fn(x)).toBe(x); });\n",
+    ) == set()
+    # Anti-bypass: braced setup ok, but duplicate old test cannot reuse same element
+    assert scan(
+        "it('dup', () => { expect(a).toBe(1); });\nit('dup', () => { expect(a).toBe(1); });\n",
+        "for (const v of [false, true]) { it(`dup${v ? ' extra' : ''}`, () => { if (v) { prep(); } expect(a).toBe(1); }); }\n",
+    ) == {(RuleId.ASSERTION_DELETED, "dup#2")}
+    # Anti-bypass: rewritten literal and added skip still flagged after pairing
+    assert scan(
+        "it('rw', () => { expect(a).toBe(1); });\n",
+        "for (const v of [false, true]) { it(`rw${v ? ' b' : ''}`, () => { if (v) prep(); expect(a).toBe(2); }); }\n",
+    ) == {(RuleId.ASSERTION_WEAKENED, "`rw` { v ? ' b' : '' } ``")}
+    assert scan(
+        "it('sk', () => { expect(a).toBe(1); });\n",
+        "for (const v of [false, true]) { it.skip(`sk${v ? ' b' : ''}`, () => { expect(a).toBe(1); }); }\n",
+    ) == {(RuleId.SKIP_ADDED, "`sk` { v ? ' b' : '' } ``")}
+    # Anti-bypass: loop-level and array rejections
+    bad_cases = [
+        ("letV", "for (let v of [false, true]) { it(`t${v ? ' b' : ''}`, () => { prep(); expect(a).toBe(1); }); }"),
+        ("empty", "for (const v of []) { it(`t${v ? ' b' : ''}`, () => { prep(); expect(a).toBe(1); }); }"),
+        ("spread", "for (const v of [...xs]) { it(`t${v ? ' b' : ''}`, () => { prep(); expect(a).toBe(1); }); }"),
+        ("nonLit", "for (const v of [false, flag]) { it(`t${v ? ' b' : ''}`, () => { prep(); expect(a).toBe(1); }); }"),
+        ("hole", "for (const v of [false, , true]) { it(`t${v ? ' b' : ''}`, () => { prep(); expect(a).toBe(1); }); }"),
+        ("dropCase", "for (const v of [true]) { it(`t${v ? ' b' : ''}`, () => { prep(); expect(a).toBe(1); }); }"),
+        ("loopIf", "for (const v of [false, true]) { if (v) it(`t${v ? ' b' : ''}`, () => { prep(); expect(a).toBe(1); }); }"),
+        ("loopCont", "for (const v of [false, true]) { if (v) continue; it(`t${v ? ' b' : ''}`, () => { prep(); expect(a).toBe(1); }); }"),
+        ("loopBrk", "for (const v of [false, true]) { it(`t${v ? ' b' : ''}`, () => { prep(); expect(a).toBe(1); }); if (v) break; }"),
+        ("loopAnd", "for (const v of [false, true]) { v && it(`t${v ? ' b' : ''}`, () => { prep(); expect(a).toBe(1); }); }"),
+        ("forAwait", "for await (const v of [false, true]) { it(`t${v ? ' b' : ''}`, () => { prep(); expect(a).toBe(1); }); }"),
+        ("guardExp", "for (const v of [false, true]) { it(`t${v ? ' b' : ''}`, () => { if (v) expect(a).toBe(1); }); }"),
+        ("guardRet", "for (const v of [false, true]) { it(`t${v ? ' b' : ''}`, () => { if (!v) return; expect(a).toBe(1); }); }"),
+        ("guardRetF", "for (const v of [false, true]) { it(`t${v ? ' b' : ''}`, () => { if (v) return; expect(a).toBe(1); }); }"),
+        ("guardSkip", "for (const v of [false, true]) { it(`t${v ? ' b' : ''}`, () => { if (v) it.skip('x'); expect(a).toBe(1); }); }"),
+        ("guardElse", "for (const v of [false, true]) { it(`t${v ? ' b' : ''}`, () => { if (v) prep(); else alt(); expect(a).toBe(1); }); }"),
+        ("guardAwaitNl", "for (const v of [false, true]) { it(`t${v ? ' b' : ''}`, () => { if (v) await\n  expect(a).toBe(1); }); }"),
+        ("aliasRet", "for (const v of [false, true]) { it(`t${v ? ' b' : ''}`, () => { const s = v; if (s) return; expect(a).toBe(1); }); }"),
+        ("skipVar", "for (const v of [false, true]) { it(`t${v ? ' b' : ''}`, () => { it.skip(v); expect(a).toBe(1); }); }"),
+        ("andVar", "for (const v of [false, true]) { it(`t${v ? ' b' : ''}`, () => { v && prep(); expect(a).toBe(1); }); }"),
+        ("shadowP", "for (const v of [false, true]) { it(`t${v ? ' b' : ''}`, (v) => { if (v) prep(); expect(a).toBe(1); }); }"),
+        ("shadowArr", "for (const v of [false, true]) { it(`t${v ? ' b' : ''}`, ([v]) => { if (v) prep(); expect(a).toBe(1); }); }"),
+        ("shadowL", "for (const v of [false, true]) { it(`t${v ? ' b' : ''}`, () => { { const v = true; } expect(a).toBe(1); }); }"),
+        ("diffSuite", "describe('other', () => { for (const v of [false, true]) { it(`t${v ? ' b' : ''}`, () => { prep(); expect(a).toBe(1); }); } });"),
+        ("suiteSkip", "for (const v of [false, true]) { describe.skip('s', () => { it('t', () => { prep(); expect(a).toBe(1); }); }); }"),
+        ("valMut", "for (const v of [1, 2]) { it(`t${v === 1 ? '' : ' b'}`, () => { expect(fn(v)).toBe(99); }); }"),
+    ]
+    for name, new_src in bad_cases:
+        res = scan("it('t', () => { expect(a).toBe(1); });\n", new_src + "\n")
+        assert res, f"expected finding for {name}"
+    # Negative literal substitution mismatch
+    assert scan(
+        "it('case 1', () => { expect(fn(1)).toBe(1); });\n",
+        "for (const x of [2, 3]) { it(`case ${x}`, () => { expect(fn(x)).toBe(x); }); }\n",
+    ) == {(RuleId.ASSERTION_DELETED, "case 1")}
+    assert scan(
+        "it('case 1', () => { expect(fn(1)).toBe(1); });\n",
+        "for (const x of [1, 2]) { it(`case ${x}`, () => { expect(fn(x)).toBe(99); }); }\n",
+    ) == {(RuleId.ASSERTION_WEAKENED, "`case ` { x } ``")}
+
+
+def test_for_of_numeric_js_tostring_semantics() -> None:
+    scan = lambda old, new: _pairs(scan_ts_tampering("tests/num.spec.ts", old, new))
+    for old_lit, arr_lit in [
+        ("1", "1.0"),
+        ("1000", "1e3"),
+        ("1e-7", "1e-7"),
+        ("0.000001", "1e-6"),
+        ("100000000000000000000", "1e20"),
+        ("1e+21", "1e21"),
+        ("16", "0x10"),
+        ("1000", "1_000"),
+    ]:
+        assert scan(
+            f"it('case {old_lit}', () => {{ expect(fn({old_lit})).toBe({old_lit}); }});\n",
+            f"for (const x of [{arr_lit}]) {{ it(`case ${{x}}`, () => {{ expect(fn(x)).toBe(x); }}); }}\n",
+        ) == set()
+    # Negative zero, negative float, bigint, and ternary numeric equivalence
+    assert scan(
+        "it('case 0', () => { expect(fn(a)).toBe(1); });\n",
+        "for (const x of [-0]) { it(`case ${x}`, () => { expect(fn(a)).toBe(1); }); }\n",
+    ) == set()
+    assert scan(
+        "it('case -1', () => { expect(fn(a)).toBe(-1); });\n",
+        "for (const x of [-1.0]) { it(`case ${x}`, () => { expect(fn(a)).toBe(x); }); }\n",
+    ) == set()
+    assert scan(
+        "it('case 1', () => { expect(fn(1n)).toBe(1n); });\n",
+        "for (const x of [1n]) { it(`case ${x}`, () => { expect(fn(x)).toBe(x); }); }\n",
+    ) == set()
+    assert scan(
+        "it('case 1', () => { expect(fn(1)).toBe(1); });\nit('case 1 two', () => { expect(fn(2)).toBe(2); });\n",
+        "for (const v of [1.0, 2]) { it(`case 1${v === 1 ? '' : ' two'}`, () => { expect(fn(v)).toBe(v); }); }\n",
+    ) == set()
+    # Negative controls: Python-style strings do not match Node rendering; body tampering still caught
+    assert scan(
+        "it('case 1.0', () => { expect(fn(1)).toBe(1); });\n",
+        "for (const x of [1.0]) { it(`case ${x}`, () => { expect(fn(x)).toBe(x); }); }\n",
+    ) == {(RuleId.ASSERTION_DELETED, "case 1.0")}
+    assert scan(
+        "it('case 1e-07', () => { expect(fn(1e-7)).toBe(1e-7); });\n",
+        "for (const x of [1e-7]) { it(`case ${x}`, () => { expect(fn(x)).toBe(x); }); }\n",
+    ) == {(RuleId.ASSERTION_DELETED, "case 1e-07")}
+    assert scan(
+        "it('case 1', () => { expect(fn(1)).toBe(1); });\n",
+        "for (const x of [1.0]) { it(`case ${x}`, () => { expect(fn(x)).toBe(2.0); }); }\n",
+    ) == {(RuleId.ASSERTION_WEAKENED, "`case ` { x } ``")}
+    assert scan(
+        "it('case 1', () => { expect(fn(1)).toBe(1); });\n",
+        "for (const x of [1.0]) { it(`case ${x}`, () => { expect(fn(99)).toBe(x); }); }\n",
+    ) == {(RuleId.ASSERTION_DELETED, "`case ` { x } ``")}
