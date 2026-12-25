@@ -17,7 +17,7 @@ _WEAK_UNITTEST = frozenset({"assertIn", "assertNotIn", "assertNotEqual", "assert
 _TAUT_CMP_UNITTEST = frozenset({"assertEqual", "assertEquals", "assertIs", "assertNotEqual", "assertNotEquals", "assertIsNot", "assertAlmostEqual", "assertAlmostEquals"})
 _LITERAL_NODES, _COMPOUND = (ast.Constant, ast.UnaryOp, ast.Tuple, ast.List, ast.Dict, ast.Set), (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.TryStar, ast.Match)
 _FN, _COMPS, _TYPE_ALIAS = (ast.FunctionDef, ast.AsyncFunctionDef), (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp), getattr(ast, "TypeAlias", ())
-_MUT_PY_METHODS, _IMPURE_BIND_NODES, _IMM_TYPES = frozenset({"append", "extend", "insert", "pop", "remove", "clear", "update", "setdefault", "sort", "reverse", "add", "discard"}), (ast.Yield, ast.YieldFrom, ast.NamedExpr), (int, float, complex, str, bytes, bool, type(None))
+_MUT_PY_METHODS, _IMPURE_BIND_NODES, _IMM_TYPES = frozenset({"append", "extend", "insert", "pop", "remove", "clear", "update", "setdefault", "sort", "reverse", "add", "discard", "__setitem__", "__delitem__", "__ior__"}), (ast.Yield, ast.YieldFrom, ast.NamedExpr), (int, float, complex, str, bytes, bool, type(None))
 _is_imm_rhs, _imm_dict_keys = (lambda v: isinstance(v, ast.Tuple) or ((cv := _const_val(v))[0] and isinstance(cv[1], _IMM_TYPES))), (lambda val: {k for k, ok in d.items() if ok} if isinstance(val, ast.Dict) and all(k is not None and (kc := _const_val(k))[0] and isinstance(kc[1], _IMM_TYPES) for k in val.keys) and (d := {_const_val(k)[1]: _is_imm_rhs(v) for k, v in zip(val.keys, val.values)}) is not None else set())
 _lit_is = lambda a, b: (a is b) if isinstance(a, (type(None), bool)) or isinstance(b, (type(None), bool)) else (type(a) is type(b) and isinstance(a, (int, float, str, bytes)) and a == b)
 _CMP_EVAL = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Is: _lit_is, ast.IsNot: lambda a, b: not _lit_is(a, b), ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge, ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b}
@@ -149,6 +149,14 @@ def _cond_mut_roots(tree: ast.Module, mod_al: dict[str, set[str]]) -> tuple[bool
             if rn := _root_name(n.func.value if isinstance(n, ast.Call) else n.value): mut.add(rn)
     _p_res = lambda n, al: {r for r in _resolve_all(n, al) if r in _PATCH_ALL_CALLS or r == "mocker.patch" or r.endswith((".patch.object", ".patch.multiple", ".patch.dict"))}
     _p_arg = lambda a: {"mocker"} if a == "mocker" else {f"__arg_{a}"}
+    def _add_res(rs: set[str]) -> None: [mut.update((r, r.split(".", 1)[0])) for r in rs]
+    def _rec_mut(nd: ast.AST, al: dict[str, set[str]], is_sub: bool = False, slc: ast.AST | None = None) -> bool:
+        rs, bad = _resolve_ex(nd, al)
+        if bad: return True
+        if any(_is_sm(r) for r in rs):
+            if is_sub and (sv := _cstr(slc)): _add_mut_str(mut, sv)
+            else: return True
+        _add_res(rs); return False
     def vp(n: ast.AST, al: dict[str, set[str]]) -> bool:
         if isinstance(n, ast.Call) and (rs := _p_res(n.func, al)):
             fn_n: ast.AST | None = n.func
@@ -158,26 +166,46 @@ def _cond_mut_roots(tree: ast.Module, mod_al: dict[str, set[str]]) -> tuple[bool
             kw = {k.arg: k.value for k in n.keywords if k.arg}
             if any(r.endswith((".object", ".multiple", ".dict")) for r in rs):
                 is_dict, is_obj = any(r.endswith(".dict") for r in rs), any(r.endswith(".object") for r in rs)
-                tgt = n.args[0] if n.args else kw.get("in_dict" if is_dict else "target")
-                if is_dict and isinstance(tgt, ast.Constant) and isinstance(tgt.value, str) and tgt.value: _add_mut_str(mut, tgt.value); return False
-                if tgt is None or (tch := _chain(tgt)) is None: return True
+                if (tgt := n.args[0] if n.args else kw.get("in_dict" if is_dict else "target")) is None: return True
+                if is_dict and (tv := _cstr(tgt)): _add_mut_str(mut, tv); tgt_res, tch, is_sm = {tv}, tv, _is_sm(tv)
+                else:
+                    tgt_res, tgt_bad = _resolve_ex(tgt, al)
+                    if tgt_bad or ((tch := _chain(tgt)) is None and not tgt_res): return True
+                    if tch: mut.update((tch.split(".", 1)[0], tch))
+                    _add_res(tgt_res); is_sm = any(_is_sm(r) for r in tgt_res)
+                if is_dict:
+                    if not is_sm: return False
+                    clr, val_arg, ex_kw = (n.args[2] if len(n.args) >= 3 else kw.get("clear")), (n.args[1] if len(n.args) >= 2 else kw.get("values")), {k: v for k, v in kw.items() if k not in ("in_dict", "values", "clear")}
+                    if (clr is not None and not (isinstance(clr, ast.Constant) and not clr.value)) or (val_arg is None and not ex_kw): return True
+                    if isinstance(val_arg, ast.Dict):
+                        if not all(k is not None and _cstr(k) for k in val_arg.keys): return True
+                        [_add_mut_str(mut, k.value) for k in val_arg.keys]  # type: ignore[union-attr]
+                    elif val_arg is not None and not (isinstance(val_arg, (ast.Tuple, ast.List)) and not val_arg.elts and ex_kw): return True
+                    [_add_mut_str(mut, k) for k in ex_kw]; return False
                 if is_obj:
-                    attr_arg = n.args[1] if len(n.args) >= 2 else kw.get("attribute")
-                    if not (isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str) and attr_arg.value): return True
-                    mut.add(attr_arg.value); mut.add(f"{tch}.{attr_arg.value}"); [mut.add(f"{r}.{attr_arg.value}") for r in _resolve_all(tgt, al)]
-                if any(r.endswith(".multiple") for r in rs): mut.update(kw.keys())
-                mut.add(tch.split(".", 1)[0]); mut.add(tch); [mut.update((r, r.split(".", 1)[0])) for r in _resolve_all(tgt, al)]; return False
-            arg = n.args[0] if n.args else kw.get("target")
-            if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value): return True
-            _add_mut_str(mut, arg.value); return False
-        if (isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del))) or (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _MUT_PY_METHODS):
-            res_set = _resolve_all(n.func.value if isinstance(n, ast.Call) else n.value, al)
-            if "sys.modules" in res_set:
-                if isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str) and n.slice.value: _add_mut_str(mut, n.slice.value)
-                else: return True
-            [mut.update((r, r.split(".", 1)[0])) for r in res_set]
+                    if not (av := _cstr(n.args[1] if len(n.args) >= 2 else kw.get("attribute"))) or (av == "modules" and ("sys" in tgt_res or tch == "sys")): return True
+                    mut.add(av); (mut.add(f"{tch}.{av}") if tch else None); [mut.add(f"{r}.{av}") for r in tgt_res]
+                if any(r.endswith(".multiple") for r in rs):
+                    if "modules" in kw and ("sys" in tgt_res or tch == "sys"): return True
+                    mut.update(kw.keys())
+                return False
+            if not (av := _cstr(n.args[0] if n.args else kw.get("target"))): return True
+            _add_mut_str(mut, av); return False
+        if isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            if _rec_mut(n.value, al, isinstance(n, ast.Subscript), n.slice if isinstance(n, ast.Subscript) else None): return True
+        elif isinstance(n, ast.Call):
+            if isinstance(n.func, ast.Attribute) and n.func.attr in _MUT_PY_METHODS:
+                if _rec_mut(n.func.value, al) or (n.func.attr in ("__setitem__", "__delitem__", "__ior__") and n.args and _rec_mut(n.args[0], al)): return True
+            else:
+                f_res, f_bad = _resolve_ex(n.func, al)
+                if f_bad: return True
+                for r in f_res:
+                    if "." in r and (lf := r.rsplit(".", 1)[1]) in _MUT_PY_METHODS:
+                        if _is_sm(rv := r.rsplit(".", 1)[0]) or (lf in ("__setitem__", "__delitem__", "__ior__") and n.args and _rec_mut(n.args[0], al)): return True
+                        _add_res({rv})
         return isinstance(n, (ast.Name, ast.Attribute)) and id(n) not in checked_p and bool(_p_res(n, al))
-    if any(_walk_stmts_al([st], _cp_al(base_al), vp, arg_fn=_p_arg) for st in tree.body): return True, frozenset()
+    vs = lambda s, al: isinstance(s, ast.AugAssign) and isinstance(s.target, ast.Name) and _rec_mut(s.target, al)
+    if any(_walk_stmts_al([st], _cp_al(base_al), vp, vs, arg_fn=_p_arg) for st in tree.body): return True, frozenset()
     return False, frozenset(mut)
 def _dec_cond_sig(dec: ast.AST, aliases: dict[str, str], mutated_roots: frozenset[str], bad_cond: bool) -> str | None:
     if bad_cond or not isinstance(dec, ast.Call) or not _is_reasoned_cond_skip(dec, aliases) or (res := _resolve(dec.func, aliases)) not in ("pytest.mark.skipif", "unittest.skipIf"): return None
@@ -360,14 +388,36 @@ _UNSAFE_HELPER_LEAVES = frozenset({"skipTest", "SkipTest", "eval", "exec", "glob
 _UNSAFE_HELPER_CALLS = _SKIP_CALLS | _EXIT_ZERO_CALLS | {"eval", "exec", "globals", "locals", "builtins.eval", "builtins.exec", "builtins.globals", "builtins.locals", "pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail", "unittest.skip", "unittest.skipIf", "unittest.skipUnless", "unittest.expectedFailure", "unittest.SkipTest", "SkipTest", "skipTest"}
 _OVERRIDE_DUNDERS, _PATCH_CALLS = frozenset({"__dict__", "__getattribute__", "__getattr__", "__setattr__", "__delattr__"}), frozenset({"unittest.mock.patch", "unittest.mock.patch.object", "mock.patch", "mock.patch.object"})
 _PATCH_ALL_CALLS, _BUILTIN_UNSAFE = _PATCH_CALLS | {"unittest.mock.patch.multiple", "mock.patch.multiple"}, ("exit", "quit", "eval", "exec", "globals", "locals", "SkipTest")
-_resolve_all = lambda node, al: (set() if (ch := _chain(node)) is None else (lambda h, *r: {".".join([m, *r]) for m in (al[h] if h in al else {h})})(*ch.split(".")))
+_UNRES, _cstr, _is_sm = "__UNRES__", (lambda x: x.value if isinstance(x, ast.Constant) and isinstance(x.value, str) and x.value else None), (lambda r: r == "sys.modules" or r.endswith(".sys.modules"))
+def _resolve_ex(node: ast.AST, al: dict[str, set[str]]) -> tuple[set[str], bool]:
+    if isinstance(node, ast.Name): return ((s - {_UNRES}, _UNRES in s) if (s := al[node.id]) else (set(), False)) if node.id in al else ({node.id}, False)
+    if isinstance(node, ast.Attribute): base, bad = _resolve_ex(node.value, al); return {f"{b}.{node.attr}" for b in base}, bad
+    if isinstance(node, ast.Subscript):
+        base, bad = _resolve_ex(node.value, al)
+        return (({sv}, bad) if (sv := _cstr(node.slice)) else (set(), True)) if any(_is_sm(b) for b in base) else (set(), bad)
+    if isinstance(node, ast.NamedExpr): return _resolve_ex(node.value, al)
+    if isinstance(node, ast.Call):
+        f_res, f_bad = _resolve_ex(node.func, al); no_kw = not node.keywords and not any(isinstance(a, ast.Starred) for a in node.args)
+        if f_res & {"getattr", "builtins.getattr"}:
+            if not no_kw or len(node.args) < 2: return set(), True
+            obj_res, obj_bad = _resolve_ex(node.args[0], al)
+            if len(node.args) == 2 and (sv := _cstr(node.args[1])): return {f"{b}.{sv}" for b in obj_res}, obj_bad
+            return set(), obj_bad or any(not b.startswith("__arg_") for b in obj_res)
+        if any(f == "sys.modules.get" or f.endswith(".sys.modules.get") for f in f_res):
+            return ({sv}, f_bad) if no_kw and node.args and (sv := _cstr(node.args[0])) else (set(), True)
+        if f_res & {"importlib.import_module", "__import__", "builtins.__import__"}:
+            return ({sv}, f_bad) if no_kw and len(node.args) == 1 and (sv := _cstr(node.args[0])) else (set(), True)
+        return set(), f_bad
+    return set(), False
+_resolve_all = lambda node, al: _resolve_ex(node, al)[0]
+_resolve_al_val = lambda node, al: (lambda r, b: r | ({_UNRES} if b else set()))(*_resolve_ex(node, al))
 _cp_al = lambda al: {k: set(v) for k, v in al.items()}
 _bind_al = lambda al, tgt: [al.__setitem__(n.id, set()) for n in (ast.walk(tgt) if tgt is not None else ()) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)]
 _merge_al = lambda dst, brs: [dst.__setitem__(k, set().union(*(b.get(k, set()) for b in brs))) for k in set().union(dst.keys(), *(b.keys() for b in brs))]
 _fn_hdr_exprs = lambda fn: [*fn.decorator_list, *fn.args.defaults, *(d for d in fn.args.kw_defaults if d), *(a.annotation for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs, fn.args.vararg, fn.args.kwarg) if a and a.annotation), *([fn.returns] if fn.returns else ())]
 def _bind_fn_params(fn: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda, dst: dict[str, set[str]], src: dict[str, set[str]], arg_fn=None) -> None:
     pos = [*fn.args.posonlyargs, *fn.args.args]; defs = [None] * (len(pos) - len(fn.args.defaults)) + list(fn.args.defaults)
-    [dst.__setitem__(a.arg, _resolve_all(d, src) if d is not None else (arg_fn(a.arg) if arg_fn else set())) for a, d in [*zip(pos, defs), *zip(fn.args.kwonlyargs, fn.args.kw_defaults), (fn.args.vararg, None), (fn.args.kwarg, None)] if a is not None]
+    [dst.__setitem__(a.arg, _resolve_al_val(d, src) if d is not None else (arg_fn(a.arg) if arg_fn else set())) for a, d in [*zip(pos, defs), *zip(fn.args.kwonlyargs, fn.args.kw_defaults), (fn.args.vararg, None), (fn.args.kwarg, None)] if a is not None]
 def _walk_expr_al(expr: ast.AST, al: dict[str, set[str]], visit, arg_fn=None) -> bool:
     if visit(expr, al): return True
     if isinstance(expr, ast.Lambda):
@@ -382,7 +432,7 @@ def _walk_expr_al(expr: ast.AST, al: dict[str, set[str]], visit, arg_fn=None) ->
         return any(_walk_expr_al(getattr(expr, a), ca, visit, arg_fn) for a in ("elt", "key", "value") if hasattr(expr, a))
     if isinstance(expr, ast.NamedExpr):
         if _walk_expr_al(expr.value, al, visit, arg_fn): return True
-        al[expr.target.id] = _resolve_all(expr.value, al); return False
+        al[expr.target.id] = _resolve_al_val(expr.value, al); return False
     return any(_walk_expr_al(ch, al, visit, arg_fn) for ch in ast.iter_child_nodes(expr))
 def _walk_stmts_al(stmts: list[ast.stmt], al: dict[str, set[str]], visit_expr, visit_stmt=None, arg_fn=None) -> bool:
     for s in stmts:
@@ -392,7 +442,9 @@ def _walk_stmts_al(stmts: list[ast.stmt], al: dict[str, set[str]], visit_expr, v
         elif isinstance(s, (ast.Assign, ast.AnnAssign)):
             tgts = s.targets if isinstance(s, ast.Assign) else (s.target,)
             if (isinstance(s, ast.AnnAssign) and _walk_expr_al(s.annotation, al, visit_expr, arg_fn)) or (s.value is not None and _walk_expr_al(s.value, al, visit_expr, arg_fn)) or any(_walk_expr_al(t, al, visit_expr, arg_fn) for t in tgts): return True
-            [al.__setitem__(t.id, _resolve_all(s.value, al)) if isinstance(t, ast.Name) and s.value is not None else _bind_al(al, t) for t in tgts]
+            [al.__setitem__(t.id, _resolve_al_val(s.value, al)) if isinstance(t, ast.Name) and s.value is not None else _bind_al(al, t) for t in tgts]
+        elif isinstance(s, ast.AugAssign):
+            if _walk_expr_al(s.value, al, visit_expr, arg_fn) or _walk_expr_al(s.target, al, visit_expr, arg_fn): return True
         elif isinstance(s, (*_FN, ast.ClassDef)):
             hdr = _fn_hdr_exprs(s) if isinstance(s, _FN) else (*s.decorator_list, *s.bases, *(k.value for k in s.keywords)); sa = _cp_al(al)
             if isinstance(s, _FN): _bind_fn_params(s, sa, al, arg_fn)
@@ -444,7 +496,7 @@ def _mod_may_aliases(tree: ast.Module) -> dict[str, set[str]]:
     def add_st(s: ast.stmt) -> None:
         if isinstance(s, ast.Import): [al.setdefault(a.asname or a.name.split(".", 1)[0], set()).add(a.name if a.asname else a.name.split(".", 1)[0]) for a in s.names]
         elif isinstance(s, ast.ImportFrom) and s.module and s.level == 0: [al.setdefault(a.asname or a.name, set()).add(f"{s.module}.{a.name}") for a in s.names if a.name != "*"]
-        elif isinstance(s, (ast.Assign, ast.AnnAssign)) and s.value is not None: [al.setdefault(t.id, set()).update(_resolve_all(s.value, al)) for t in (s.targets if isinstance(s, ast.Assign) else (s.target,)) if isinstance(t, ast.Name)]
+        elif isinstance(s, (ast.Assign, ast.AnnAssign)) and s.value is not None: [al.setdefault(t.id, set()).update(_resolve_al_val(s.value, al)) for t in (s.targets if isinstance(s, ast.Assign) else (s.target,)) if isinstance(t, ast.Name)]
         elif not isinstance(s, (*_FN, ast.ClassDef)): [add_st(ch) for ch in _sub_stmts(s)]
     [add_st(st) for st in tree.body]; return al
 _init_al = lambda mod_a: {b: {b} for b in _BUILTIN_UNSAFE} | {k: (set(v) if isinstance(v, (set, frozenset)) else ({v} if v else set())) for k, v in mod_a.items()}
