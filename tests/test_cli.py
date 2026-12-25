@@ -279,3 +279,37 @@ def test_cli_skips_oversized_generated_files_but_keeps_nongen_and_pinned(tmp_pat
     _git(tmp_path, "add", "src/huge.ts"); _git(tmp_path, "commit", "-m", "huge ts"); ts_head = _git(tmp_path, "rev-parse", "HEAD")
     assert main(["--repo-dir", str(tmp_path), "--base", gen_head, "--head", ts_head, "--format", "json"]) == 1
     assert any("src/huge.ts" in e and "oversized" in e for e in json.loads(capsys.readouterr().out)["errors"])
+
+def test_preset_standard_vs_strict_and_anti_bypass(tmp_path: Path, capsys) -> None:
+    # Clean replacement refactor (Python, cross-file): standard warns (exit 0), strict errors (exit 1).
+    py_old_a = "def test_old():\n    assert add(1, 2) == 3\n    assert add(2, 3) == 5\n"
+    py_keep_b = "def test_keep():\n    assert add(0, 0) == 0\n"
+    py_new_b = py_keep_b + "def test_replacement():\n    assert add(10, 20) == 30\n    assert add(5, 6) == 11\n"
+    base, head = _repo_commit_diff(tmp_path / "py_rep", {"tests/test_a.py": py_old_a, "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": py_new_b})
+    assert main(["--repo-dir", str(tmp_path / "py_rep"), "--base", base, "--head", head, "--format", "json"]) == 0
+    std_out = json.loads(capsys.readouterr().out)
+    assert any(f["rule_id"] == RuleId.ASSERTION_DELETED.value and f["severity"] == "warning" for f in std_out["findings"])
+    assert not any(f["severity"] == "error" for f in std_out["findings"])
+    assert main(["--repo-dir", str(tmp_path / "py_rep"), "--base", base, "--head", head, "--preset", "strict", "--format", "json"]) == 1
+    str_out = json.loads(capsys.readouterr().out)
+    assert any(f["rule_id"] == RuleId.ASSERTION_DELETED.value and f["severity"] == "error" for f in str_out["findings"])
+    # Clean replacement refactor (TS, same-file): standard warns, strict errors.
+    ts_old = "test('old', () => {\n  expect(add(1, 2)).toBe(3);\n  expect(add(2, 3)).toBe(5);\n});\n"
+    ts_new = "test('replacement', () => {\n  expect(add(10, 20)).toBe(30);\n  expect(add(5, 6)).toBe(11);\n});\n"
+    r_ts_std = _scan_commit(tmp_path / "ts_rep", {"tests/a.test.ts": ts_old}, {"tests/a.test.ts": ts_new})
+    assert not r_ts_std.has_errors and any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity.value == "warning" for f in r_ts_std.findings)
+    tb, th = _repo_commit_diff(tmp_path / "ts_str", {"tests/a.test.ts": ts_old}, {"tests/a.test.ts": ts_new})
+    tdiff = _git(tmp_path / "ts_str", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", tb, th, "--")
+    r_ts_str = run_scan(tdiff, base_ref=tb, head_ref=th, repo_dir=tmp_path / "ts_str", preset="strict")
+    assert r_ts_str.has_errors and _del_errors(r_ts_str)
+    # Anti-bypass controls under standard preset: all stay ERROR.
+    assert _del_errors(_scan_commit(tmp_path / "py_zero", {"tests/test_a.py": py_old_a}, {"tests/test_a.py": None}))
+    py_three = "def test_old():\n    assert add(1, 2) == 3\n    assert add(2, 3) == 5\n    assert add(3, 4) == 7\n"
+    py_one = "def test_small():\n    assert add(10, 20) == 30\n"
+    assert _del_errors(_scan_commit(tmp_path / "py_netloss", {"tests/test_a.py": py_three}, {"tests/test_a.py": py_one}))
+    r_mock = _scan_commit(tmp_path / "py_mockrep", {"tests/test_a.py": py_old_a}, {"tests/test_a.py": "def test_m(m):\n    m.assert_called_once()\n    m.assert_called()\n"})
+    assert _del_errors(r_mock) and any(f.rule_id == RuleId.MOCK_ONLY_THEATER and f.severity.value == "error" for f in r_mock.findings)
+    assert _del_errors(_scan_commit(tmp_path / "py_hollow", {"tests/test_a.py": py_old_a}, {"tests/test_a.py": "def test_h():\n    assert True\n    assert 1 == 1\n"}))
+    assert _del_errors(_scan_commit(tmp_path / "py_skip", {"tests/test_a.py": py_old_a}, {"tests/test_a.py": "import pytest\n@pytest.mark.skip(reason='later')\ndef test_s():\n    assert add(10, 20) == 30\n    assert add(5, 6) == 11\n"}))
+    assert _del_errors(_scan_commit(tmp_path / "py_skipif", {"tests/test_a.py": py_old_a}, {"tests/test_a.py": "import pytest, sys\n@pytest.mark.skipif(sys.platform == 'win32', reason='win')\ndef test_si():\n    assert add(10, 20) == 30\n    assert add(5, 6) == 11\n"}))
+    with pytest.raises(ValueError, match="invalid preset"): run_scan("", preset="relaxed")

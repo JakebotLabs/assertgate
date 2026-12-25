@@ -31,6 +31,7 @@ jobs:
 | `policy-file` | `""` | Path to a local holdout policy JSON file. |
 | `replay-base-tests` | `""` | Command to replay untouched base-branch tests against PR head `src/`. |
 | `format` | `check` | Stdout format: `check`, `json`, `sarif`, or `markdown`. |
+| `preset` | `standard` | Rule preset (`standard` or `strict`). `standard` demotes `deleted test` findings to `warning` when replaced by at least as many clean, unskipped assertions in the same language; `strict` always fails on `deleted test`. `mock_only_theater` remains `error` in both presets. |
 | `fail-on` | `error` | Minimum severity that returns exit code `1`: `error`, `warning`, `info`, or `none`. |
 | `cloud-url` | `""` | Optional AssertGate Cloud API base URL (reads `ASSERTGATE_API_KEY`). |
 | `repo` / `pr-number` | event values | Repository slug and PR number for optional cloud policy/receipt calls. |
@@ -56,6 +57,9 @@ Common invocations:
 ```bash
 # Scan a saved unified diff in markdown format without failing CI
 assertgate --diff-file pr.diff --format markdown --fail-on none
+
+# Require strict blocking on every deleted test, even when replaced
+assertgate --base origin/main --head HEAD --preset strict
 
 # Emit SARIF 2.1.0 for code scanning uploads
 assertgate --base origin/main --head HEAD --format sarif > assertgate.sarif
@@ -101,6 +105,8 @@ it("invokes callback", () => {
 ```
 
 Both `theater: allow` and `assertgate: allow` are recognized (case-insensitive). Empty or placeholder markers without a real reason are flagged as `unreasoned_allow`.
+
+`mock_only_theater` stays `error` in both `standard` and `strict` presets because coding-agent PRs frequently substitute mock call assertions for real behavior checks. For legacy callback or spy contract tests that legitimately only verify invocation, annotate the test with a reasoned `assertgate: allow` or `theater: allow` marker as shown above.
 
 ## Optional Local Features
 

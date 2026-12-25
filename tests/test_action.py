@@ -284,3 +284,20 @@ def test_action_shallow_pr_and_push_fetch(tmp_path: Path) -> None:
     assert proc.returncode == 0 and outs["status"] == "pass" and outs["findings_count"] == "0" and _has_obj(push_new, c2)
     proc, outs, md = _run_action_step(tmp_path / "run_missing", {"INPUT_REPO_DIR": str(push_new), "EVENT_BEFORE_SHA": "f" * 40})
     assert proc.returncode == 1 and outs["status"] == "fail" and "fetch-depth: 0" in proc.stderr and "Scan failed before producing a report" in md
+def test_action_preset_input_and_validation(tmp_path: Path) -> None:
+    src = ACTION_YML.read_text("utf-8")
+    assert "preset:" in src and 'default: "standard"' in src
+    old_t = "from src.calc import add\n\ndef test_old() -> None:\n    assert add(1, 2) == 3\n    assert add(2, 3) == 5\n"
+    new_t = "from src.calc import add\n\ndef test_new() -> None:\n    assert add(10, 20) == 30\n    assert add(5, 6) == 11\n"
+    repo = tmp_path / "prepo"; (repo / "src").mkdir(parents=True); (repo / "tests").mkdir()
+    (repo / "src" / "calc.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", "utf-8")
+    (repo / "tests" / "test_calc.py").write_text(old_t, "utf-8")
+    _git(repo, "init", "-b", "main"); _git(repo, "add", "."); _git(repo, "commit", "-m", "base"); base = _git(repo, "rev-parse", "HEAD")
+    (repo / "tests" / "test_calc.py").write_text(new_t, "utf-8")
+    _git(repo, "add", "."); _git(repo, "commit", "-m", "head"); head = _git(repo, "rev-parse", "HEAD")
+    proc_std, outs_std, _ = _run_action_step(tmp_path / "p_std", {"INPUT_REPO_DIR": str(repo), "EVENT_BASE_SHA": base, "EVENT_HEAD_SHA": head})
+    assert proc_std.returncode == 0 and outs_std["status"] == "warn"
+    proc_str, outs_str, _ = _run_action_step(tmp_path / "p_str", {"INPUT_REPO_DIR": str(repo), "EVENT_BASE_SHA": base, "EVENT_HEAD_SHA": head, "INPUT_PRESET": "strict"})
+    assert proc_str.returncode == 1 and outs_str["status"] == "fail"
+    proc_bad, outs_bad, md_bad = _run_action_step(tmp_path / "p_bad", {"INPUT_REPO_DIR": str(repo), "EVENT_BASE_SHA": base, "EVENT_HEAD_SHA": head, "INPUT_PRESET": "bogus"})
+    assert proc_bad.returncode == 1 and outs_bad["status"] == "fail" and "invalid preset input" in md_bad
