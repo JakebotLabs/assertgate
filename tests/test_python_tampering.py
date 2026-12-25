@@ -490,3 +490,27 @@ def test_param_skipif_guarded_runtime_skip_and_and_conjuncts() -> None:
         assert [(r, s) for r, s, _ in by_sym[warn_sym]] == [(RuleId.SKIP_ADDED, Severity.WARNING)], (warn_sym, by_sym.get(warn_sym))
     for err_sym in ("test_const_rt", "test_taut_rt", "test_blank_rt", "test_no_reason_rt", "test_xfail_rt", "test_else_rt", "test_param_const", "test_param_noreason", "test_param_mixed"):
         assert [(r, s) for r, s, _ in by_sym[err_sym]] == [(RuleId.SKIP_ADDED, Severity.ERROR)], (err_sym, by_sym.get(err_sym))
+
+def test_tuple_eq_pairs_and_anti_padding() -> None:
+    from assertgate.models import Severity
+    old = (
+        "def test_compact(s):\n    assert s['a'] == 'buy'\n    assert s['b'] is None\n"
+        "def test_drop(s):\n    assert (s['a'], s['b']) == ('buy', None)\n"
+        "def test_taut_pad(s):\n    assert (s['a'], s['b']) == ('buy', None)\n"
+        "def test_dup_pad(s):\n    assert (s['a'], s['b']) == ('buy', None)\n"
+        "def test_cross_dup(a, b):\n    assert a == 1\n    assert b == 2\n    assert a == 3\n"
+    )
+    new = (
+        "def test_compact(s):\n    assert (s['a'], s['b']) == ('buy', None)\n"
+        "def test_drop(s):\n    assert s['a'] == 'buy'\n"
+        "def test_taut_pad(s):\n    assert (s['a'], 1) == ('buy', 1)\n"
+        "def test_dup_pad(s):\n    assert (s['a'], s['a']) == ('buy', 'buy')\n"
+        "def test_cross_dup(a, b):\n    assert a == 1 and (a, b) == (1, 2)\n"
+    )
+    by_sym: dict[str, list[tuple[RuleId, Severity, str]]] = {}
+    for f in scan_python_tampering("tests/test_tup.py", old, new):
+        by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity, f.message))
+    assert not any(s == Severity.ERROR for _, s, _ in by_sym.get("test_compact", []))
+    for sym, want in (("test_drop", "2 -> 1"), ("test_taut_pad", "2 -> 1"), ("test_dup_pad", "2 -> 1"), ("test_cross_dup", "3 -> 2")):
+        errs = [(r, s, m) for r, s, m in by_sym[sym] if s == Severity.ERROR]
+        assert errs and errs[0][0] == RuleId.ASSERTION_DELETED and f"assertions reduced: {want}" in errs[0][2], (sym, by_sym[sym])
