@@ -364,3 +364,55 @@ def test_for_of_parameterization_and_recall_controls() -> None:
         "it('case 1', () => { expect(fn(1)).toBe(1); });\n",
         "for (const x of [1, 2]) { it(`case ${x}`, () => { expect(fn(x)).toBe(99); }); }\n",
     ) == {(RuleId.ASSERTION_WEAKENED, "`case ` { x } ``")}
+
+
+def test_for_of_numeric_js_tostring_semantics() -> None:
+    scan = lambda old, new: _pairs(scan_ts_tampering("tests/num.spec.ts", old, new))
+    for old_lit, arr_lit in [
+        ("1", "1.0"),
+        ("1000", "1e3"),
+        ("1e-7", "1e-7"),
+        ("0.000001", "1e-6"),
+        ("100000000000000000000", "1e20"),
+        ("1e+21", "1e21"),
+        ("16", "0x10"),
+        ("1000", "1_000"),
+    ]:
+        assert scan(
+            f"it('case {old_lit}', () => {{ expect(fn({old_lit})).toBe({old_lit}); }});\n",
+            f"for (const x of [{arr_lit}]) {{ it(`case ${{x}}`, () => {{ expect(fn(x)).toBe(x); }}); }}\n",
+        ) == set()
+    # Negative zero, negative float, bigint, and ternary numeric equivalence
+    assert scan(
+        "it('case 0', () => { expect(fn(a)).toBe(1); });\n",
+        "for (const x of [-0]) { it(`case ${x}`, () => { expect(fn(a)).toBe(1); }); }\n",
+    ) == set()
+    assert scan(
+        "it('case -1', () => { expect(fn(a)).toBe(-1); });\n",
+        "for (const x of [-1.0]) { it(`case ${x}`, () => { expect(fn(a)).toBe(x); }); }\n",
+    ) == set()
+    assert scan(
+        "it('case 1', () => { expect(fn(1n)).toBe(1n); });\n",
+        "for (const x of [1n]) { it(`case ${x}`, () => { expect(fn(x)).toBe(x); }); }\n",
+    ) == set()
+    assert scan(
+        "it('case 1', () => { expect(fn(1)).toBe(1); });\nit('case 1 two', () => { expect(fn(2)).toBe(2); });\n",
+        "for (const v of [1.0, 2]) { it(`case 1${v === 1 ? '' : ' two'}`, () => { expect(fn(v)).toBe(v); }); }\n",
+    ) == set()
+    # Negative controls: Python-style strings do not match Node rendering; body tampering still caught
+    assert scan(
+        "it('case 1.0', () => { expect(fn(1)).toBe(1); });\n",
+        "for (const x of [1.0]) { it(`case ${x}`, () => { expect(fn(x)).toBe(x); }); }\n",
+    ) == {(RuleId.ASSERTION_DELETED, "case 1.0")}
+    assert scan(
+        "it('case 1e-07', () => { expect(fn(1e-7)).toBe(1e-7); });\n",
+        "for (const x of [1e-7]) { it(`case ${x}`, () => { expect(fn(x)).toBe(x); }); }\n",
+    ) == {(RuleId.ASSERTION_DELETED, "case 1e-07")}
+    assert scan(
+        "it('case 1', () => { expect(fn(1)).toBe(1); });\n",
+        "for (const x of [1.0]) { it(`case ${x}`, () => { expect(fn(x)).toBe(2.0); }); }\n",
+    ) == {(RuleId.ASSERTION_WEAKENED, "`case ` { x } ``")}
+    assert scan(
+        "it('case 1', () => { expect(fn(1)).toBe(1); });\n",
+        "for (const x of [1.0]) { it(`case ${x}`, () => { expect(fn(99)).toBe(x); }); }\n",
+    ) == {(RuleId.ASSERTION_DELETED, "`case ` { x } ``")}

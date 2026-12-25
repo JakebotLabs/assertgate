@@ -1,8 +1,9 @@
 """Deterministic TS/JS/JSX/TSX rules for test tampering and process.exit(0)."""
 from __future__ import annotations
 from collections import Counter
+import math
 from assertgate.models import Finding, RuleId, Severity
-from assertgate.rules.ts_js_ast import _ASSERT_EQ, _CALL_MODS, _DECL_PREV, _EQ_MATCHERS, _MOCK_MATCHERS, _SINON_CALLS, _SUITE_MODS, _SUITE_ROOTS, _TEST_MODS, _TEST_ROOTS, _arg_bounds, _extract_cb, _is_allowed, _is_bare, _is_hollow_eq, _is_hollow_expect, _is_truthy, _lit_val, _skip_tpl, _step, _unwrap
+from assertgate.rules.ts_js_ast import _ASSERT_EQ, _CALL_MODS, _DECL_PREV, _EQ_MATCHERS, _MOCK_MATCHERS, _SINON_CALLS, _SUITE_MODS, _SUITE_ROOTS, _TEST_MODS, _TEST_ROOTS, _arg_bounds, _extract_cb, _is_allowed, _is_bare, _is_hollow_eq, _is_hollow_expect, _is_truthy, _lit_val, _parse_num, _skip_tpl, _step, _unwrap
 from assertgate.rules.ts_js_lexer import Tok, is_ts_path, match_delims, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str
 _SKIP_TEST_A, _SKIP_SUITE_A, _SKIP_MODS, _OPT_KEYS = frozenset({"xit", "xtest", "fit", "ftest"}), frozenset({"xdescribe", "xsuite", "fdescribe", "fsuite"}), frozenset({"skip", "only", "fixme", "todo"}), frozenset({"skip", "only", "todo"})
 _STRONG_M = frozenset({"toBe", "toEqual", "toStrictEqual", "toMatchObject", "toHaveLength", "toHaveProperty", "toHaveText", "toHaveValue", "toBeNull", "toBeUndefined", "toBeNaN", "toBeEmpty", "toMatchSnapshot", "toMatchInlineSnapshot"})
@@ -24,7 +25,27 @@ _Sig, _ExitKey = tuple[str, tuple[str, ...]], tuple[str, tuple[str, ...], str]
 _CondSig = tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
 _ForCtx = tuple[str, tuple[tuple[tuple[str, object], list[Tok]], ...]]
 _ObjMap = dict[str, "str | _ObjMap"]; _ObjMeta = tuple[str, str, str, _ObjMap]
-_tok_sig = lambda expr: f"L:{lv[0]}:{lv[1]!r}" if (lv := _lit_val(t := _unwrap(expr))) is not None else "E:" + " ".join(f"{x.kind}:{x.val}" for x in t)
+def _js_num_str(v: int | float) -> str:
+    try: x = float(v)
+    except OverflowError: return "-Infinity" if v < 0 else "Infinity"
+    if math.isnan(x): return "NaN"
+    if x == 0.0: return "0"
+    if x < 0.0: return "-" + _js_num_str(-x)
+    if math.isinf(x): return "Infinity"
+    s = repr(x)
+    mant, exp_s = s.split("e", 1) if "e" in s else (s, "0")
+    exp = int(exp_s)
+    if "." in mant:
+        ip, fp = mant.split(".", 1); digits = (ip + fp).lstrip("0")
+        n = (len(ip) if ip != "0" else -(len(fp) - len(digits))) + exp
+    else: digits = mant.lstrip("0"); n = len(digits) + exp
+    digits = digits.rstrip("0") or "0"; k = len(digits)
+    if k <= n <= 21: return digits + "0" * (n - k)
+    if 0 < n <= 21: return digits[:n] + "." + digits[n:]
+    if -6 < n <= 0: return "0." + "0" * (-n) + digits
+    return (digits if k == 1 else f"{digits[0]}.{digits[1:]}") + f"e{'+' if n - 1 >= 0 else ''}{n - 1}"
+_norm_tok = lambda x: (f"num:{_js_num_str(nv[1])}" if nv[0] == "num" else f"num:{nv[1]}n") if x.kind == "num" and (nv := _parse_num(x.val)) is not None else f"{x.kind}:{x.val}"
+_tok_sig = lambda expr: (f"L:num:{_js_num_str(lv[1])}" if lv[0] == "num" and isinstance(lv[1], (int, float)) else f"L:{lv[0]}:{lv[1]!r}") if (lv := _lit_val(t := _unwrap(expr))) is not None else "E:" + " ".join(_norm_tok(x) for x in t)
 _pair_sig, _expr_ops = (lambda k, a, b: (k, (a, b) if a <= b else (b, a))), (lambda expr: [_tok_sig(expr)] if _unwrap(expr) else [])
 _label = lambda toks, a, b: (unquote_str(toks[a]) if b - a == 1 else None) or " ".join(toks[k].val for k in range(a, b))[:40]
 def _is_zero_exit(args: list[list[Tok]]) -> bool:
@@ -401,10 +422,15 @@ def _match_obj_superset(ms: _Sig, o_obj: dict[_Sig, list[_ObjMeta]], o_non_obj: 
         if avail_add[cand] > 0 and (idx := next((k for k, (nm, nd, nt, nm_map) in enumerate(metas) if nm == omode and nt == otarget and _deliv_ok(odeliv, nd) and _obj_subset(old_m, nm_map)), -1)) >= 0: metas.pop(idx); return cand
     return None
 def _lit_eq(a: tuple[str, object], b: tuple[str, object]) -> bool:
-    if a[0] in ("num", "negzero") and b[0] in ("num", "negzero"): return a[1] == b[1]
+    if a[0] in ("num", "negzero") and b[0] in ("num", "negzero") and isinstance(a[1], (int, float)) and isinstance(b[1], (int, float)): return _js_num_str(a[1]) == _js_num_str(b[1])
     return a[0] == b[0] and a[1] == b[1]
 def _lit_str(lit: tuple[str, object]) -> str:
-    return "null" if lit[0] == "null" else ("undefined" if lit[0] == "undef" else ("true" if lit == ("bool", True) else ("false" if lit == ("bool", False) else ("0" if lit[0] == "negzero" else str(lit[1])))))
+    if lit[0] == "null": return "null"
+    if lit[0] == "undef": return "undefined"
+    if lit[0] == "bool": return "true" if lit[1] else "false"
+    if lit[0] == "negzero": return "0"
+    if lit[0] == "num" and isinstance(lit[1], (int, float)): return _js_num_str(lit[1])
+    return str(lit[1])
 def _eval_simple_cond(expr: list[Tok], var: str, lit: tuple[str, object]) -> bool | None:
     t = _unwrap(expr)
     if len(t) == 1 and t[0].kind == "id" and t[0].val == var: return _is_truthy(lit)
