@@ -609,3 +609,25 @@ def test_safe_cls_helpers_and_bypasses() -> None:
     assert _safe_cls_helpers(tree, tree.body[3], ma, set()) == {}
     dyn_tree = _parse("class TestDyn:\n    def _h(self):\n        assert ok() == 1\ndef f(o, k, v):\n    setattr(o, k, v)\n", "d.py")
     assert _safe_cls_helpers(dyn_tree, dyn_tree.body[0], ma, set()) == {}
+    for bad_helper in (
+        "import pytest\nclass T:\n    def _h(self):\n        pytest.skip('off')\n        import math as pytest\n        assert ok() == 1\n",
+        "class T:\n    def _h(self):\n        import pytest as p\n        p.skip('off')\n        import math as p\n        assert ok() == 1\n",
+        "import pytest\nclass T:\n    def _h(self):\n        sk = pytest.skip\n        sk('off')\n        assert ok() == 1\n",
+        "import sys\nclass T:\n    def _h(self):\n        ex = sys.exit\n        ex(0)\n        assert ok() == 1\n",
+        "import pytest\nclass T:\n    def _h(self):\n        if False:\n            import math as pytest\n        pytest.skip('off')\n        assert ok() == 1\n",
+    ):
+        assert _safe_cls_helpers(_parse(bad_helper, "bh.py"), _parse(bad_helper, "bh.py").body[-1], ma, set()) == {}, bad_helper
+    for bad_mod in (
+        "class T:\n    def _h(self):\n        assert ok() == 1\n    def test_x(self, monkeypatch):\n        fn = monkeypatch.setattr; fn(T, '_h', lambda s: None)\n",
+        "class T:\n    def _h(self):\n        assert ok() == 1\n    def test_x(self):\n        fn = object.__setattr__; fn(self, '_h', lambda: None)\n",
+        "class T:\n    def _h(self):\n        assert ok() == 1\n    def test_x(self):\n        self.__dict__['_h'] = lambda: None\n",
+        "class T:\n    def _h(self):\n        assert ok() == 1\n    def test_x(self):\n        vars(self)['_h'] = lambda: None\n",
+        "class T:\n    def _h(self):\n        assert ok() == 1\n    def __getattribute__(self, n):\n        return lambda: None\n",
+        "import builtins\nclass T:\n    def _h(self):\n        assert ok() == 1\n    def test_x(self):\n        builtins.exec('pass')\n",
+        "from unittest.mock import patch\nclass T:\n    def _h(self):\n        assert ok() == 1\n    def test_x(self):\n        with patch.object(T, '_h', lambda s: None): self._h()\n",
+        "from unittest.mock import patch\nclass T:\n    def _h(self):\n        assert ok() == 1\n    def test_x(self, tgt):\n        with patch(tgt): self._h()\n",
+        "from unittest.mock import patch\nclass T:\n    def _h(self):\n        assert ok() == 1\n    def test_x(self):\n        p = patch.object; p(T, '_h')\n",
+    ):
+        assert _safe_cls_helpers(_parse(bad_mod, "bm.py"), _parse(bad_mod, "bm.py").body[-1], {"pytest": "pytest", "unittest": "unittest"}, set()) == {}, bad_mod
+    ok_patch = _parse("from unittest.mock import patch\nclass T:\n    def _h(self):\n        assert ok() == 1\n    def test_x(self, client):\n        with patch('other.mod.fn'):\n            client.patch('/items', json={'a': 1}); self._h()\n", "okp.py")
+    assert _safe_cls_helpers(ok_patch, ok_patch.body[1], {}, set()) == {"_h": (1, 1, False)}

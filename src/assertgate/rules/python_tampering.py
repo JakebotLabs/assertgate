@@ -276,30 +276,99 @@ def _safe_cls_param_seqs(tree: ast.Module, cls_node: ast.ClassDef, mod_a: dict[s
     dec_binds = frozenset().union(*(_block_binds(st) for st in cls_node.body))
     fns = [(i, st) for i, st in enumerate(cls_node.body) if isinstance(st, _FN) and st.name.startswith("test_")]
     return _finalize_param_seqs(cls_node, cands, store_cnt, blocked, _allowed_param_loads(fns, cands, mod_a, dec_binds), mod_a)
-_CLS_SAFE_DECS = frozenset({"staticmethod", "classmethod"})
-_UNSAFE_HELPER_NAMES = frozenset({"skip", "xfail", "SkipTest", "exit", "quit", "_exit"})
-_UNSAFE_HELPER_CALLS = _SKIP_CALLS | _EXIT_ZERO_CALLS | {"eval", "exec", "globals", "locals", "pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail", "unittest.skip", "unittest.skipIf", "unittest.skipUnless", "unittest.expectedFailure", "unittest.SkipTest", "SkipTest", "skipTest"}
-_ATTR_MUT_CALLS = frozenset({"setattr", "delattr", "__setattr__", "__delattr__"})
-def _has_unsafe_node(root: ast.AST, mod_a: dict[str, str], *, reject_exit: bool = False) -> bool:
-    al = dict(mod_a)
-    for n in ast.walk(root):
-        if not reject_exit and isinstance(n, (ast.Yield, ast.YieldFrom)): return True
-        if isinstance(n, ast.ImportFrom):
-            if any(a.name == "*" for a in n.names): return True
-            if n.module and n.level == 0:
-                for a in n.names:
-                    qual = f"{n.module}.{a.name}"
-                    if qual in _UNSAFE_HELPER_CALLS or a.name in _UNSAFE_HELPER_NAMES: return True
-                    al[a.asname or a.name] = qual
-        elif isinstance(n, ast.Import):
-            for a in n.names: al[a.asname or a.name.split(".", 1)[0]] = a.name if a.asname else a.name.split(".", 1)[0]
-    for n in ast.walk(root):
-        if (reject_exit and isinstance(n, (ast.Return, ast.Raise))) or _is_dyn_ns(n) or _skip_hits(n, al) > 0: return True
-        if isinstance(n, ast.Call) and (_resolve(n.func, al) in _UNSAFE_HELPER_CALLS or ((ch := _chain(n.func)) and ch.rsplit(".", 1)[-1] in ("skipTest", "SkipTest", "eval", "exec"))): return True
-        if not reject_exit and isinstance(n, ast.Raise) and n.exc is not None:
-            exc_n = n.exc.func if isinstance(n.exc, ast.Call) else n.exc
-            if _resolve(exc_n, al) in ("unittest.SkipTest", "SkipTest") or ((ch := _chain(exc_n)) and ch.rsplit(".", 1)[-1] == "SkipTest"): return True
+_CLS_SAFE_DECS, _ATTR_MUT_CALLS, _DYN_NS_NAMES = frozenset({"staticmethod", "classmethod"}), frozenset({"setattr", "delattr", "__setattr__", "__delattr__"}), frozenset({"eval", "exec", "globals", "locals", "vars"})
+_UNSAFE_HELPER_NAMES = frozenset({"skip", "xfail", "SkipTest", "exit", "quit", "_exit", "eval", "exec", "globals", "locals"})
+_UNSAFE_HELPER_LEAVES = frozenset({"skipTest", "SkipTest", "eval", "exec", "globals", "locals"})
+_UNSAFE_HELPER_CALLS = _SKIP_CALLS | _EXIT_ZERO_CALLS | {"eval", "exec", "globals", "locals", "builtins.eval", "builtins.exec", "builtins.globals", "builtins.locals", "pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail", "unittest.skip", "unittest.skipIf", "unittest.skipUnless", "unittest.expectedFailure", "unittest.SkipTest", "SkipTest", "skipTest"}
+_OVERRIDE_DUNDERS, _PATCH_CALLS = frozenset({"__dict__", "__getattribute__", "__getattr__", "__setattr__", "__delattr__"}), frozenset({"unittest.mock.patch", "unittest.mock.patch.object", "mock.patch", "mock.patch.object"})
+_PATCH_ALL_CALLS, _BUILTIN_UNSAFE = _PATCH_CALLS | {"unittest.mock.patch.multiple", "mock.patch.multiple"}, ("exit", "quit", "eval", "exec", "globals", "locals", "SkipTest")
+_resolve_all = lambda node, al: (set() if (ch := _chain(node)) is None else (lambda h, *r: {".".join([m, *r]) for m in (al[h] if h in al else {h})})(*ch.split(".")))
+_cp_al = lambda al: {k: set(v) for k, v in al.items()}
+_bind_al = lambda al, tgt: [al.__setitem__(n.id, set()) for n in (ast.walk(tgt) if tgt is not None else ()) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)]
+_merge_al = lambda dst, brs: [dst.__setitem__(k, set().union(*(b.get(k, set()) for b in brs))) for k in set().union(dst.keys(), *(b.keys() for b in brs))]
+_fn_hdr_exprs = lambda fn: [*fn.decorator_list, *fn.args.defaults, *(d for d in fn.args.kw_defaults if d), *(a.annotation for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs, fn.args.vararg, fn.args.kwarg) if a and a.annotation), *([fn.returns] if fn.returns else ())]
+def _walk_expr_al(expr: ast.AST, al: dict[str, set[str]], visit) -> bool:
+    if visit(expr, al): return True
+    if isinstance(expr, ast.Lambda):
+        la = _cp_al(al); [la.__setitem__(a, set()) for a in _fn_args(expr)]
+        return any(_walk_expr_al(d, al, visit) for d in (*expr.args.defaults, *(x for x in expr.args.kw_defaults if x))) or _walk_expr_al(expr.body, la, visit)
+    if isinstance(expr, _COMPS):
+        ca = _cp_al(al)
+        for g in expr.generators:
+            if _walk_expr_al(g.iter, ca, visit): return True
+            _bind_al(ca, g.target)
+            if any(_walk_expr_al(fl, ca, visit) for fl in g.ifs): return True
+        return any(_walk_expr_al(getattr(expr, a), ca, visit) for a in ("elt", "key", "value") if hasattr(expr, a))
+    if isinstance(expr, ast.NamedExpr):
+        if _walk_expr_al(expr.value, al, visit): return True
+        al[expr.target.id] = _resolve_all(expr.value, al); return False
+    return any(_walk_expr_al(ch, al, visit) for ch in ast.iter_child_nodes(expr))
+def _walk_stmts_al(stmts: list[ast.stmt], al: dict[str, set[str]], visit_expr, visit_stmt=None) -> bool:
+    for s in stmts:
+        if visit_stmt is not None and visit_stmt(s, al): return True
+        if isinstance(s, ast.Import): [al.__setitem__(a.asname or a.name.split(".", 1)[0], {a.name if a.asname else a.name.split(".", 1)[0]}) for a in s.names]
+        elif isinstance(s, ast.ImportFrom): [al.__setitem__(a.asname or a.name, {f"{s.module}.{a.name}"} if (s.module and s.level == 0) else set()) for a in s.names if a.name != "*"]
+        elif isinstance(s, (ast.Assign, ast.AnnAssign)):
+            tgts = s.targets if isinstance(s, ast.Assign) else (s.target,)
+            if (isinstance(s, ast.AnnAssign) and _walk_expr_al(s.annotation, al, visit_expr)) or (s.value is not None and _walk_expr_al(s.value, al, visit_expr)) or any(_walk_expr_al(t, al, visit_expr) for t in tgts): return True
+            [al.__setitem__(t.id, _resolve_all(s.value, al)) if isinstance(t, ast.Name) and s.value is not None else _bind_al(al, t) for t in tgts]
+        elif isinstance(s, (*_FN, ast.ClassDef)):
+            hdr = _fn_hdr_exprs(s) if isinstance(s, _FN) else (*s.decorator_list, *s.bases, *(k.value for k in s.keywords))
+            sa = _cp_al(al); [sa.__setitem__(a, set()) for a in (_fn_args(s) if isinstance(s, _FN) else ())]
+            if any(_walk_expr_al(ex, al, visit_expr) for ex in hdr) or _walk_stmts_al(s.body, sa, visit_expr, visit_stmt): return True
+            al[s.name] = set()
+        elif isinstance(s, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+            if _walk_expr_al(s.iter if isinstance(s, (ast.For, ast.AsyncFor)) else s.test, al, visit_expr): return True
+            ba = _cp_al(al)
+            if isinstance(s, (ast.For, ast.AsyncFor)) and (_walk_expr_al(s.target, ba, visit_expr) or (_bind_al(ba, s.target) and False)): return True
+            if _walk_stmts_al(s.body, ba, visit_expr, visit_stmt): return True
+            brs = [ba] if (isinstance(s, ast.If) and s.orelse) else [al, ba]
+            if s.orelse:
+                ea = _cp_al(al)
+                if _walk_stmts_al(s.orelse, ea, visit_expr, visit_stmt): return True
+                brs.append(ea)
+            _merge_al(al, brs)
+        elif isinstance(s, (ast.With, ast.AsyncWith)):
+            for it in s.items:
+                if _walk_expr_al(it.context_expr, al, visit_expr) or (it.optional_vars is not None and _walk_expr_al(it.optional_vars, al, visit_expr)): return True
+                _bind_al(al, it.optional_vars)
+            if _walk_stmts_al(s.body, al, visit_expr, visit_stmt): return True
+        elif isinstance(s, (ast.Try, ast.TryStar)):
+            ba = _cp_al(al); brs = [ba]
+            if _walk_stmts_al(s.body, ba, visit_expr, visit_stmt): return True
+            for h in s.handlers:
+                if h.type is not None and (_walk_expr_al(h.type, al, visit_expr) or _walk_expr_al(h.type, ba, visit_expr)): return True
+                ha = {k: set().union(al.get(k, set()), ba.get(k, set())) for k in al.keys() | ba.keys()}
+                if h.name: ha[h.name] = set()
+                if _walk_stmts_al(h.body, ha, visit_expr, visit_stmt): return True
+                brs.append(ha)
+            if s.orelse:
+                oa = _cp_al(ba)
+                if _walk_stmts_al(s.orelse, oa, visit_expr, visit_stmt): return True
+                brs.append(oa)
+            _merge_al(al, brs)
+            if s.finalbody and _walk_stmts_al(s.finalbody, al, visit_expr, visit_stmt): return True
+        elif isinstance(s, ast.Match):
+            if _walk_expr_al(s.subject, al, visit_expr): return True
+            brs = [al]
+            for mc in s.cases:
+                ca = _cp_al(al); [ca.__setitem__(nm, set()) for pn in ast.walk(mc.pattern) if (nm := (getattr(pn, "name", None) if isinstance(pn, (ast.MatchAs, ast.MatchStar)) else (pn.rest if isinstance(pn, ast.MatchMapping) else None)))]
+                if (mc.guard is not None and _walk_expr_al(mc.guard, ca, visit_expr)) or _walk_stmts_al(mc.body, ca, visit_expr, visit_stmt): return True
+                brs.append(ca)
+            _merge_al(al, brs)
+        elif isinstance(s, ast.Delete):
+            if any(_walk_expr_al(t, al, visit_expr) for t in s.targets): return True
+            [al.__setitem__(t.id, set()) for t in s.targets if isinstance(t, ast.Name)]
+        elif any(_walk_expr_al(ch, al, visit_expr) for ch in ast.iter_child_nodes(s)): return True
     return False
+def _has_unsafe_node(root: ast.AST, mod_a: dict[str, str], *, reject_exit: bool = False) -> bool:
+    al: dict[str, set[str]] = {b: {b} for b in _BUILTIN_UNSAFE} | {k: ({v} if v else set()) for k, v in mod_a.items()}
+    visit_stmt = lambda s, _: (reject_exit and isinstance(s, (ast.Return, ast.Raise))) or (isinstance(s, ast.ImportFrom) and (any(a.name == "*" for a in s.names) or any((f"{s.module}.{a.name}" if (s.module and s.level == 0) else "") in _UNSAFE_HELPER_CALLS or a.name in _UNSAFE_HELPER_NAMES for a in s.names)))
+    visit_expr = lambda n, cur_al: (not reject_exit and isinstance(n, (ast.Yield, ast.YieldFrom))) or (isinstance(n, (ast.Name, ast.Attribute)) and isinstance(n.ctx, ast.Load) and ((n.id if isinstance(n, ast.Name) else n.attr) in _UNSAFE_HELPER_LEAVES or bool(_resolve_all(n, cur_al) & _UNSAFE_HELPER_CALLS)))
+    if isinstance(root, _FN):
+        if any(_walk_expr_al(ex, al, visit_expr) for ex in _fn_hdr_exprs(root)): return True
+        [al.__setitem__(a, set()) for a in _fn_args(root)]; return _walk_stmts_al(root.body, al, visit_expr, visit_stmt)
+    return _walk_stmts_al([root], al, visit_expr, visit_stmt) if isinstance(root, ast.stmt) else _walk_expr_al(root, al, visit_expr)
 def _count_assert_conjuncts(test: ast.expr) -> tuple[int, int] | None:
     if _bool_val(test): return None
     seen: set[object] = set(); chk = strong = 0
@@ -325,27 +394,37 @@ def _count_cls_defs(stmts: list[ast.stmt], out: Counter[str]) -> None:
 def _safe_cls_helpers(tree: ast.Module, cls_node: ast.ClassDef, mod_a: dict[str, str], reasoned: set[int]) -> dict[str, tuple[int, int, bool]]:
     if cls_node.bases or cls_node.keywords or cls_node.decorator_list or _has_scope_import(cls_node.body) or _mod_rebound(tree, skip_imports=False)[0]: return {}
     cands: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {st.name: st for st in cls_node.body if isinstance(st, _FN) and not st.name.startswith("test_")}
-    if not cands: return {}
+    if not cands or any(nm in _OVERRIDE_DUNDERS for nm in cands): return {}
     name_cnt: Counter[str] = Counter(); _count_cls_defs(cls_node.body, name_cnt)
     cls_binds = set().union(*(_block_binds(st) for st in cls_node.body))
     dyn, cls_stores, _ = _scan_param_scope(cls_node)
     if dyn or sum(1 for st in tree.body if isinstance(st, (*_FN, ast.ClassDef)) and st.name == cls_node.name) != 1: return {}
     blocked: set[str] = {nm for nm in cands if name_cnt[nm] != 1 or cls_stores[nm] > 0}
-    checked_attr_refs: set[int] = set()
+    checked_attr_refs: set[int] = set(); checked_patch_ids: set[int] = set()
     for n in ast.walk(tree):
-        if _is_dyn_ns(n) or (isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.id == cls_node.name): return {}
+        if _is_dyn_ns(n) or (isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.id == cls_node.name) or (isinstance(n, ast.Name) and n.id in (_DYN_NS_NAMES | _OVERRIDE_DUNDERS)) or (isinstance(n, ast.Attribute) and n.attr in (_DYN_NS_NAMES | _OVERRIDE_DUNDERS)) or (isinstance(n, (ast.Import, ast.ImportFrom)) and any(a.name in _DYN_NS_NAMES for a in n.names)) or (isinstance(n, _FN) and n.name == "__getattribute__"): return {}
         if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.attr in cands: blocked.add(n.attr)
-        if isinstance(n, ast.Call):
-            fn_leaf = n.func.id if isinstance(n.func, ast.Name) else (n.func.attr if isinstance(n.func, ast.Attribute) else "")
-            if fn_leaf in ("eval", "exec") and isinstance(n.func, ast.Name): return {}
-            if fn_leaf in _ATTR_MUT_CALLS:
-                checked_attr_refs.add(id(n.func))
-                if n.keywords or any(isinstance(a, ast.Starred) for a in n.args): return {}
-                is_del = fn_leaf in ("delattr", "__delattr__")
-                attr_arg = n.args[1] if len(n.args) >= (2 if is_del else 3) else (n.args[0] if not is_del and len(n.args) == 2 else None)
-                if not (isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str)): return {}
-                blocked.update({attr_arg.value, attr_arg.value.rsplit(".", 1)[-1]} & cands.keys())
-    if any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in _ATTR_MUT_CALLS and id(n) not in checked_attr_refs for n in ast.walk(tree)): return {}
+        if isinstance(n, ast.Call) and (fn_leaf := n.func.id if isinstance(n.func, ast.Name) else (n.func.attr if isinstance(n.func, ast.Attribute) else "")) in _ATTR_MUT_CALLS:
+            checked_attr_refs.add(id(n.func)); is_del = fn_leaf in ("delattr", "__delattr__")
+            attr_arg = None if (n.keywords or any(isinstance(a, ast.Starred) for a in n.args)) else (n.args[1] if len(n.args) >= (2 if is_del else 3) else (n.args[0] if not is_del and len(n.args) == 2 else None))
+            if not (isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str)) or attr_arg.value in _OVERRIDE_DUNDERS or (leaf_a := attr_arg.value.rsplit(".", 1)[-1]) in _OVERRIDE_DUNDERS or leaf_a == cls_node.name: return {}
+            blocked.update({attr_arg.value, leaf_a} & cands.keys())
+    if any(((isinstance(n, ast.Name) and n.id in _ATTR_MUT_CALLS) or (isinstance(n, ast.Attribute) and n.attr in _ATTR_MUT_CALLS)) and id(n) not in checked_attr_refs for n in ast.walk(tree)): return {}
+    def visit_patch_expr(n: ast.AST, cur_al: dict[str, set[str]]) -> bool:
+        if isinstance(n, ast.Call) and (res_s := _resolve_all(n.func, cur_al) & _PATCH_ALL_CALLS):
+            fn_n: ast.AST | None = n.func
+            while isinstance(fn_n, ast.Attribute): checked_patch_ids.add(id(fn_n)); fn_n = fn_n.value
+            if isinstance(fn_n, ast.Name): checked_patch_ids.add(id(fn_n))
+            if any(isinstance(a, ast.Starred) for a in n.args) or any(k.arg is None for k in n.keywords): return True
+            kw = {k.arg: k.value for k in n.keywords if k.arg}
+            if any(r.endswith(".multiple") for r in res_s):
+                if any(k in _OVERRIDE_DUNDERS or k == cls_node.name for k in kw): return True
+                blocked.update(kw.keys() & cands.keys()); return False
+            arg = (n.args[1] if len(n.args) >= 2 else kw.get("attribute")) if any(r.endswith(".object") for r in res_s) else (n.args[0] if n.args else kw.get("target"))
+            if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value) or arg.value in _OVERRIDE_DUNDERS or (leaf_p := arg.value.rsplit(".", 1)[-1]) in _OVERRIDE_DUNDERS or leaf_p == cls_node.name: return True
+            blocked.update({arg.value, leaf_p} & cands.keys()); return False
+        return isinstance(n, (ast.Name, ast.Attribute)) and id(n) not in checked_patch_ids and bool(_resolve_all(n, cur_al) & _PATCH_ALL_CALLS)
+    if _walk_stmts_al(tree.body, {}, visit_patch_expr): return {}
     out: dict[str, tuple[int, int, bool]] = {}; mod_rb = _mod_rebound(tree, True)[1]
     for nm, hfn in cands.items():
         if nm in blocked or _fn_allows(hfn, reasoned) or len(hfn.decorator_list) > 1 or _has_unsafe_node(hfn, mod_a): continue
@@ -382,13 +461,15 @@ def _cls_helper_eff(fn: ast.FunctionDef | ast.AsyncFunctionDef, helpers: dict[st
         [visit(ch, False) for ch in ast.iter_child_nodes(expr)]
     for st in fn.body:
         if isinstance(st, (ast.Import, ast.ImportFrom)): _apply_alias(fa, st); continue
+        if isinstance(st, (*_FN, ast.ClassDef)): continue
+        if not isinstance(st, (ast.Return, ast.Raise, ast.Break, ast.Continue)) and _has_unsafe_node(st, fa, reject_exit=True): break
         if isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)): visit(st.value) if st.value is not None else None
         elif isinstance(st, ast.Expr): visit(st.value)
         elif isinstance(st, ast.Assert): visit(st.test)
-        elif isinstance(st, ast.Return): visit(st.value) if st.value is not None else None; break
+        elif isinstance(st, ast.Return):
+            if st.value is not None and not _has_unsafe_node(st.value, fa): visit(st.value)
+            break
         elif isinstance(st, (ast.Raise, ast.Break, ast.Continue)): break
-        elif isinstance(st, (*_FN, ast.ClassDef)): continue
-        elif isinstance(st, _COMPOUND) and _has_unsafe_node(st, fa, reject_exit=True): break
     return chk, strong
 def _fn_param_count(fn: ast.FunctionDef | ast.AsyncFunctionDef, mod_a: dict[str, str], mod_seqs: dict[str, tuple[str, int, int, list[ast.expr]]] | None) -> tuple[int, frozenset[str]]:
     mult = 1; pnames: set[str] = set(); seqs = mod_seqs or {}
@@ -472,7 +553,6 @@ def _stable_call_fixtures(ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.
         first_assert = next((j for j in range(i + 1, len(nfn.body)) if _has_assert_using(nfn.body[j], nm)), len(nfn.body))
         if any(ast.dump(nfn.body[j]) in old_calls and any(isinstance(n, ast.Call) and _uses_name(n, nm) for n in ast.walk(nfn.body[j])) for j in range(last_setup + 1, first_assert)): out.add(nm)
     return out
-_PATCH_CALLS = frozenset({"unittest.mock.patch", "unittest.mock.patch.object", "mock.patch", "mock.patch.object"})
 _unwrap_call = lambda val: (val.value if isinstance(val, ast.Await) else val) if isinstance(val.value if isinstance(val, ast.Await) else val, ast.Call) else None
 _single_target_name = lambda s: (t if isinstance(t := (s.targets[0] if isinstance(s, ast.Assign) and len(s.targets) == 1 else (s.target if isinstance(s, ast.AnnAssign) else None)), ast.Name) else None) if isinstance(s, (ast.Assign, ast.AnnAssign)) and s.value is not None else None
 def _patch_targets(items: list[ast.withitem], aliases: dict[str, str], shadowed: set[str]) -> list[tuple[str, str]] | None:

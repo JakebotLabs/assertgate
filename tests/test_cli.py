@@ -418,11 +418,21 @@ def test_preset_standard_vs_strict_and_anti_bypass(tmp_path: Path, capsys) -> No
     r_ch_std = run_scan(chdiff, base_ref=chb, head_ref=chh, repo_dir=tmp_path / "py_ch")
     assert not r_ch_std.has_errors and any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity.value == "warning" for f in r_ch_std.findings)
     assert _del_errors(run_scan(chdiff, base_ref=chb, head_ref=chh, repo_dir=tmp_path / "py_ch", preset="strict"))
+    ch_only = py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v):\n        assert prep(v) == 200\n    def test_one(self):\n        self._prep(1)\n        self._prep(2)\n        self._prep(3)\n"
+    cob, coh = _repo_commit_diff(tmp_path / "py_cho", {"tests/test_a.py": ch_old, "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": ch_only})
+    codiff = _git(tmp_path / "py_cho", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", cob, coh, "--")
+    r_cho_std = run_scan(codiff, base_ref=cob, head_ref=coh, repo_dir=tmp_path / "py_cho")
+    assert not r_cho_std.has_errors and any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity.value == "warning" for f in r_cho_std.findings)
+    assert _del_errors(run_scan(codiff, base_ref=cob, head_ref=coh, repo_dir=tmp_path / "py_cho", preset="strict"))
     for tag, bad_dst in (
         ("dup_call", py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v):\n        assert prep(v) == 200\n    def test_one(self):\n        self._prep(1)\n        self._prep(1)\n        assert run() == 1\n"),
         ("early_ret_loop", py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v):\n        assert prep(v) == 200\n    def test_one(self):\n        self._prep(1)\n        for x in items:\n            return\n        self._prep(2)\n        assert run() == 1\n"),
         ("unawaited", py_keep_b + "class TestMoved:\n    @staticmethod\n    async def _prep(v):\n        assert prep(v) == 200\n    async def test_one(self):\n        self._prep(1)\n        self._prep(2)\n        assert run() == 1\n"),
         ("alias_setattr", py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v):\n        assert prep(v) == 200\n    def test_one(self):\n        fn = setattr\n        fn(TestMoved, '_prep', lambda v: None)\n        self._prep(1)\n        self._prep(2)\n        assert run() == 1\n"),
+        ("alias_mp_setattr", py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v):\n        assert prep(v) == 200\n    def test_one(self, monkeypatch):\n        fn = monkeypatch.setattr\n        fn(TestMoved, '_prep', lambda v: None)\n        self._prep(1)\n        self._prep(2)\n        assert run() == 1\n"),
+        ("dict_override", py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v):\n        assert prep(v) == 200\n    def test_one(self):\n        TestMoved.__dict__['_prep'] = lambda v: None\n        self._prep(1)\n        self._prep(2)\n        assert run() == 1\n"),
+        ("patch_obj", "from unittest.mock import patch\n" + py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v):\n        assert prep(v) == 200\n    def test_one(self):\n        with patch.object(TestMoved, '_prep', lambda v: None):\n            self._prep(1)\n            self._prep(2)\n        assert run() == 1\n"),
+        ("skip_rebind", "import pytest\n" + py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v):\n        pytest.skip('off')\n        import math as pytest\n        assert prep(v) == 200\n    def test_one(self):\n        self._prep(1)\n        self._prep(2)\n        assert run() == 1\n"),
         ("if_helper", py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v):\n        if v:\n            assert prep(v) == 200\n    def test_one(self):\n        self._prep(1)\n        self._prep(2)\n        assert run() == 1\n"),
     ):
         assert _del_errors(_scan_commit(tmp_path / f"py_ch_{tag}", {"tests/test_a.py": ch_old, "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": bad_dst})), tag
