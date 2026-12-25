@@ -383,8 +383,8 @@ def _safe_cls_param_seqs(tree: ast.Module, cls_node: ast.ClassDef, mod_a: dict[s
     return _finalize_param_seqs(cls_node, cands, store_cnt, blocked, _allowed_param_loads(fns, cands, mod_a, dec_binds), mod_a)
 _CLS_SAFE_DECS, _ATTR_MUT_CALLS, _DYN_NS_NAMES = frozenset({"staticmethod", "classmethod"}), frozenset({"setattr", "delattr", "__setattr__", "__delattr__"}), frozenset({"eval", "exec", "globals", "locals", "vars"})
 _SAFE_FRESH_CTORS = frozenset({"unittest.mock.MagicMock", "unittest.mock.AsyncMock", "mock.MagicMock", "mock.AsyncMock", "types.SimpleNamespace"})
-_SAFE_FRESH_LEAVES, _SAFE_FRESH_ROOTS = frozenset({"MagicMock", "AsyncMock", "SimpleNamespace", "__new__", "__bases__", "__class__"}), frozenset({"unittest", "mock", "types", "builtins", "setattr"})
-_SAFE_FRESH_PFXS, _is_fresh_tgt = ("unittest.mock", "mock", "types.SimpleNamespace"), (lambda r: r in ("types", "unittest", "builtins.setattr") or any(r == p or r.startswith(p + ".") for p in _SAFE_FRESH_PFXS))
+_SAFE_FRESH_LEAVES, _SAFE_FRESH_ROOTS = frozenset({"MagicMock", "AsyncMock", "SimpleNamespace", "__new__", "__bases__", "__class__", "__globals__", "__builtins__"}), frozenset({"unittest", "mock", "types", "builtins", "setattr"})
+_SAFE_FRESH_PFXS, _FRESH_MODS, _FRESH_NS, _is_fresh_tgt = ("unittest.mock", "mock", "types.SimpleNamespace"), frozenset({"unittest", "unittest.mock", "mock", "types", "builtins", "inspect"}), frozenset({"__globals__", "__builtins__"}), (lambda r: r in ("types", "unittest", "builtins.setattr") or any(r == p or r.startswith(p + ".") for p in _SAFE_FRESH_PFXS))
 _ENV_ITEM_MUT_CALLS = frozenset({"setenv", "delenv", "setitem", "delitem", "putenv", "unsetenv"})
 _UNSAFE_HELPER_NAMES = frozenset({"skip", "xfail", "SkipTest", "exit", "quit", "_exit", "eval", "exec", "globals", "locals"})
 _UNSAFE_HELPER_LEAVES = frozenset({"skipTest", "SkipTest", "eval", "exec", "globals", "locals"})
@@ -567,16 +567,19 @@ def _fresh_safe_setattrs(tree: ast.Module, cls_node: ast.ClassDef, mod_a: dict[s
     mod_rb, top_defs = _mod_rebound(tree, skip_imports=True)[1], {st.name for st in tree.body if isinstance(st, (*_FN, ast.ClassDef))}
     rel_shadowed, all_globs = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.level > 0 for a in n.names}, {nm for n in ast.walk(tree) if isinstance(n, ast.Global) for nm in n.names}
     if "setattr" in mod_rb | top_defs | rel_shadowed | all_globs or (al_u.get("setattr", {"setattr"}) - {"setattr", "builtins.setattr"}): return set()
-    bad_attr = _SAFE_FRESH_LEAVES | _SAFE_FRESH_ROOTS
+    bad_attr, mod_vals = _SAFE_FRESH_LEAVES | _SAFE_FRESH_ROOTS, {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load)}
+    if any((isinstance(n, ast.Name) and n.id in _FRESH_NS) or (isinstance(n, ast.Attribute) and n.attr in _FRESH_NS) or (isinstance(n, ast.Constant) and n.value in _FRESH_NS) for n in ast.walk(tree)): return set()
     def _bad_tgt(n: ast.AST, al: dict[str, set[str]]) -> bool:
         if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)): return n.attr in bad_attr or any(_is_fresh_tgt(r) or r == "builtins" for r in _resolve_all(n.value, al))
+        if isinstance(n, (ast.Name, ast.Attribute, ast.Call)) and (nrs := _resolve_all(n, al)) and (any(r == "inspect.getmodule" or r.endswith(".inspect.getmodule") for r in nrs) or ((isinstance(n, ast.Call) or isinstance(n.ctx, ast.Load)) and id(n) not in mod_vals and bool(nrs & _FRESH_MODS))): return True
         if not isinstance(n, ast.Call): return False
         rs, kw = _resolve_all(n.func, al), {k.arg: k.value for k in n.keywords if k.arg}
+        if (rs & {"importlib.import_module", "__import__", "builtins.__import__"}) and _resolve_ex(n, al)[1]: return True
         if any(r in _PATCH_ALL_CALLS or r == "mocker.patch" or r.endswith((".patch.object", ".patch.multiple")) for r in rs):
-            tgt = n.args[0] if n.args else kw.get("target")
-            return tgt is not None and (any(_is_fresh_tgt(r) for r in _resolve_all(tgt, al)) if any(r.endswith((".object", ".multiple")) for r in rs) else bool((ts := _cstr(tgt)) and _is_fresh_tgt(ts)))
-        fl = n.func.id if isinstance(n.func, ast.Name) else (n.func.attr if isinstance(n.func, ast.Attribute) else "")
-        return fl in _ATTR_MUT_CALLS and len(n.args) >= 2 and any(_is_fresh_tgt(r) for r in _resolve_all(n.args[0], al))
+            if (tgt := n.args[0] if n.args else kw.get("target")) is None: return True
+            ts, trs = _cstr(tgt), _resolve_all(tgt, al)
+            return bool(ts and _is_fresh_tgt(ts)) or (any(r.endswith((".object", ".multiple")) for r in rs) and any(_is_fresh_tgt(r) for r in trs)) or (any(r.endswith(".multiple") for r in rs) and ts is None and not trs)
+        return (n.func.id if isinstance(n.func, ast.Name) else (n.func.attr if isinstance(n.func, ast.Attribute) else "")) in _ATTR_MUT_CALLS and len(n.args) >= 2 and any(_is_fresh_tgt(r) for r in _resolve_all(n.args[0], al))
     if any(_walk_stmts_al([st], _cp_al(_init_al(al_u)), _bad_tgt, arg_fn=lambda a: {"mocker"} if a == "mocker" else {f"__arg_{a}"}) for st in tree.body): return set()
     attr_store_del = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del))}
     safe_ids: set[int] = set()
