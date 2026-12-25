@@ -38,7 +38,7 @@ jobs:
 | `enable-critic` | `false` | Run optional BYOK Claim-vs-Diff critic (reads `ASSERTGATE_CRITIC_API_KEY`). |
 | `pr-title` / `pr-body-file` | PR title / `""` | PR metadata passed when `enable-critic` is `true`. |
 | `critic-endpoint` / `critic-model` | `""` | HTTP endpoint and model name for the Claim-vs-Diff critic. |
-| `python-version` | `3.12` | Python version passed to `actions/setup-python@v5`. |
+| `python-version` | `3.12` | Python version passed to SHA-pinned `actions/setup-python` (`v5`). |
 
 Outputs: `status` (`pass`, `warn`, or `fail`), `findings_count`, and `summary_markdown`.
 

@@ -107,7 +107,19 @@ def _run_action_step(tmp_path: Path, extra_env: dict[str, str], cwd: Path | None
 def test_action_uses_refs_are_sha_pinned() -> None:
     refs = _extract_uses_refs(ACTION_YML.read_text("utf-8"))
     assert refs and all(_PINNED_USES_RE.fullmatch(ref) for ref in refs), refs
-    assert _extract_uses_refs("steps:\n  - uses: actions/setup-python@v5\n  - run: |\n      uses: ignored@v1\n  # uses: commented@v1\n  - uses: \"org/repo@0123456789abcdef0123456789abcdef01234567\" # pin\n") == ["actions/setup-python@v5", "org/repo@0123456789abcdef0123456789abcdef01234567"]
+    wf_dir = REPO_ROOT / ".github" / "workflows"
+    workflows = sorted([*wf_dir.glob("*.yml"), *wf_dir.glob("*.yaml")])
+    assert workflows, "expected at least one workflow file"
+    for wf in workflows:
+        text = wf.read_text("utf-8")
+        assert _is_ci_workflow(wf.relative_to(REPO_ROOT).as_posix())
+        assert scan_ci_force_green(wf.relative_to(REPO_ROOT).as_posix(), "", text) == []
+        wf_refs = _extract_uses_refs(text)
+        remote_refs = [r for r in wf_refs if r != "./" and not r.startswith("./")]
+        assert remote_refs and all(_PINNED_USES_RE.fullmatch(ref) for ref in remote_refs), (wf.name, wf_refs)
+        assert re.search(r"(?m)^permissions:\s*$", text), f"{wf.name} missing explicit permissions block"
+        assert not re.search(r"(?m)^\s+[a-z-]+:\s*write\s*(?:#.*)?$", text), f"{wf.name} grants unexpected write permission"
+    assert _extract_uses_refs("steps:\n  - uses: actions/setup-python@v5\n  - run: |\n      uses: ignored@v1\n  # uses: commented@v1\n  - uses: \"org/repo@0123456789abcdef0123456789abcdef01234567\" # pin\n  - uses: ./\n") == ["actions/setup-python@v5", "org/repo@0123456789abcdef0123456789abcdef01234567", "./"]
     assert not _PINNED_USES_RE.fullmatch("actions/setup-python@v5")
     assert not _PINNED_USES_RE.fullmatch("actions/setup-python@A26AF69BE951A213D495A4C3E4E4022E16D87065")
     assert not _PINNED_USES_RE.fullmatch("actions/setup-python@a26af69")
