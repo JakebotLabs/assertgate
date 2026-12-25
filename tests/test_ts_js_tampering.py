@@ -498,3 +498,6 @@ def test_outer_helper_tampering_extract_and_drop() -> None:
     new_th = "describe('s', () => { function h() { expect(f).toThrow(); } it('t', () => { h(); }); });\n"
     assert [f for f in scan_ts_tampering("a.test.ts", old_th, new_th) if f.severity == Severity.ERROR] == []
     assert any(f.rule_id == RuleId.ASSERTION_DELETED and "throws/rejects" in f.message for f in scan_ts_tampering("a.test.ts", new_th, "describe('s', () => { function h() {} it('t', () => { h(); }); });\n"))
+    assert [f for f in scan_ts_tampering("a.test.ts", "async function h() { expect(get()).toBe(1); }\nit('t', async (): Promise<void> => { expect(get()).toBe(1); });\n", "async function h() { expect(get()).toBe(1); }\nit('t', async (): Promise<void> => { return h(); });\n") if f.severity == Severity.ERROR] == []
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("a.test.ts", "function h() { expect(get()).toBe(1); }\ndescribe('s', () => { it('t', () => { h(); expect(m).toHaveBeenCalled(); }); });\n", "function h() { expect(get()).toBe(1); }\ndescribe('s', () => { if (true) { setup(); } const h = () => {}; it('t', () => { h(); expect(m).toHaveBeenCalled(); }); });\n"))
+    assert scan_ts_tampering("a.test.ts", "const fn = Object.assign", "const fn = Object.assign") == []

@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import Counter
 import math
 from assertgate.models import Finding, RuleId, Severity
-from assertgate.rules.ts_js_ast import _ASSERT_EQ, _CALL_MODS, _DECL_PREV, _EQ_MATCHERS, _H_TYPE, _MOCK_MATCHERS, _SINON_CALLS, _SUITE_MODS, _SUITE_ROOTS, _TEST_MODS, _TEST_ROOTS, _arg_bounds, _assert_globals_mutated, _cb_meta_at, _collect_outer_helpers, _eval_helper_asserts, _extract_cb, _file_mutated_names, _is_allowed, _is_bare, _is_hollow_eq, _is_hollow_expect, _is_truthy, _lit_val, _parse_num, _skip_tpl, _step, _unwrap
+from assertgate.rules.ts_js_ast import _ASSERT_EQ, _CALL_MODS, _DECL_PREV, _EQ_MATCHERS, _H_TYPE, _MOCK_MATCHERS, _SINON_CALLS, _SUITE_MODS, _SUITE_ROOTS, _TEST_MODS, _TEST_ROOTS, _arg_bounds, _assert_globals_mutated, _collect_outer_helpers, _eval_helper_asserts, _extract_cb, _file_mutated_names, _is_allowed, _is_bare, _is_hollow_eq, _is_hollow_expect, _is_truthy, _lit_val, _parse_num, _skip_tpl, _step, _unwrap
 from assertgate.rules.ts_js_lexer import Tok, is_ts_path, match_delims, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str
 _SKIP_TEST_A, _SKIP_SUITE_A, _SKIP_MODS, _OPT_KEYS = frozenset({"xit", "xtest", "fit", "ftest"}), frozenset({"xdescribe", "xsuite", "fdescribe", "fsuite"}), frozenset({"skip", "only", "fixme", "todo"}), frozenset({"skip", "only", "todo"})
 _STRONG_M = frozenset({"toBe", "toEqual", "toStrictEqual", "toMatchObject", "toHaveLength", "toHaveProperty", "toHaveText", "toHaveValue", "toBeNull", "toBeUndefined", "toBeNaN", "toBeEmpty", "toMatchSnapshot", "toMatchInlineSnapshot"})
@@ -78,15 +78,15 @@ def _parse_tcall(toks: list[Tok], i: int, m: dict[int, int], is_ts: bool):
         mods.append(mod); j += 2; nj = ((m[j] + 1) if toks[j].val == "(" and j in m else (_skip_tpl(toks, j, m) if toks[j].kind in ("tpl", "str") and toks[j].val.startswith("`") else j)) if mod in _CALL_MODS and j < len(toks) else j
         msk, mcond = _mod_skip_info(mod, toks, j, nj, m, is_ts); skips += msk; j = nj
         (conds.append(mcond) if mcond is not None else (uncond_sk := uncond_sk + msk)) if msk else None
-    if mods and mods[-1] == "todo": return ("test", _label(toks, *args[0]) if (args := _arg_bounds(toks, j, m[j], m, is_ts)) else "<todo>", (0, 0), m[j] + 1, skips, t.line, tuple(conds), uncond_sk) if j < len(toks) and toks[j].val == "(" and j in m else None
+    if mods and mods[-1] == "todo": return ("test", _label(toks, *args[0]) if (args := _arg_bounds(toks, j, m[j], m, is_ts)) else "<todo>", (0, 0), m[j] + 1, skips, t.line, tuple(conds), uncond_sk, (False, ())) if j < len(toks) and toks[j].val == "(" and j in m else None
     j = skip_generic(toks, j) if is_ts and j < len(toks) and toks[j].val == "<" else j
     if j >= len(toks) or toks[j].val != "(" or j not in m or not (args := _arg_bounds(toks, j, m[j], m, is_ts)): return None
     kind, csig = ("suite" if is_suite else "test"), tuple(conds)
-    if len(args) == 1 and (cb := _extract_cb(toks, *args[0], m, is_ts)): return (kind, "<anonymous>", (cb[0], cb[1]), m[j] + 1, skips, t.line, csig, uncond_sk)
-    if len(args) == 2 and (cb := _extract_cb(toks, *args[1], m, is_ts)): osk = _opts_skip(toks, *args[0], m, is_ts); return (kind, _label(toks, *args[0]), (cb[0], cb[1]), m[j] + 1, skips + osk, t.line, csig, uncond_sk + osk)
+    if len(args) == 1 and (cb := _extract_cb(toks, *args[0], m, is_ts)): return (kind, "<anonymous>", (cb[0], cb[1]), m[j] + 1, skips, t.line, csig, uncond_sk, (cb[4], tuple(cb[3])))
+    if len(args) == 2 and (cb := _extract_cb(toks, *args[1], m, is_ts)): osk = _opts_skip(toks, *args[0], m, is_ts); return (kind, _label(toks, *args[0]), (cb[0], cb[1]), m[j] + 1, skips + osk, t.line, csig, uncond_sk + osk, (cb[4], tuple(cb[3])))
     if len(args) >= 3:
         for ci, oi in ((1, 2), (2, 1)):
-            if (cb := _extract_cb(toks, *args[ci], m, is_ts)): osk = _opts_skip(toks, *args[oi], m, is_ts); return (kind, _label(toks, *args[0]), (cb[0], cb[1]), m[j] + 1, skips + osk, t.line, csig, uncond_sk + osk)
+            if (cb := _extract_cb(toks, *args[ci], m, is_ts)): osk = _opts_skip(toks, *args[oi], m, is_ts); return (kind, _label(toks, *args[0]), (cb[0], cb[1]), m[j] + 1, skips + osk, t.line, csig, uncond_sk + osk, (cb[4], tuple(cb[3])))
     return None
 def _dead_spans(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool) -> list[tuple[int, int]]:
     decls, i = [], bs
@@ -591,7 +591,7 @@ def _collect_tests(toks: list[Tok], m: dict[int, int], is_ts: bool, reasoned: se
                 fctx, fbs, fbe, idx = fp
                 _walk(fbs, fbe, prefix, inh_skip, inh_cond, inh_uncond_sk, outer_h, fctx); continue
             if (p := _parse_tcall(toks, idx, m, is_ts)) is None: idx += 1; continue
-            hdr_idx = idx; kind, name, (bs, be), idx, own_skip, hdr_ln, own_cond, own_uncond_sk = p
+            hdr_idx = idx; kind, name, (bs, be), idx, own_skip, hdr_ln, own_cond, own_uncond_sk, cb_meta = p
             hdr_ok = _is_allowed(hdr_ln, reasoned, only_reasoned); own_eff = 0 if hdr_ok else own_skip; eff_skip = inh_skip + own_eff
             own_u_eff = 0 if hdr_ok else own_uncond_sk; eff_u_sk = inh_uncond_sk + own_u_eff
             if kind == "suite":
@@ -599,13 +599,13 @@ def _collect_tests(toks: list[Tok], m: dict[int, int], is_ts: bool, reasoned: se
                 eff_c = () if eff_u else (*inh_cond, *(() if hdr_ok else own_cond))
                 val = (eff_skip, eff_c) if not eff_u and eff_c else None
                 cond_suites[cur_p] = val if cur_p not in cond_suites else (val if cond_suites[cur_p] == val else None)
-                _walk(bs, be, cur_p, eff_skip, eff_c, eff_u_sk, _collect_outer_helpers(toks, bs, be, m, is_ts, outer_h, fmut, blk_h))
+                _walk(bs, be, cur_p, eff_skip, eff_c, eff_u_sk, _collect_outer_helpers(toks, bs, be, m, is_ts, outer_h, fmut, blk_h, cb_meta[1]))
             else:
                 base = " > ".join((*prefix, name)); counts[base] += 1
                 qn = base if counts[base] == 1 else f"{base}#{counts[base]}"
                 own_csig = (*inh_cond, *(() if hdr_ok else own_cond))
                 out[qn] = ((bs, be), eff_skip, hdr_ok, tuple((t.kind, t.val) for t in toks[bs:be]), hdr_ln, prefix, inh_skip, inh_cond, bool(inh_uncond_sk), own_eff, eff_u_sk, own_u_eff, own_csig)
-                th_map[qn] = (outer_h, hdr_idx)
+                th_map[qn] = (outer_h, hdr_idx, cb_meta)
                 if (ti := _tcall_title_params(toks, hdr_idx, m, is_ts)) is not None: meta[qn] = (ti, for_ctx if (hdr_idx == s or toks[hdr_idx - 1].val in (";", "}")) else None)
     _walk(0, len(toks), (), 0, (), 0, top_h); return out, cond_suites, meta, th_map
 def _cond_suite_inherited(old_suites: dict[tuple[str, ...], tuple[int, _CondSig] | None], prefix: tuple[str, ...], inh_skip: int, inh_cond: _CondSig, inh_uncond: bool) -> bool:
@@ -670,7 +670,7 @@ def _scan_ts_tampering_moves(path: str, old_src: str, new_src: str) -> tuple[lis
     old_un, old_r, old_or = scan_ts_allows(path, ocms); new_un, new_r, new_or = scan_ts_allows(path, ncms)
     (old_t, old_cs, old_meta, old_th), (new_t, _, new_meta, new_th) = _collect_tests(otoks, om, is_ts, old_r, old_or), _collect_tests(ntoks, nm, is_ts, new_r, new_or)
     def _h_add(tk: list[Tok], dm: dict[int, int], bs: int, be: int, th_m: dict, qn: str, base_m):
-        oh, hi = th_m.get(qn, ({}, 0)); ia, ps = _cb_meta_at(tk, bs); er, em, eth, ett = _eval_helper_asserts(tk, bs, be, dm, is_ts, oh, hi, True, ia, ps)
+        oh, hi, (ia, ps) = th_m.get(qn, ({}, 0, (False, ()))); er, em, eth, ett = _eval_helper_asserts(tk, bs, be, dm, is_ts, oh, hi, True, ia, ps)
         return (base_m[0] + er + em, base_m[1] + eth, *base_m[2:6], base_m[6] + ett, *base_m[7:])
     unmatched: dict[tuple[tuple[str, str], ...], list[str]] = {}; [unmatched.setdefault(v[3], []).append(nq) for nq, v in new_t.items() if nq not in old_t]
     out, del_moves, add_moves, matched, renames, used_for = [], [], [], {q for q in old_t if q in new_t}, {}, set()

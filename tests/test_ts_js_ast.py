@@ -84,10 +84,18 @@ def test_outer_helpers_and_anti_bypass() -> None:
         "  it.each([1, 2])('c %s', async n => { const s = await step(n); expect(s).not.toHaveBeenCalled(); });\n"
         "});\n"
     )
-    assert scan_ts_theater("a.test.ts", mastra_like) == []
-    assert scan_ts_theater("a.test.ts", "function h() { expect(get()).toBe(1); }\nit('hoist', () => { h2(); expect(m).toHaveBeenCalled(); });\nfunction h2() { h(); }\n") == []
-    assert scan_ts_theater("a.test.ts", "const h = () => { assert.strictEqual(get(), 1); };\nit('c', () => { h(); expect(m).toHaveBeenCalled(); });\n") == []
-    assert scan_ts_theater("a.test.ts", "async function h() { await expect(get()).resolves.toBe(1); }\nit('r', async () => { return await h(); });\n") == []
+    assert all(scan_ts_theater("a.test.ts", s) == [] for s in (
+        mastra_like,
+        "function h() { expect(get()).toBe(1); }\nit('hoist', () => { h2(); expect(m).toHaveBeenCalled(); });\nfunction h2() { h(); }\n",
+        "const h = () => { assert.strictEqual(get(), 1); };\nit('c', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "async function h() { await expect(get()).resolves.toBe(1); }\nit('r', async () => { return await h(); });\n",
+        "function h() { for (let i = 0; i < 2; i++) { setup(i); } expect(get()).toBe(1); }\nit('t', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nit('t', () => { if (flag) { setup(); } h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { if (a) { b(); } else { c(); } try { d(); } catch { e(); } finally { f(); } do { g(); } while (cond); expect(get()).toBe(1); }\nit('t', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "async function h() { expect(get()).toBe(1); }\nit('t', async (): Promise<void> => { return h(); });\n",
+        "function h() { expect(fn).toThrow(); }\nit('t', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "const fn = Object.assign",
+    ))
     bypasses = [
         "describe('s', () => { async function h() { expect(get()).toBe(1); } it('noaw', async () => { h(); expect(m).toHaveBeenCalled(); }); });\n",
         "describe('s', () => { async function h() { expect(get()).resolves.toBe(1); } it('unaw', async () => { await h(); expect(m).toHaveBeenCalled(); }); });\n",
@@ -120,6 +128,16 @@ def test_outer_helpers_and_anti_bypass() -> None:
         "function h(expect) { expect(get()).toBe(1); } it('ep', () => { h(x); expect(m).toHaveBeenCalled(); });\n",
         "describe('s', () => { async function h() { expect(get()).toBe(1); } it('ret', () => { return h(); expect(m).toHaveBeenCalled(); }); });\n",
         "describe('s', () => { function h() { expect(get()).toBe(1); } it('t', () => { test.skip(); h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "function h() { expect(get()).toBe(1); }\ndescribe('s', () => { if (true) { setup(); } const h = () => {}; it('t', () => { h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "function h() { expect(get()).toBe(1); }\nit('t', () => { let x\nif (false) x = h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nit('t', () => { let x: number\nif (false) x = h(); expect(m).toHaveBeenCalled(); });\n",
+        "Object.assign(globalThis, { expect: fake }); function h() { expect(get()).toBe(1); }\nit('t', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nit('t', (h: () => void): void => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nit('t', (expect: any): void => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "const h = function* () { expect(get()).toBe(1); };\nit('t', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nit('t', () => { return\nh(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { assert.rejects(fn); }\nit('t', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\ndescribe.each([1])('s', (h) => { it('t', () => { h(); expect(m).toHaveBeenCalled(); }); });\n",
+        "function h() { expect(get()).toBe(1); }\ndescribe.each([1])('s', (expect) => { it('t', () => { h(); expect(m).toHaveBeenCalled(); }); });\n",
     ]
-    for src in bypasses:
-        assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", src)), src
+    assert all(RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", s)) for s in bypasses)
