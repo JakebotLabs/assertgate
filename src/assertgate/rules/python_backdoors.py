@@ -7,11 +7,11 @@ from assertgate.rules.python_ast import _chain, _parse, _scan_allows
 from assertgate.rules.python_tampering import _fn_scope_info, _remap_scope
 _TEST_ENV_VARS = frozenset({"PYTEST_CURRENT_TEST", "PYTEST_VERSION"})
 _BROAD_EXCEPTS = frozenset({"Exception", "BaseException", "builtins.Exception", "builtins.BaseException"})
-_ENV_GET_CALLS, _ENV_MAP_ROOTS, _BUILTINS = frozenset({"os.getenv", "os.getenvb"}), frozenset({"os.environ", "os.environb"}), frozenset({"Exception", "BaseException", "dict", "getattr", "staticmethod", "classmethod"})
+_ENV_GET_CALLS, _ENV_MAP_ROOTS, _BUILTINS = frozenset({"os.getenv", "os.getenvb"}), frozenset({"os.environ", "os.environb"}), frozenset({"Exception", "BaseException", "dict", "getattr"})
 _TRACKED_ALIASES, _FN_NODES, _Hit, _Key, _Map = _ENV_MAP_ROOTS | _ENV_GET_CALLS | _BROAD_EXCEPTS | {"os", "builtins"}, (ast.FunctionDef, ast.AsyncFunctionDef), tuple[int, int, str], tuple[str, str, str], dict[str, str]
 _arg_names = lambda args: {x.arg for x in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg) if x is not None}
 _is_noop_body, _bind_args = (lambda stmts: bool(stmts) and all(isinstance(s, ast.Pass) or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)) for s in stmts)), (lambda args, a, c: [_shadow(arg, a, c) for arg in _arg_names(args)])
-def _free_loads(stmts: list[ast.stmt], exc_type: ast.expr | None, finalbody: list[ast.stmt] = ()) -> set[str] | None:
+def _free_loads(stmts: list[ast.stmt], exc_types: list[ast.expr] | tuple[ast.expr, ...], finalbody: list[ast.stmt] = ()) -> set[str] | None:
     loads: set[str] = set()
     def walk_e(node: ast.AST, b: set[str] | frozenset[str]) -> None:
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id not in b: loads.add(node.id)
@@ -87,12 +87,12 @@ def _free_loads(stmts: list[ast.stmt], exc_type: ast.expr | None, finalbody: lis
             else: [walk_e(ch, b) for ch in ast.iter_child_nodes(st) if isinstance(ch, ast.expr)]
         return True
     if not walk_s(stmts, set()) or (finalbody and not walk_s(list(finalbody), set())): return None
-    if exc_type is not None: walk_e(exc_type, set())
+    for et in exc_types: walk_e(et, set())
     return loads
-def _exc_move_sig(scope: str, cls_recv: tuple[str, str] | None, fn_bound: frozenset[str], try_node: ast.Try | ast.TryStar, h_idx: int, kind: str, ta: _Map, tc: _Map) -> tuple | None:
-    if "." not in scope: return None
+def _exc_move_sig(scope: str, cls_recv: tuple[str, str] | None, fn_bound: frozenset[str], try_node: ast.Try | ast.TryStar, h_idx: int, kind: str, ta: _Map, tc: _Map, in_cls: bool = False) -> tuple | None:
+    if in_cls or "." not in scope: return None
     parent = scope.rsplit(".", 1)[0]; h = try_node.handlers[h_idx]
-    if (free := _free_loads([*try_node.body, *try_node.orelse], h.type, try_node.finalbody)) is None: return None
+    if (free := _free_loads([*try_node.body, *try_node.orelse], [hd.type for hd in try_node.handlers[:h_idx + 1] if hd.type is not None], try_node.finalbody)) is None: return None
     recv_ok = cls_recv[1] if cls_recv is not None and cls_recv[0] == parent else None
     if any(nm in fn_bound and nm != recv_ok for nm in free): return None
     return (parent, recv_ok if recv_ok in free else None, kind, type(try_node).__name__, h.name, tuple(ast.dump(x) for x in try_node.body), ast.dump(h.type) if h.type is not None else "", tuple(ast.dump(x) for x in h.body), tuple(ast.dump(hd.type) if hd.type is not None else "" for hd in try_node.handlers[:h_idx]), tuple(ast.dump(x) for x in try_node.orelse), tuple(ast.dump(x) for x in try_node.finalbody), tuple(sorted((nm, ta.get(nm), tc.get(nm)) for nm in free)))
@@ -253,8 +253,7 @@ def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, t
             elif isinstance(s, _FN_NODES):
                 qname = f"{scope}.{s.name}"; fns[qname] = _norm_fn_sig(s, in_cls); [se(d, a, c) for d in (*s.decorator_list, *s.args.defaults, *(x for x in s.args.kw_defaults if x is not None))]
                 first = (s.args.posonlyargs or s.args.args or [None])[0]
-                is_static_or_cls = any(_resolve(d, a, c) in {"staticmethod", "classmethod", "builtins.staticmethod", "builtins.classmethod"} for d in s.decorator_list)
-                dc = {**dict(c), "__cls_recv__": (scope, first.arg)} if in_cls and first is not None and not is_static_or_cls else dict(c)
+                dc = {**dict(c), "__cls_recv__": (scope, first.arg)} if in_cls and first is not None and not s.decorator_list else dict(c)
                 tgt, da = (cls_encl[0], cls_encl[1]) if cls_encl is not None else (pend, dict(a)); add_pend(tgt, s, qname, da, dc); _shadow(s.name, a, c)
             elif isinstance(s, ast.ClassDef):
                 [se(d, a, c) for d in (*s.decorator_list, *s.bases, *(kw.value for kw in s.keywords))]
@@ -273,7 +272,7 @@ def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, t
                 ta, tc = _merge_maps(a, [a, ba, *sn[0]], keep_imports=True), _merge_maps(c, [c, bc, *sn[1]])
                 for hi, h in enumerate(s.handlers):
                     if h.type is not None: se(h.type, ta, tc)
-                    if (kind := _broad_exc_name(h.type, ta, tc)) is not None and _is_noop_body(h.body): add(scope, "except", kind, h, "bare except: pass swallowing added in src" if kind == "bare" else f"broad except {kind}: pass swallowing added in src", end_line=h.body[-1].end_lineno or h.body[-1].lineno, sig=_exc_move_sig(scope, cls_recv, fn_bound, s, hi, kind, ta, tc))
+                    if (kind := _broad_exc_name(h.type, ta, tc)) is not None and _is_noop_body(h.body): add(scope, "except", kind, h, "bare except: pass swallowing added in src" if kind == "bare" else f"broad except {kind}: pass swallowing added in src", end_line=h.body[-1].end_lineno or h.body[-1].lineno, sig=_exc_move_sig(scope, cls_recv, fn_bound, s, hi, kind, ta, tc, in_cls))
                     ha, hc = dict(ta), dict(tc); (_shadow(h.name, ha, hc) if h.name else None); ha, hc = rec(h.body, ha, hc); ma.append(ha); mc.append(hc)
                 if s.orelse: ea, ec = rec(s.orelse, ba, bc); ma.append(ea); mc.append(ec)
                 a, c = _merge_maps(a, ma, keep_imports=True), _merge_maps(c, mc)

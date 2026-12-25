@@ -398,6 +398,11 @@ def _resolve_ex(node: ast.AST, al: dict[str, set[str]]) -> tuple[set[str], bool]
         base, bad = _resolve_ex(node.value, al)
         return (({sv}, bad) if (sv := _cstr(node.slice)) else (set(), True)) if any(_is_sm(b) for b in base) else (set(), bad)
     if isinstance(node, ast.NamedExpr): return _resolve_ex(node.value, al)
+    if isinstance(node, ast.IfExp): br, bb = _resolve_ex(node.body, al); er, eb = _resolve_ex(node.orelse, al); return br | er, bb or eb
+    if isinstance(node, ast.BoolOp):
+        res: set[str] = set(); bad = False
+        for v in node.values: vr, vb = _resolve_ex(v, al); res |= vr; bad = bad or vb
+        return res, bad
     if isinstance(node, ast.Call):
         f_res, f_bad = _resolve_ex(node.func, al); no_kw = not node.keywords and not any(isinstance(a, ast.Starred) for a in node.args)
         if f_res & {"getattr", "builtins.getattr"}:
@@ -527,8 +532,30 @@ def _count_assert_conjuncts(test: ast.expr) -> tuple[int, int] | None:
     return (chk, strong) if chk > 0 else None
 def _count_cls_defs(stmts: list[ast.stmt], out: Counter[str]) -> None:
     [out.__setitem__(st.name, out[st.name] + 1) if isinstance(st, (*_FN, ast.ClassDef)) else _count_cls_defs(_sub_stmts(st), out) for st in stmts]
+def _has_sm_mut(tree: ast.Module, al_u: dict[str, set[str]]) -> bool:
+    base_al, sm_arg, mut_methods = _init_al(al_u), (lambda a: {f"__arg_{a}"}), _MUT_PY_METHODS | {"popitem"}
+    rec_sm = lambda nd, al: (lambda rs, bad: bad or any(_is_sm(r) for r in rs))(*_resolve_ex(nd, al))
+    def vp(n: ast.AST, al: dict[str, set[str]]) -> bool:
+        if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            rs, bad = _resolve_ex(n.value, al)
+            return bad or any(_is_sm(r) or (n.attr == "modules" and r == "sys") for r in rs)
+        if isinstance(n, ast.Subscript) and isinstance(n.ctx, (ast.Store, ast.Del)): return rec_sm(n.value, al)
+        if isinstance(n, ast.Call):
+            if isinstance(n.func, ast.Attribute) and n.func.attr in mut_methods:
+                return rec_sm(n.func.value, al) or (n.func.attr in ("__setitem__", "__delitem__", "__ior__") and bool(n.args) and rec_sm(n.args[0], al))
+            f_res, f_bad = _resolve_ex(n.func, al)
+            if f_bad: return True
+            for r in f_res:
+                if "." in r and (lf := r.rsplit(".", 1)[1]) in mut_methods and (_is_sm(r.rsplit(".", 1)[0]) or (lf in ("__setitem__", "__delitem__", "__ior__", "update", "setdefault", "pop", "popitem", "clear") and bool(n.args) and rec_sm(n.args[0], al))): return True
+                if r.endswith((".setitem", ".delitem")) and any(rec_sm(a, al) for a in n.args[:1]): return True
+                if r.endswith(".patch.dict"):
+                    kw = {k.arg: k.value for k in n.keywords if k.arg}; tgt = n.args[0] if n.args else kw.get("in_dict")
+                    if tgt is None or _cstr(tgt) == "sys.modules" or rec_sm(tgt, al): return True
+            if not (f_res & {"getattr", "builtins.getattr"}) and any(any(_is_sm(r) for r in _resolve_ex(a, al)[0]) for a in (*n.args, *(k.value for k in n.keywords))): return True
+        return False
+    return any(_walk_stmts_al([st], _cp_al(base_al), vp, (lambda s, al: isinstance(s, ast.AugAssign) and rec_sm(s.target, al)), arg_fn=sm_arg) for st in tree.body)
 def _fresh_safe_setattrs(tree: ast.Module, cls_node: ast.ClassDef, mod_a: dict[str, str], al_u: dict[str, set[str]], mut_leaves: set[str]) -> set[int]:
-    if mut_leaves & (_SAFE_FRESH_LEAVES | _SAFE_FRESH_ROOTS): return set()
+    if (mut_leaves & (_SAFE_FRESH_LEAVES | _SAFE_FRESH_ROOTS | {"modules", "sys.modules"})) or _has_sm_mut(tree, al_u): return set()
     mod_rb = _mod_rebound(tree, skip_imports=True)[1]
     top_defs = {st.name for st in tree.body if isinstance(st, (*_FN, ast.ClassDef))}
     rel_shadowed = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.level > 0 for a in n.names}
