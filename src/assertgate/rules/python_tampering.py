@@ -536,31 +536,33 @@ def _fresh_safe_setattrs(tree: ast.Module, cls_node: ast.ClassDef, mod_a: dict[s
     if "setattr" in mod_rb | top_defs | rel_shadowed | all_globs or (al_u.get("setattr", {"setattr"}) - {"setattr", "builtins.setattr"}): return set()
     for n in ast.walk(tree):
         if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)) and (n.attr in _SAFE_FRESH_LEAVES | _SAFE_FRESH_ROOTS or bool(_resolve_all(n.value, al_u) & (_SAFE_FRESH_CTORS | {"unittest.mock", "mock", "types", "unittest", "builtins"}))): return set()
+    attr_store_del = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del))}
     safe_ids: set[int] = set()
     for fn in tree.body:
         if not isinstance(fn, _FN) or fn.name == cls_node.name: continue
-        globs, nonlocs, locs = _fn_scope_info(fn); fn_bound = globs | nonlocs | locs | {a.arg for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs, fn.args.vararg, fn.args.kwarg) if a is not None}
-        if "setattr" in fn_bound: continue
-        name_sd: Counter[str] = Counter(); nested_defs: set[str] = set()
+        globs, nonlocs, locs = _fn_scope_info(fn); params = _fn_args(fn); fn_bound = globs | nonlocs | locs | params
+        if "setattr" in fn_bound or any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names) for n in ast.walk(fn)): continue
+        name_sd: Counter[str] = Counter(); bad_nm: set[str] = set(params | globs | nonlocs)
         for n in ast.walk(fn):
             if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)): name_sd[n.id] += 1
-            elif isinstance(n, (*_FN, ast.ClassDef)) and n is not fn: nested_defs.add(n.name)
-        fn_bound |= nested_defs; fresh: dict[str, int] = {}
+            elif isinstance(n, (*_FN, ast.ClassDef)) and n is not fn: bad_nm.add(n.name)
+            elif isinstance(n, (ast.Import, ast.ImportFrom)): bad_nm.update(a.asname or a.name.split(".", 1)[0] for a in n.names)
+            elif isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name: bad_nm.add(n.name)
+            elif isinstance(n, ast.MatchMapping) and n.rest: bad_nm.add(n.rest)
+        fn_bound |= bad_nm; fresh: dict[str, int] = {}
         for idx, st in enumerate(fn.body):
             if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) and isinstance(st.value, ast.Call) and not st.value.args and not st.value.keywords:
                 nm = st.targets[0].id; res = _resolve_all(st.value.func, al_u); croot = (_chain(st.value.func) or "").split(".", 1)[0]
-                if nm != cls_node.name and nm not in globs and nm not in nonlocs and nm not in fn_bound - locs and nm not in nested_defs and name_sd[nm] == 1 and len(res) == 1 and res <= _SAFE_FRESH_CTORS and _resolve(st.value.func, mod_a) in _SAFE_FRESH_CTORS and croot and croot not in fn_bound | mod_rb | top_defs | rel_shadowed | all_globs | mut_leaves:
+                if nm != cls_node.name and nm not in bad_nm and name_sd[nm] == 1 and len(res) == 1 and res <= _SAFE_FRESH_CTORS and _resolve(st.value.func, mod_a) in _SAFE_FRESH_CTORS and croot and croot not in fn_bound | mod_rb | top_defs | rel_shadowed | all_globs | mut_leaves | attr_store_del:
                     fresh[nm] = idx
         if not fresh: continue
-        def collect_in(node: ast.AST) -> None:
+        def collect_in(node: ast.AST, tgt: str) -> None:
             if isinstance(node, (*_FN, ast.ClassDef, ast.Lambda)): return
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr" and len(node.args) == 3 and not node.keywords and not any(isinstance(a, ast.Starred) for a in node.args) and isinstance(node.args[0], ast.Name) and node.args[0].id in fresh:
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr" and len(node.args) == 3 and not node.keywords and not any(isinstance(a, ast.Starred) for a in node.args) and isinstance(node.args[0], ast.Name) and node.args[0].id == tgt:
                 safe_ids.add(id(node.func))
-            [collect_in(ch) for ch in ast.iter_child_nodes(node)]
+            [collect_in(ch, tgt) for ch in ast.iter_child_nodes(node)]
         for nm, aidx in fresh.items():
-            for st in fn.body[aidx + 1:]:
-                if isinstance(st, ast.Call) and isinstance(st.func, ast.Name) and st.func.id == "setattr" and len(st.args) == 3 and not st.keywords and not any(isinstance(a, ast.Starred) for a in st.args) and isinstance(st.args[0], ast.Name) and st.args[0].id == nm: safe_ids.add(id(st.func))
-                else: collect_in(st)
+            for st in fn.body[aidx + 1:]: collect_in(st, nm)
     return safe_ids
 def _safe_cls_helpers(tree: ast.Module, cls_node: ast.ClassDef, mod_a: dict[str, str], reasoned: set[int], mod_al: dict[str, set[str]] | None = None) -> dict[str, tuple[int, int, bool]]:
     if cls_node.bases or cls_node.keywords or cls_node.decorator_list or _has_scope_import(cls_node.body) or _mod_rebound(tree, skip_imports=False)[0]: return {}

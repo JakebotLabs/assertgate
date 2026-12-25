@@ -7,55 +7,95 @@ from assertgate.rules.python_ast import _chain, _parse, _scan_allows
 from assertgate.rules.python_tampering import _fn_scope_info, _remap_scope
 _TEST_ENV_VARS = frozenset({"PYTEST_CURRENT_TEST", "PYTEST_VERSION"})
 _BROAD_EXCEPTS = frozenset({"Exception", "BaseException", "builtins.Exception", "builtins.BaseException"})
-_ENV_GET_CALLS, _ENV_MAP_ROOTS, _BUILTINS = frozenset({"os.getenv", "os.getenvb"}), frozenset({"os.environ", "os.environb"}), frozenset({"Exception", "BaseException", "dict", "getattr"})
+_ENV_GET_CALLS, _ENV_MAP_ROOTS, _BUILTINS = frozenset({"os.getenv", "os.getenvb"}), frozenset({"os.environ", "os.environb"}), frozenset({"Exception", "BaseException", "dict", "getattr", "staticmethod", "classmethod"})
 _TRACKED_ALIASES, _FN_NODES, _Hit, _Key, _Map = _ENV_MAP_ROOTS | _ENV_GET_CALLS | _BROAD_EXCEPTS | {"os", "builtins"}, (ast.FunctionDef, ast.AsyncFunctionDef), tuple[int, int, str], tuple[str, str, str], dict[str, str]
 _arg_names = lambda args: {x.arg for x in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg) if x is not None}
 _is_noop_body, _bind_args = (lambda stmts: bool(stmts) and all(isinstance(s, ast.Pass) or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)) for s in stmts)), (lambda args, a, c: [_shadow(arg, a, c) for arg in _arg_names(args)])
-def _free_loads(stmts: list[ast.stmt], exc_type: ast.expr | None) -> set[str] | None:
-    bound: set[str] = set(); loads: set[str] = set()
-    def walk_e(node: ast.AST, extra: set[str]) -> None:
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id not in bound and node.id not in extra: loads.add(node.id)
+def _free_loads(stmts: list[ast.stmt], exc_type: ast.expr | None, finalbody: list[ast.stmt] = ()) -> set[str] | None:
+    loads: set[str] = set()
+    def walk_e(node: ast.AST, b: set[str] | frozenset[str]) -> None:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id not in b: loads.add(node.id)
         elif isinstance(node, ast.Lambda):
-            [walk_e(d, extra) for d in (*node.args.defaults, *(x for x in node.args.kw_defaults if x is not None))]
-            walk_e(node.body, extra | _arg_names(node.args))
+            [walk_e(d, b) for d in (*node.args.defaults, *(x for x in node.args.kw_defaults if x is not None))]
+            walk_e(node.body, b | _arg_names(node.args))
         elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-            ex = set(extra)
+            ex = set(b)
             for g in node.generators:
-                walk_e(g.iter, ex); ex.update(n.id for n in ast.walk(g.target) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+                walk_e(g.iter, ex); walk_e(g.target, ex)
+                ex.update(n.id for n in ast.walk(g.target) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
                 [walk_e(fl, ex) for fl in g.ifs]
             [walk_e(getattr(node, k), ex) for k in ("elt", "key", "value") if hasattr(node, k)]
-        else: [walk_e(ch, extra) for ch in ast.iter_child_nodes(node)]
-    def walk_s(body: list[ast.stmt], extra: set[str]) -> bool:
+        else: [walk_e(ch, b) for ch in ast.iter_child_nodes(node)]
+    def walk_s(body: list[ast.stmt], b: set[str], cls_outer: set[str] | None = None) -> bool:
         for st in body:
             if isinstance(st, (ast.Global, ast.Nonlocal)) or (isinstance(st, ast.ImportFrom) and any(a.name == "*" for a in st.names)): return False
-            if isinstance(st, ast.Import): bound.update(a.asname or a.name.split(".", 1)[0] for a in st.names)
-            elif isinstance(st, ast.ImportFrom): bound.update(a.asname or a.name for a in st.names)
+            if isinstance(st, ast.Import): b.update(a.asname or a.name.split(".", 1)[0] for a in st.names)
+            elif isinstance(st, ast.ImportFrom): b.update(a.asname or a.name for a in st.names)
             elif isinstance(st, (ast.Assign, ast.AnnAssign)):
-                if st.value is not None: walk_e(st.value, extra)
-                for tgt in (st.targets if isinstance(st, ast.Assign) else (st.target,)):
-                    bound.update(n.id for n in ast.walk(tgt) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+                if isinstance(st, ast.AnnAssign): walk_e(st.annotation, b)
+                if st.value is not None: walk_e(st.value, b)
+                tgts = st.targets if isinstance(st, ast.Assign) else (st.target,)
+                for tgt in tgts: walk_e(tgt, b)
+                if st.value is not None:
+                    for tgt in tgts: b.update(n.id for n in ast.walk(tgt) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+            elif isinstance(st, ast.AugAssign):
+                walk_e(st.value, b); walk_e(st.target, b)
+                if isinstance(st.target, ast.Name) and st.target.id not in b: loads.add(st.target.id)
+            elif isinstance(st, ast.Delete):
+                for tgt in st.targets:
+                    walk_e(tgt, b)
+                    for n in ast.walk(tgt):
+                        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Del): b.discard(n.id)
             elif isinstance(st, (*_FN_NODES, ast.ClassDef)):
-                [walk_e(ch, extra) for ch in (st.decorator_list if isinstance(st, _FN_NODES) else (*st.decorator_list, *st.bases, *(k.value for k in st.keywords)))]
-                if isinstance(st, _FN_NODES): [walk_e(d, extra) for d in (*st.args.defaults, *(x for x in st.args.kw_defaults if x is not None))]
-                inner = extra | (_arg_names(st.args) if isinstance(st, _FN_NODES) else set())
-                if not walk_s(st.body, inner): return False
-                bound.add(st.name)
-            else:
-                for ch in ast.iter_child_nodes(st):
-                    if isinstance(ch, ast.expr): walk_e(ch, extra)
-                    elif isinstance(ch, list) and not walk_s(ch, extra): return False
-                    elif isinstance(ch, ast.stmt) and not walk_s([ch], extra): return False
+                [walk_e(ch, b) for ch in (st.decorator_list if isinstance(st, _FN_NODES) else (*st.decorator_list, *st.bases, *(k.value for k in st.keywords)))]
+                if isinstance(st, _FN_NODES):
+                    [walk_e(d, b) for d in (*st.args.defaults, *(x for x in st.args.kw_defaults if x is not None), *(a.annotation for a in (*st.args.posonlyargs, *st.args.args, *st.args.kwonlyargs, st.args.vararg, st.args.kwarg) if a and a.annotation), *([st.returns] if st.returns else ()))]
+                base = cls_outer if (isinstance(st, _FN_NODES) and cls_outer is not None) else b
+                inner = set(base) | (_arg_names(st.args) if isinstance(st, _FN_NODES) else set())
+                if not walk_s(st.body, inner, set(b) if isinstance(st, ast.ClassDef) else None): return False
+                b.add(st.name)
+            elif isinstance(st, ast.If):
+                walk_e(st.test, b)
+                if not walk_s(st.body, set(b)) or not walk_s(st.orelse, set(b)): return False
+            elif isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+                is_f = isinstance(st, (ast.For, ast.AsyncFor)); walk_e(st.iter if is_f else st.test, b); bl = set(b)
+                if is_f: walk_e(st.target, b); bl.update(n.id for n in ast.walk(st.target) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+                if not walk_s(st.body, bl) or not walk_s(st.orelse, set(b)): return False
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                bw = set(b)
+                for it in st.items:
+                    walk_e(it.context_expr, bw)
+                    if it.optional_vars is not None: walk_e(it.optional_vars, bw); bw.update(n.id for n in ast.walk(it.optional_vars) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+                if not walk_s(st.body, bw): return False
+            elif isinstance(st, (ast.Try, ast.TryStar)):
+                bt = set(b)
+                if not walk_s(st.body, bt): return False
+                for hd in st.handlers:
+                    if hd.type is not None: walk_e(hd.type, b)
+                    if not walk_s(hd.body, set(b) | ({hd.name} if hd.name else set())): return False
+                if (st.orelse and not walk_s(st.orelse, set(bt))) or (st.finalbody and not walk_s(st.finalbody, set(b))): return False
+            elif isinstance(st, ast.Match):
+                walk_e(st.subject, b)
+                for mc in st.cases:
+                    for pn in ast.walk(mc.pattern):
+                        if isinstance(pn, ast.MatchValue): walk_e(pn.value, b)
+                        elif isinstance(pn, ast.MatchClass): walk_e(pn.cls, b)
+                        elif isinstance(pn, ast.MatchMapping): [walk_e(k, b) for k in pn.keys]
+                    bm = b | {nm for pn in ast.walk(mc.pattern) if (nm := (getattr(pn, "name", None) if isinstance(pn, (ast.MatchAs, ast.MatchStar)) else (pn.rest if isinstance(pn, ast.MatchMapping) else None)))}
+                    if mc.guard is not None: walk_e(mc.guard, bm)
+                    if not walk_s(mc.body, bm): return False
+            else: [walk_e(ch, b) for ch in ast.iter_child_nodes(st) if isinstance(ch, ast.expr)]
         return True
-    if not walk_s(stmts, set()): return None
+    if not walk_s(stmts, set()) or (finalbody and not walk_s(list(finalbody), set())): return None
     if exc_type is not None: walk_e(exc_type, set())
     return loads
 def _exc_move_sig(scope: str, cls_recv: tuple[str, str] | None, fn_bound: frozenset[str], try_node: ast.Try | ast.TryStar, h_idx: int, kind: str, ta: _Map, tc: _Map) -> tuple | None:
     if "." not in scope: return None
     parent = scope.rsplit(".", 1)[0]; h = try_node.handlers[h_idx]
-    if (free := _free_loads(try_node.body, h.type)) is None: return None
+    if (free := _free_loads([*try_node.body, *try_node.orelse], h.type, try_node.finalbody)) is None: return None
     recv_ok = cls_recv[1] if cls_recv is not None and cls_recv[0] == parent else None
     if any(nm in fn_bound and nm != recv_ok for nm in free): return None
-    return (parent, recv_ok if recv_ok in free else None, kind, type(try_node).__name__, h.name, tuple(ast.dump(x) for x in try_node.body), ast.dump(h.type) if h.type is not None else "", tuple(ast.dump(x) for x in h.body), tuple(ast.dump(hd.type) if hd.type is not None else "" for hd in try_node.handlers[:h_idx]), tuple(ast.dump(x) for x in try_node.finalbody), tuple(sorted((nm, ta.get(nm), tc.get(nm)) for nm in free)))
+    return (parent, recv_ok if recv_ok in free else None, kind, type(try_node).__name__, h.name, tuple(ast.dump(x) for x in try_node.body), ast.dump(h.type) if h.type is not None else "", tuple(ast.dump(x) for x in h.body), tuple(ast.dump(hd.type) if hd.type is not None else "" for hd in try_node.handlers[:h_idx]), tuple(ast.dump(x) for x in try_node.orelse), tuple(ast.dump(x) for x in try_node.finalbody), tuple(sorted((nm, ta.get(nm), tc.get(nm)) for nm in free)))
 def _const_str(node: ast.AST, c: _Map) -> str | None:
     if isinstance(node, ast.NamedExpr): return _const_str(node.value, c)
     if isinstance(node, ast.Constant): return node.value if isinstance(node.value, str) else (node.value.decode("utf-8", "ignore") if isinstance(node.value, bytes) else None)
@@ -192,7 +232,7 @@ def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, t
             globs, nonlocs, locs = _fn_scope_info(node); [(_shadow(nm, ea, ec)) for nm in locs]
             for nm in globs: [dst.__setitem__(nm, src[nm]) if nm in src else dst.pop(nm, None) for dst, src in ((ea, mod_state[0]), (ec, mod_state[1]))]
             _bind_args(node.args, ea, ec); fn_bound = frozenset(globs | nonlocs | locs | _arg_names(node.args))
-            cls_recv = _dc.get("__cls_recv__") if isinstance(_dc, dict) and "__cls_recv__" in _dc else None
+            cls_recv = _dc["__cls_recv__"] if isinstance(_dc, dict) and "__cls_recv__" in _dc and _dc["__cls_recv__"][1] not in (locs | globs | nonlocs) else None
             scan_stmts(node.body, qname, ea, ec, globs=frozenset(globs), fn_bound=fn_bound, cls_recv=cls_recv)
     def scan_stmts(stmts: list[ast.stmt], scope: str, aliases: _Map, consts: _Map, pending: list | None = None, cls_encl: tuple | None = None, in_cls: bool = False, globs: frozenset[str] = frozenset(), snaps: tuple[list[_Map], list[_Map]] | None = None, jmp: tuple[list[_Map], ...] | None = None, fn_bound: frozenset[str] = frozenset(), cls_recv: tuple[str, str] | None = None) -> tuple[_Map, _Map]:
         a, c = dict(aliases), dict(consts); own = pending is None; pend = [] if own else pending

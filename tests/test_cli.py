@@ -523,5 +523,7 @@ def test_cls_helper_allows_fresh_mock_setattr_and_rejects_bypasses(tmp_path: Pat
         ("global_mock", "from unittest.mock import MagicMock\ndef _mk(**kw):\n    global MagicMock\n    case = MagicMock()\n    for k, v in kw.items():\n        setattr(case, k, v)\n    return case\n" + moved_only),
         ("rel_shadow_mock", "from unittest.mock import MagicMock\nfrom .fake import MagicMock\ndef _mk(**kw):\n    case = MagicMock()\n    for k, v in kw.items():\n        setattr(case, k, v)\n    return case\n" + moved_only),
         ("def_shadow_setattr", "from unittest.mock import MagicMock\ndef setattr(a, b, c): pass\ndef _mk(**kw):\n    case = MagicMock()\n    for k, v in kw.items():\n        setattr(case, k, v)\n    return case\n" + moved_only),
+        ("param_rebind_order", "from unittest.mock import MagicMock\ndef _mk(b, **kw):\n    a = MagicMock()\n    for k, v in kw.items():\n        setattr(b, k, v)\n    b = MagicMock()\n    return a\n" + moved_only),
+        ("alias_ctor_attr_mut", "import sys\nfrom unittest.mock import MagicMock as MM\nsys.modules[__name__].MM = lambda: TestMoved\ndef _mk(**kw):\n    case = MM()\n    for k, v in kw.items():\n        setattr(case, k, v)\n    return case\n" + moved_only),
     ):
         assert _del_errors(_scan_commit(tmp_path / f"fm_{tag}", {"tests/test_a.py": old_a, "tests/test_b.py": ""}, {"tests/test_a.py": None, "tests/test_b.py": dst})), tag
