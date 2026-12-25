@@ -1,12 +1,32 @@
 """Integration tests for the composite GitHub Action defined in action.yml."""
 from __future__ import annotations
-import atexit, json, os, shutil, subprocess, sys, tempfile, threading
+import atexit, json, os, re, shutil, subprocess, sys, tempfile, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from assertgate.cli import _is_ci_workflow
 from assertgate.rules import scan_ci_force_green
 REPO_ROOT, ACTION_YML = Path(__file__).resolve().parents[1], Path(__file__).resolve().parents[1] / "action.yml"
 VALID_COLORS = frozenset({"white", "yellow", "blue", "green", "orange", "red", "purple", "gray-dark"})
+_USES_RE = re.compile(r"^\s*(?:-\s+)?uses:\s*(.+?)\s*$")
+_PINNED_USES_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+def _extract_uses_refs(yaml_text: str) -> list[str]:
+    refs: list[str] = []
+    block_indent: int | None = None
+    for ln in yaml_text.splitlines():
+        stripped = ln.strip()
+        if not stripped: continue
+        indent = len(ln) - len(ln.lstrip())
+        if block_indent is not None:
+            if indent > block_indent: continue
+            block_indent = None
+        if stripped.startswith("#"): continue
+        if m := _USES_RE.match(ln):
+            val = re.sub(r"\s+#.*$", "", m.group(1)).strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'): val = val[1:-1].strip()
+            refs.append(val)
+        elif re.search(r":\s*[|>][-+]?\s*(?:#.*)?$", ln):
+            block_indent = indent
+    return refs
 MOCK_TEST = "from unittest.mock import MagicMock\n\ndef test_only_mock() -> None:\n    m = MagicMock()\n    m.run()\n    m.run.assert_called_once()\n"
 def _extract_step_run_script(step_id: str) -> str:
     lines = ACTION_YML.read_text("utf-8").splitlines()
@@ -84,6 +104,13 @@ def _run_action_step(tmp_path: Path, extra_env: dict[str, str], cwd: Path | None
     env.update({"ASSERTGATE_PYTHON": py_bin, "RUNNER_TEMP": str(runner_tmp), "GITHUB_OUTPUT": str(gh_out), "GITHUB_STEP_SUMMARY": str(gh_sum), **extra_env})
     proc = subprocess.run([_bash_bin(), "-eo", "pipefail", "-c", _extract_scan_run_script()], cwd=str(cwd) if cwd else None, capture_output=True, text=True, env=env, timeout=30)
     return proc, _parse_gh_outputs(gh_out), gh_sum.read_text("utf-8") if gh_sum.exists() else ""
+def test_action_uses_refs_are_sha_pinned() -> None:
+    refs = _extract_uses_refs(ACTION_YML.read_text("utf-8"))
+    assert refs and all(_PINNED_USES_RE.fullmatch(ref) for ref in refs), refs
+    assert _extract_uses_refs("steps:\n  - uses: actions/setup-python@v5\n  - run: |\n      uses: ignored@v1\n  # uses: commented@v1\n  - uses: \"org/repo@0123456789abcdef0123456789abcdef01234567\" # pin\n") == ["actions/setup-python@v5", "org/repo@0123456789abcdef0123456789abcdef01234567"]
+    assert not _PINNED_USES_RE.fullmatch("actions/setup-python@v5")
+    assert not _PINNED_USES_RE.fullmatch("actions/setup-python@A26AF69BE951A213D495A4C3E4E4022E16D87065")
+    assert not _PINNED_USES_RE.fullmatch("actions/setup-python@a26af69")
 def test_action_metadata_and_self_scan() -> None:
     src, scan_script, inst_script = ACTION_YML.read_text("utf-8"), _extract_scan_run_script(), _extract_install_run_script()
     assert _is_ci_workflow("action.yml") and scan_ci_force_green("action.yml", "", src) == []
