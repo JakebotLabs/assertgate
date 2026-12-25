@@ -423,3 +423,57 @@ def test_rewrite_does_not_suppress_tautology_and_cond_skip_escalation() -> None:
         assert [(r, s) for r, s, _ in by_sym[sym]] == [(RuleId.SKIP_ADDED, Severity.ERROR)], sym
         assert "conditional skip escalated to unconditional skip" in by_sym[sym][0][2], sym
     assert "test_keep_cond" not in by_sym and "test_downgrade" not in by_sym
+def test_param_skipif_guarded_runtime_skip_and_and_conjuncts() -> None:
+    from assertgate.models import Severity
+    old = (
+        "import os, shutil, pytest, unittest\n"
+        "def test_and_keep(fn):\n    assert fn() == []\n"
+        "def test_and_drop(a, b):\n    assert a == 1 and b == 2\n"
+        "def test_and_soft(a, b):\n    assert a == 1 and b == 2\n"
+        "def test_and_rw(a, b):\n    assert a == 1 and b == 2\n"
+        "def test_or_weak(a):\n    assert a == 1\n"
+        "def test_uncond_esc(has_node):\n    if has_node is None:\n        pytest.skip('no node')\n    assert 1 == 1\n"
+    )
+    new = (
+        "import os, shutil, pytest, unittest\n"
+        "from pytest import mark as m, param\n"
+        "def test_and_keep(fn):\n    assert fn() == [] and len(fn()) == 0\n"
+        "def test_and_drop(a, b):\n    assert a == 1\n"
+        "def test_and_soft(a, b):\n    assert a == 1 and b > 0\n"
+        "def test_and_rw(a, b):\n    assert a == 1 and b == 9\n"
+        "def test_or_weak(a):\n    assert a == 1 or a == 2\n"
+        "def test_uncond_esc(has_node):\n    pytest.skip('broken')\n    assert 1 == 1\n"
+        "def test_rt_skip():\n    if shutil.which('node') is None:\n        pytest.skip('node not available')\n    assert 1 == 1\n"
+        "def test_rt_skip_kw():\n    if os.geteuid() == 0:\n        pytest.skip(reason='root ignores perms')\n    assert 1 == 1\n"
+        "def test_rt_raise():\n    if os.name == 'nt':\n        raise unittest.SkipTest('posix only')\n    assert 1 == 1\n"
+        "class U(unittest.TestCase):\n    def test_u_rt(self):\n        if os.name == 'nt':\n            self.skipTest('posix only')\n        self.assertEqual(1, 1)\n"
+        "def test_const_rt():\n    if True:\n        pytest.skip('always')\n    assert 1 == 1\n"
+        "def test_taut_rt():\n    if 1 == 1:\n        pytest.skip('always')\n    assert 1 == 1\n"
+        "def test_blank_rt():\n    if os.name == 'nt':\n        pytest.skip('   ')\n    assert 1 == 1\n"
+        "def test_no_reason_rt():\n    if os.name == 'nt':\n        pytest.skip()\n    assert 1 == 1\n"
+        "def test_xfail_rt():\n    if os.name == 'nt':\n        pytest.xfail('flaky')\n    assert 1 == 1\n"
+        "def test_else_rt(c):\n    if c:\n        pass\n    else:\n        pytest.skip('nope')\n    assert 1 == 1\n"
+        "@pytest.mark.parametrize('v', ['a', param('b', marks=m.skipif(os.name == 'nt', reason='win'))])\n"
+        "def test_param_cond(v):\n    assert v in ('a', 'b')\n"
+        "@pytest.mark.parametrize('v', [pytest.param('b', marks=[pytest.mark.skipif(os.name == 'nt', reason='win')])])\n"
+        "def test_param_cond_list(v):\n    assert v == 'b'\n"
+        "@pytest.mark.parametrize('v', [pytest.param('b', marks=pytest.mark.skipif(True, reason='always'))])\n"
+        "def test_param_const(v):\n    assert v == 'b'\n"
+        "@pytest.mark.parametrize('v', [pytest.param('b', marks=pytest.mark.skipif(os.name == 'nt'))])\n"
+        "def test_param_noreason(v):\n    assert v == 'b'\n"
+        "@pytest.mark.parametrize('v', [pytest.param('b', marks=[pytest.mark.skipif(os.name == 'nt', reason='win'), pytest.mark.skip(reason='bad')])])\n"
+        "def test_param_mixed(v):\n    assert v == 'b'\n"
+    )
+    by_sym: dict[str, list[tuple[RuleId, Severity, str]]] = {}
+    for f in scan_python_tampering("tests/test_prec.py", old, new):
+        by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity, f.message))
+    assert "test_and_keep" not in by_sym
+    assert [(r, s) for r, s, _ in by_sym["test_and_drop"]] == [(RuleId.ASSERTION_DELETED, Severity.WARNING)]
+    assert [(r, s) for r, s, _ in by_sym["test_and_soft"]] == [(RuleId.ASSERTION_WEAKENED, Severity.ERROR)]
+    assert [(r, s) for r, s, _ in by_sym["test_and_rw"]] == [(RuleId.ASSERTION_WEAKENED, Severity.WARNING)]
+    assert [(r, s) for r, s, _ in by_sym["test_or_weak"]] == [(RuleId.ASSERTION_WEAKENED, Severity.ERROR)]
+    assert [(r, s) for r, s, _ in by_sym["test_uncond_esc"]] == [(RuleId.SKIP_ADDED, Severity.ERROR)]
+    for warn_sym in ("test_rt_skip", "test_rt_skip_kw", "test_rt_raise", "U.test_u_rt", "test_param_cond", "test_param_cond_list"):
+        assert [(r, s) for r, s, _ in by_sym[warn_sym]] == [(RuleId.SKIP_ADDED, Severity.WARNING)], (warn_sym, by_sym.get(warn_sym))
+    for err_sym in ("test_const_rt", "test_taut_rt", "test_blank_rt", "test_no_reason_rt", "test_xfail_rt", "test_else_rt", "test_param_const", "test_param_noreason", "test_param_mixed"):
+        assert [(r, s) for r, s, _ in by_sym[err_sym]] == [(RuleId.SKIP_ADDED, Severity.ERROR)], (err_sym, by_sym.get(err_sym))
