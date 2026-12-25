@@ -517,7 +517,7 @@ def test_tuple_eq_pairs_and_anti_padding() -> None:
 
 def test_parametrize_raises_body_and_derived_local_eff_counts() -> None:
     from assertgate.rules.python_ast import _parse
-    from assertgate.rules.python_tampering import _fn_metrics, _iter_tests
+    from assertgate.rules.python_tampering import _fn_metrics, _iter_tests, _safe_cls_param_seqs
     src = (
         "import pytest\n"
         "@pytest.mark.parametrize('bad', ['', 'x', None])\n"
@@ -528,6 +528,40 @@ def test_parametrize_raises_body_and_derived_local_eff_counts() -> None:
         "def test_overwrite(x):\n    a = prep(x)\n    a = 1\n    assert a == 1\n"
         "@pytest.mark.parametrize('x', [1, 2], True)\n"
         "def test_pos_ind(x):\n    assert run(x) == 1\n"
+        "@pytest.mark.parametrize('x', [1, 2])\n"
+        "def test_with_rebind(x):\n    with clean_cm() as x, pytest.raises(ValueError, match=str(x)):\n        parse('fixed')\n"
+        "@pytest.mark.parametrize('x', [1, 2])\n"
+        "def test_with_taint_rebind(x):\n    with tainted_cm(x) as exc, pytest.raises(ValueError, match=str(exc)):\n        parse('fixed')\n"
     )
     tot = {nm: _fn_metrics(fn, cls, {"pytest": "pytest"}, set())[10] for nm, (fn, cls) in _iter_tests(_parse(src, "t.py")).items()}
-    assert tot == {"test_raises_exc": (6, 3, 0), "test_chain": (3, 0, 3), "test_overwrite": (1, 0, 1), "test_pos_ind": (1, 0, 1)}
+    assert tot == {"test_raises_exc": (6, 3, 0), "test_chain": (3, 0, 3), "test_overwrite": (1, 0, 1), "test_pos_ind": (1, 0, 1), "test_with_rebind": (1, 1, 0), "test_with_taint_rebind": (2, 2, 0)}
+    cls_src = (
+        "import pytest\n"
+        "class TestSafe:\n"
+        "    SAFE_ROWS = [pytest.param('a'), pytest.param('b'), pytest.param('c')]\n"
+        "    @pytest.mark.parametrize('val', SAFE_ROWS)\n"
+        "    def test_ok(self, val):\n        import json\n        assert run(val) == 1\n"
+        "class TestAttrLeak:\n"
+        "    LEAK_ROWS = ['a', 'b']\n"
+        "    @pytest.mark.parametrize('val', LEAK_ROWS)\n"
+        "    def test_bad(self, val):\n        assert run(val) == 1\n"
+        "TestAttrLeak.LEAK_ROWS.clear()\n"
+        "class TestOrder:\n"
+        "    @pytest.mark.parametrize('val', LATE_ROWS)\n"
+        "    def test_early(self, val):\n        assert run(val) == 1\n"
+        "    LATE_ROWS = ['a', 'b', 'c']\n"
+        "class TestImp:\n"
+        "    from pytest import mark as m\n"
+        "    IMP_ROWS = ['a', 'b', pytest.param('c', marks=m.skip(reason='off'))]\n"
+        "    @pytest.mark.parametrize('val', IMP_ROWS)\n"
+        "    def test_imp(self, val):\n        assert run(val) == 1\n"
+        "class TestWalrus:\n"
+        "    WAL_ROWS = ['a', 'b', 'c']\n"
+        "    def helper(self, x=(pytest := Fake)):\n        pass\n"
+        "    @pytest.mark.parametrize('val', WAL_ROWS)\n"
+        "    def test_wal(self, val):\n        assert run(val) == 1\n"
+    )
+    tree = _parse(cls_src, "c.py")
+    assert set(_safe_cls_param_seqs(tree, tree.body[1], {"pytest": "pytest"})) == {"SAFE_ROWS"}
+    for idx in (2, 4, 5, 6):
+        assert _safe_cls_param_seqs(tree, tree.body[idx], {"pytest": "pytest"}) == {}, idx

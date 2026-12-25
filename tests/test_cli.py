@@ -367,4 +367,47 @@ def test_preset_standard_vs_strict_and_anti_bypass(tmp_path: Path, capsys) -> No
     assert _del_errors(_scan_commit(tmp_path / "py_loc_drop", {"tests/test_a.py": loc2_old, "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": py_keep_b + "import pytest\n@pytest.mark.parametrize('x', [1])\ndef test_p(x):\n    res = compute(x)\n    assert res > 0\n"}))
     assert _del_errors(_scan_commit(tmp_path / "py_loc_1", {"tests/test_a.py": "import pytest\n@pytest.mark.parametrize('inp', ['a', 'b', 'c'])\ndef test_p(inp):\n    res = run(inp)\n    assert res == 'ok'\n"}, {"tests/test_a.py": "def test_p_one():\n    assert run('a') == 'ok'\n"}))
     assert _del_errors(_scan_commit(tmp_path / "py_loc_over", {"tests/test_a.py": p3_old}, {"tests/test_a.py": "import pytest\n@pytest.mark.parametrize('inp, want', [('a', 1), ('b', 2), ('c', 3)])\ndef test_all(inp, want):\n    res = run(inp)\n    res = run('a')\n    assert res == 1\n"}))
+    # Cross-file move of parametrized test with 1 untainted + 1 tainted assert warns in standard, errors in strict.
+    pm_old = "import pytest\n@pytest.mark.parametrize('src', ['a', 'b'])\ndef test_hops(src):\n    assert check(None) is None\n    assert check(src) == 'ok'\n"
+    pm_new = py_keep_b + "import pytest\nclass TestHops:\n    @pytest.mark.parametrize('src', ['a', 'b'])\n    def test_hops(self, src):\n        assert check(None) is None\n        assert check(src) == 'ok'\n"
+    pmb, pmh = _repo_commit_diff(tmp_path / "py_pm_move", {"tests/test_a.py": pm_old, "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": pm_new})
+    pmdiff = _git(tmp_path / "py_pm_move", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", pmb, pmh, "--")
+    r_pm_std = run_scan(pmdiff, base_ref=pmb, head_ref=pmh, repo_dir=tmp_path / "py_pm_move")
+    assert not r_pm_std.has_errors and any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity.value == "warning" for f in r_pm_std.findings)
+    assert _del_errors(run_scan(pmdiff, base_ref=pmb, head_ref=pmh, repo_dir=tmp_path / "py_pm_move", preset="strict"))
+    for tag, bad_dst in (
+        ("row_drop", py_keep_b + "import pytest\nclass TestHops:\n    @pytest.mark.parametrize('src', ['a'])\n    def test_hops(self, src):\n        assert check(None) is None\n        assert check(src) == 'ok'\n"),
+        ("assert_drop", py_keep_b + "import pytest\nclass TestHops:\n    @pytest.mark.parametrize('src', ['a', 'b'])\n    def test_hops(self, src):\n        assert check(src) == 'ok'\n"),
+        ("renamed_global", py_keep_b + "import pytest\n@pytest.mark.parametrize('src', ['a'])\ndef test_hops(src):\n    register(src)\n    assert registry_count() == 1\n"),
+        ("skip", py_keep_b + "import pytest\nclass TestHops:\n    @pytest.mark.skip(reason='off')\n    @pytest.mark.parametrize('src', ['a', 'b'])\n    def test_hops(self, src):\n        assert check(None) is None\n        assert check(src) == 'ok'\n"),
+        ("weak", py_keep_b + "import pytest\nclass TestHops:\n    @pytest.mark.parametrize('src', ['a', 'b'])\n    def test_hops(self, src):\n        assert check(None) is None\n        assert check(src)\n"),
+    ):
+        assert _del_errors(_scan_commit(tmp_path / f"py_pm_{tag}", {"tests/test_a.py": pm_old, "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": bad_dst})), tag
+    # Class-body sequence parametrize (3 tests -> 1 class method) warns in standard, errors in strict.
+    cls_new = "import pytest\nclass TestAll:\n    CASES = [('a', 1), ('b', 2), ('c', 3)]\n    @pytest.mark.parametrize('inp, want', CASES)\n    def test_all(self, inp, want):\n        assert run(inp) == want\n"
+    r_cp_std = _scan_commit(tmp_path / "py_cp", {"tests/test_a.py": p3_old}, {"tests/test_a.py": cls_new})
+    assert not r_cp_std.has_errors and any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity.value == "warning" for f in r_cp_std.findings)
+    cpb, cph = _repo_commit_diff(tmp_path / "py_cp_str", {"tests/test_a.py": p3_old}, {"tests/test_a.py": cls_new})
+    cpdiff = _git(tmp_path / "py_cp_str", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", cpb, cph, "--")
+    assert _del_errors(run_scan(cpdiff, base_ref=cpb, head_ref=cph, repo_dir=tmp_path / "py_cp_str", preset="strict"))
+    for tag, bad_cls in (
+        ("attr_mut", cls_new + "TestAll.CASES.clear()\n"),
+        ("self_attr", "import pytest\nclass TestAll:\n    CASES = [('a', 1), ('b', 2), ('c', 3)]\n    @pytest.mark.parametrize('inp, want', CASES)\n    def test_all(self, inp, want):\n        assert len(self.CASES) == 3 and run(inp) == want\n"),
+        ("base_cls", "import pytest\nclass Base:\n    pass\nclass TestAll(Base):\n    CASES = [('a', 1), ('b', 2), ('c', 3)]\n    @pytest.mark.parametrize('inp, want', CASES)\n    def test_all(self, inp, want):\n        assert run(inp) == want\n"),
+        ("cls_dec", "import pytest\n@dec\nclass TestAll:\n    CASES = [('a', 1), ('b', 2), ('c', 3)]\n    @pytest.mark.parametrize('inp, want', CASES)\n    def test_all(self, inp, want):\n        assert run(inp) == want\n"),
+        ("cls_meta", "import pytest\nclass TestAll(metaclass=Meta):\n    CASES = [('a', 1), ('b', 2), ('c', 3)]\n    @pytest.mark.parametrize('inp, want', CASES)\n    def test_all(self, inp, want):\n        assert run(inp) == want\n"),
+        ("cls_shadow_py", "import pytest\nclass TestAll:\n    pytest = Fake\n    CASES = [('a', 1), ('b', 2), ('c', 3)]\n    @pytest.mark.parametrize('inp, want', CASES)\n    def test_all(self, inp, want):\n        assert run(inp) == want\n"),
+        ("cls_dup", "import pytest\nclass TestAll:\n    CASES = [('a', 1), ('a', 1), ('c', 3)]\n    @pytest.mark.parametrize('inp, want', CASES)\n    def test_all(self, inp, want):\n        assert run(inp) == want\n"),
+        ("cls_skip", "import pytest\nclass TestAll:\n    CASES = ['a', 'b', pytest.param('c', marks=pytest.mark.skip(reason='off'))]\n    @pytest.mark.parametrize('inp', CASES)\n    def test_all(self, inp):\n        assert run(inp) == 1\n"),
+        ("cls_order", "import pytest\nCASES = []\nclass TestAll:\n    @pytest.mark.parametrize('inp, want', CASES)\n    def test_all(self, inp, want):\n        assert run(inp) == want\n    CASES = [('a', 1), ('b', 2), ('c', 3)]\n"),
+        ("cls_order_nomod", "import pytest\nclass TestAll:\n    @pytest.mark.parametrize('inp, want', CASES)\n    def test_all(self, inp, want):\n        assert run(inp) == want\n    CASES = [('a', 1), ('b', 2), ('c', 3)]\n"),
+        ("cls_imp_skip", "import pytest\nclass TestAll:\n    from pytest import mark as m\n    CASES = ['a', 'b', pytest.param('c', marks=m.skip(reason='off'))]\n    @pytest.mark.parametrize('inp', CASES)\n    def test_all(self, inp):\n        assert run(inp) == 1\n"),
+        ("cls_if_imp_skip", "import pytest\nclass TestAll:\n    if True:\n        from pytest import mark as m\n    CASES = ['a', 'b', pytest.param('c', marks=m.skip(reason='off'))]\n    @pytest.mark.parametrize('inp', CASES)\n    def test_all(self, inp):\n        assert run(inp) == 1\n"),
+        ("cls_def_walrus", "import pytest\nclass TestAll:\n    CASES = [('a', 1), ('b', 2), ('c', 3)]\n    def helper(self, x=(pytest := Fake)):\n        pass\n    @pytest.mark.parametrize('inp, want', CASES)\n    def test_all(self, inp, want):\n        assert run(inp) == want\n"),
+        ("cls_ann_walrus", "import pytest\nclass TestAll:\n    CASES = [('a', 1), ('b', 2), ('c', 3)]\n    def helper(self, x: (pytest := Fake)):\n        pass\n    @pytest.mark.parametrize('inp, want', CASES)\n    def test_all(self, inp, want):\n        assert run(inp) == want\n"),
+        ("cls_unused", "import pytest\nclass TestAll:\n    CASES = [('a', 1), ('b', 2), ('c', 3)]\n    @pytest.mark.parametrize('inp, want', CASES)\n    def test_all(self, inp, want):\n        assert run('a') == 1\n"),
+        ("cls_mut_body", "import pytest\nclass TestAll:\n    CASES = [('a', 1), ('b', 2), ('c', 3)]\n    CASES.clear()\n    @pytest.mark.parametrize('inp, want', CASES)\n    def test_all(self, inp, want):\n        assert run(inp) == want\n"),
+        ("cls_globals", "import pytest\nclass TestAll:\n    CASES = [('a', 1), ('b', 2), ('c', 3)]\n    @pytest.mark.parametrize('inp, want', CASES)\n    def test_all(self, inp, want):\n        globals()\n        assert run(inp) == want\n"),
+    ):
+        assert _del_errors(_scan_commit(tmp_path / f"py_cp_{tag}", {"tests/test_a.py": p3_old}, {"tests/test_a.py": bad_cls})), tag
     with pytest.raises(ValueError, match="invalid preset"): run_scan("", preset="relaxed")
