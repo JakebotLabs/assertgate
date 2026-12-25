@@ -85,9 +85,29 @@ def _is_reasoned_cond_skip(dec: ast.AST, aliases: dict[str, str]) -> bool:
     conds = (list(dec.args) or ([kw["condition"]] if "condition" in kw else [])) if res == "pytest.mark.skipif" else ([dec.args[0]] if dec.args else ([kw["condition"]] if "condition" in kw else []))
     reason = kw.get("reason") if res == "pytest.mark.skipif" else (dec.args[1] if len(dec.args) > 1 else kw.get("reason"))
     return bool(conds) and isinstance(reason, ast.Constant) and isinstance(reason.value, str) and bool(reason.value.strip()) and all(not _const_val(c)[0] and not _bool_val(c, True) and not _bool_val(c, False) for c in conds)
+def _has_reason_arg(call: ast.Call) -> bool:
+    reason = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "reason"), None)
+    return isinstance(reason, ast.Constant) and isinstance(reason.value, str) and bool(reason.value.strip())
+def _param_cond_skip_funcs(dec: ast.AST, aliases: dict[str, str]) -> set[int]:
+    out: set[int] = set()
+    for n in ast.walk(dec):
+        if not (isinstance(n, ast.Call) and _resolve(n.func, aliases) == "pytest.param"): continue
+        for kw in n.keywords:
+            if kw.arg != "marks": continue
+            items = kw.value.elts if isinstance(kw.value, (ast.List, ast.Tuple)) else (kw.value,)
+            for it in items:
+                if isinstance(it, ast.Call) and _is_reasoned_cond_skip(it, aliases): out.add(id(it.func))
+    return out
 def _dec_skip_counts(dec: ast.AST, aliases: dict[str, str]) -> tuple[int, int]:
-    hits = _skip_hits(dec, aliases)
-    return hits, (0 if hits == 1 and _is_reasoned_cond_skip(dec, aliases) else hits)
+    cond_funcs = {id(dec.func)} if isinstance(dec, ast.Call) and _is_reasoned_cond_skip(dec, aliases) else _param_cond_skip_funcs(dec, aliases)
+    tot = uncond = 0
+    for n in ast.walk(dec):
+        if not isinstance(n, ast.Call) and isinstance(n, (ast.Attribute, ast.Name)) and _resolve(n, aliases) in _SKIP_DECORATORS:
+            tot += 1
+            if id(n) not in cond_funcs: uncond += 1
+    return tot, uncond
+def _and_conjuncts(expr: ast.expr) -> list[ast.expr]:
+    return [c for v in expr.values for c in _and_conjuncts(v)] if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.And) else [expr]
 def _cls_skip_counts(cls_node: ast.ClassDef | None, mod_a: dict[str, str], reasoned: set[int]) -> tuple[int, int]:
     if not cls_node or not cls_node.decorator_list or any((cls_node.decorator_list[-1].end_lineno or cls_node.decorator_list[-1].lineno) < ln <= cls_node.lineno for ln in reasoned): return 0, 0
     tot = uncond = 0
@@ -464,7 +484,7 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
             if (entry := cur_fns.get(nm)) is not None and id(entry[0]) not in visited_helpers:
                 visited_helpers.add(id(entry[0])); hfn, ha, henv, hscope = entry; hg, hn, hl = _fn_scope_info(hfn)
                 walk(hfn.body, ha, henv, {k: v for k, v in hscope.items() if k not in (hl | _fn_args(hfn) | hg | hn)}, hg | hn, False)
-    def walk(stmts: list[ast.stmt], base: dict[str, str], local_env: dict[str, ast.expr], outer_fns: dict, scope_gn: set[str], top_level: bool) -> None:
+    def walk(stmts: list[ast.stmt], base: dict[str, str], local_env: dict[str, ast.expr], outer_fns: dict, scope_gn: set[str], top_level: bool, cond_skip: bool = False) -> None:
         nonlocal asserts, raises, skips, uncond_skips, taut; aliases = dict(base); cur_env = dict(local_env); fns = dict(outer_fns)
         for s in stmts:
             if isinstance(s, _FN):
@@ -474,12 +494,13 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
             if isinstance(s, ast.ClassDef): [invoke(ex, fns) for ex in (*s.decorator_list, *s.bases, *(k.value for k in s.keywords))]; fns.pop(s.name, None); _apply_alias(aliases, s); continue
             if isinstance(s, ast.Assert):
                 invoke(s, fns); asserts += 1; taut += int(_bool_val(s.test))
-                if isinstance(s.test, ast.Compare) and len(s.test.ops) == 1 and isinstance(s.test.ops[0], (ast.Eq, ast.Is)):
-                    is_eq = isinstance(s.test.ops[0], ast.Eq)
-                    for env in _row_envs(s.test, cur_env, param_envs):
-                        sig = _pair_sig("eq" if is_eq else "is", s.test.left, s.test.comparators[0], env); add_s(sig, s.lineno)
-                        if is_eq: pair = (_subst_expr(s.test.left, env), _subst_expr(s.test.comparators[0], env)); eq_pairs.setdefault(sig, []).append(pair); full_eq.append(pair)  # type: ignore[arg-type]
-                else: [weak.update(_expr_ops(s.test, env)) for env in _row_envs(s.test, cur_env, param_envs)]
+                for part in _and_conjuncts(s.test):
+                    if isinstance(part, ast.Compare) and len(part.ops) == 1 and isinstance(part.ops[0], (ast.Eq, ast.Is)):
+                        is_eq = isinstance(part.ops[0], ast.Eq)
+                        for env in _row_envs(part, cur_env, param_envs):
+                            sig = _pair_sig("eq" if is_eq else "is", part.left, part.comparators[0], env); add_s(sig, s.lineno)
+                            if is_eq: pair = (_subst_expr(part.left, env), _subst_expr(part.comparators[0], env)); eq_pairs.setdefault(sig, []).append(pair); full_eq.append(pair)  # type: ignore[arg-type]
+                    else: [weak.update(_expr_ops(part, env)) for env in _row_envs(part, cur_env, param_envs)]
             elif isinstance(s, (ast.For, ast.AsyncFor)):
                 invoke(s.iter, fns); ff = {k: v for k, v in fns.items() if k not in {n.id for n in ast.walk(s.target) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}}
                 walk(s.body, _bind(aliases, s.target), cur_env, ff, scope_gn, False); walk(s.orelse, aliases, cur_env, dict(fns), scope_gn, False); [fns.pop(k, None) for k in _block_binds(s)]
@@ -489,10 +510,14 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                     invoke(it.context_expr, wf); raises += int(isinstance(it.context_expr, ast.Call) and bool((r := _resolve_or_self(it.context_expr.func, wa)[1]) and r.rsplit(".", 1)[-1] in _RAISES_SUFFIXES))
                     wa = _bind(wa, it.optional_vars); [wf.pop(n.id, None) for n in (ast.walk(it.optional_vars) if it.optional_vars is not None else ()) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)]
                 walk(s.body, wa, cur_env, wf, scope_gn, False); [fns.pop(k, None) for k in _block_binds(s)]
-            elif isinstance(s, ast.Raise) and s.exc is not None: invoke(s, fns); rh = int(_resolve(s.exc.func if isinstance(s.exc, ast.Call) else s.exc, aliases) == "unittest.SkipTest"); skips += rh; uncond_skips += rh
+            elif isinstance(s, ast.Raise) and s.exc is not None:
+                invoke(s, fns); exc_fn = s.exc.func if isinstance(s.exc, ast.Call) else s.exc
+                rh = int(_resolve(exc_fn, aliases) == "unittest.SkipTest"); skips += rh
+                uncond_skips += 0 if (rh and cond_skip and isinstance(s.exc, ast.Call) and _has_reason_arg(s.exc)) else rh
             elif isinstance(s, ast.Expr) and isinstance(s.value, ast.Call):
                 invoke(s, fns); call = s.value; ch, res = _resolve_or_self(call.func, aliases)
-                if res in _SKIP_CALLS or ch == "self.skipTest": skips += 1; uncond_skips += 1
+                if res in _SKIP_CALLS or ch == "self.skipTest":
+                    skips += 1; uncond_skips += 0 if (cond_skip and res != "pytest.xfail" and _has_reason_arg(call)) else 1
                 elif (cr := _is_callable_raises(call, aliases)) is not None: raises += int(cr)
                 elif ch and ch.startswith("self.assert") and res:
                     leaf = res.rsplit(".", 1)[-1]; asserts += 1; kw = {k.arg: k.value for k in call.keywords if k.arg}; ukw = _UNITTEST_EQ_KW.get(leaf)
@@ -512,6 +537,12 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                 invoke(s, fns); raises += int(isinstance(s.value, ast.Call) and bool(_is_callable_raises(s.value, aliases)))
                 if top_level and s.value is not None and isinstance(tgt := (s.targets[0] if isinstance(s, ast.Assign) and len(s.targets) == 1 else (s.target if isinstance(s, ast.AnnAssign) else None)), ast.Name) and assign_cnt[tgt.id] == 1 and tgt.id not in blocked and not any(isinstance(n, _IMPURE_BIND_NODES) or (isinstance(n, ast.Name) and n.id == tgt.id) for n in ast.walk(s.value)): cur_env[tgt.id] = s.value
                 [fns.pop(k, None) for k in _block_binds(s)]; _apply_alias(aliases, s)
+            elif isinstance(s, ast.If):
+                invoke(s.test, fns)
+                is_rt = not _const_val(s.test)[0] and not _bool_val(s.test, True) and not _bool_val(s.test, False)
+                walk(s.body, aliases, cur_env, dict(fns), scope_gn, False, cond_skip or is_rt)
+                walk(s.orelse, aliases, cur_env, dict(fns), scope_gn, False, cond_skip)
+                [fns.pop(k, None) for k in _block_binds(s)]
             elif isinstance(s, _COMPOUND):
                 [invoke(ex, fns) for attr in ("test", "subject") if (ex := getattr(s, attr, None)) is not None]
                 [walk(sub, aliases, cur_env, dict(fns), scope_gn, False) for attr in ("body", "orelse", "finalbody") if isinstance(sub := getattr(s, attr, None), list)]
