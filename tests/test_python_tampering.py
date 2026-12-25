@@ -428,7 +428,11 @@ def test_param_skipif_guarded_runtime_skip_and_and_conjuncts() -> None:
     old = (
         "import os, shutil, pytest, unittest\n"
         "def test_and_keep(fn):\n    assert fn() == []\n"
+        "def test_and_compact(a, b):\n    assert a == 1\n    assert b == 2\n"
         "def test_and_drop(a, b):\n    assert a == 1 and b == 2\n"
+        "def test_and_taut_pad(a, b):\n    assert a == 1 and b == 2\n"
+        "def test_and_dup_pad(a, b):\n    assert a == 1 and b == 2\n"
+        "def test_and_all_taut():\n    pass\n"
         "def test_and_soft(a, b):\n    assert a == 1 and b == 2\n"
         "def test_and_rw(a, b):\n    assert a == 1 and b == 2\n"
         "def test_or_weak(a):\n    assert a == 1\n"
@@ -438,7 +442,11 @@ def test_param_skipif_guarded_runtime_skip_and_and_conjuncts() -> None:
         "import os, shutil, pytest, unittest\n"
         "from pytest import mark as m, param\n"
         "def test_and_keep(fn):\n    assert fn() == [] and len(fn()) == 0\n"
+        "def test_and_compact(a, b):\n    assert (a == 1 and b == 2)\n"
         "def test_and_drop(a, b):\n    assert a == 1\n"
+        "def test_and_taut_pad(a, b):\n    assert a == 1 and True\n"
+        "def test_and_dup_pad(a, b):\n    assert a == 1 and a == 1\n"
+        "def test_and_all_taut():\n    assert True and True\n"
         "def test_and_soft(a, b):\n    assert a == 1 and b > 0\n"
         "def test_and_rw(a, b):\n    assert a == 1 and b == 9\n"
         "def test_or_weak(a):\n    assert a == 1 or a == 2\n"
@@ -467,8 +475,13 @@ def test_param_skipif_guarded_runtime_skip_and_and_conjuncts() -> None:
     by_sym: dict[str, list[tuple[RuleId, Severity, str]]] = {}
     for f in scan_python_tampering("tests/test_prec.py", old, new):
         by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity, f.message))
-    assert "test_and_keep" not in by_sym
-    assert [(r, s) for r, s, _ in by_sym["test_and_drop"]] == [(RuleId.ASSERTION_DELETED, Severity.WARNING)]
+    assert "test_and_keep" not in by_sym and "test_and_compact" not in by_sym
+    assert [(r, s) for r, s, _ in by_sym["test_and_drop"]] == [(RuleId.ASSERTION_DELETED, Severity.ERROR)]
+    assert "assertions reduced: 2 -> 1" in by_sym["test_and_drop"][0][2]
+    for pad_sym in ("test_and_taut_pad", "test_and_dup_pad"):
+        assert [(r, s) for r, s, _ in by_sym[pad_sym]] == [(RuleId.ASSERTION_DELETED, Severity.ERROR)]
+        assert "assertions reduced: 2 -> 1" in by_sym[pad_sym][0][2]
+    assert [(r, s) for r, s, _ in by_sym["test_and_all_taut"]] == [(RuleId.ASSERTION_WEAKENED, Severity.ERROR)]
     assert [(r, s) for r, s, _ in by_sym["test_and_soft"]] == [(RuleId.ASSERTION_WEAKENED, Severity.ERROR)]
     assert [(r, s) for r, s, _ in by_sym["test_and_rw"]] == [(RuleId.ASSERTION_WEAKENED, Severity.WARNING)]
     assert [(r, s) for r, s, _ in by_sym["test_or_weak"]] == [(RuleId.ASSERTION_WEAKENED, Severity.ERROR)]

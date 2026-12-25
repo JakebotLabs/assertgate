@@ -312,4 +312,14 @@ def test_preset_standard_vs_strict_and_anti_bypass(tmp_path: Path, capsys) -> No
     assert _del_errors(_scan_commit(tmp_path / "py_hollow", {"tests/test_a.py": py_old_a}, {"tests/test_a.py": "def test_h():\n    assert True\n    assert 1 == 1\n"}))
     assert _del_errors(_scan_commit(tmp_path / "py_skip", {"tests/test_a.py": py_old_a}, {"tests/test_a.py": "import pytest\n@pytest.mark.skip(reason='later')\ndef test_s():\n    assert add(10, 20) == 30\n    assert add(5, 6) == 11\n"}))
     assert _del_errors(_scan_commit(tmp_path / "py_skipif", {"tests/test_a.py": py_old_a}, {"tests/test_a.py": "import pytest, sys\n@pytest.mark.skipif(sys.platform == 'win32', reason='win')\ndef test_si():\n    assert add(10, 20) == 30\n    assert add(5, 6) == 11\n"}))
+    # Cross-file move compacting two assert statements into one assert-and passes standard (warns) and fails strict.
+    py_and_b = py_keep_b + "def test_compacted():\n    assert add(1, 2) == 3 and add(2, 3) == 5\n"
+    ab, ah = _repo_commit_diff(tmp_path / "py_and", {"tests/test_a.py": py_old_a, "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": py_and_b})
+    adiff = _git(tmp_path / "py_and", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", ab, ah, "--")
+    r_and_std = run_scan(adiff, base_ref=ab, head_ref=ah, repo_dir=tmp_path / "py_and")
+    assert not r_and_std.has_errors and any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity.value == "warning" for f in r_and_std.findings)
+    assert _del_errors(run_scan(adiff, base_ref=ab, head_ref=ah, repo_dir=tmp_path / "py_and", preset="strict"))
+    # Tautology and duplicate conjuncts in assert-and cannot pad replacement check counts.
+    assert _del_errors(_scan_commit(tmp_path / "py_and_taut", {"tests/test_a.py": py_old_a, "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": py_keep_b + "def test_pad():\n    assert add(1, 2) == 3 and True\n"}))
+    assert _del_errors(_scan_commit(tmp_path / "py_and_dup", {"tests/test_a.py": py_old_a, "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": py_keep_b + "def test_dup():\n    assert add(1, 2) == 3 and add(1, 2) == 3\n"}))
     with pytest.raises(ValueError, match="invalid preset"): run_scan("", preset="relaxed")
