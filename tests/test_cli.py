@@ -410,4 +410,20 @@ def test_preset_standard_vs_strict_and_anti_bypass(tmp_path: Path, capsys) -> No
         ("cls_globals", "import pytest\nclass TestAll:\n    CASES = [('a', 1), ('b', 2), ('c', 3)]\n    @pytest.mark.parametrize('inp, want', CASES)\n    def test_all(self, inp, want):\n        globals()\n        assert run(inp) == want\n"),
     ):
         assert _del_errors(_scan_commit(tmp_path / f"py_cp_{tag}", {"tests/test_a.py": p3_old}, {"tests/test_a.py": bad_cls})), tag
+    # Cross-file move with assertions factored into same-class helper warns in standard, errors in strict.
+    ch_old = "def test_one():\n    assert prep(1) == 200\n    assert prep(2) == 200\n    assert run() == 1\n"
+    ch_new = py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v):\n        assert prep(v) == 200\n    def test_one(self):\n        self._prep(1)\n        for _ in range(1):\n            pass\n        self._prep(2)\n        assert run() == 1\n"
+    chb, chh = _repo_commit_diff(tmp_path / "py_ch", {"tests/test_a.py": ch_old, "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": ch_new})
+    chdiff = _git(tmp_path / "py_ch", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", chb, chh, "--")
+    r_ch_std = run_scan(chdiff, base_ref=chb, head_ref=chh, repo_dir=tmp_path / "py_ch")
+    assert not r_ch_std.has_errors and any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity.value == "warning" for f in r_ch_std.findings)
+    assert _del_errors(run_scan(chdiff, base_ref=chb, head_ref=chh, repo_dir=tmp_path / "py_ch", preset="strict"))
+    for tag, bad_dst in (
+        ("dup_call", py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v):\n        assert prep(v) == 200\n    def test_one(self):\n        self._prep(1)\n        self._prep(1)\n        assert run() == 1\n"),
+        ("early_ret_loop", py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v):\n        assert prep(v) == 200\n    def test_one(self):\n        self._prep(1)\n        for x in items:\n            return\n        self._prep(2)\n        assert run() == 1\n"),
+        ("unawaited", py_keep_b + "class TestMoved:\n    @staticmethod\n    async def _prep(v):\n        assert prep(v) == 200\n    async def test_one(self):\n        self._prep(1)\n        self._prep(2)\n        assert run() == 1\n"),
+        ("alias_setattr", py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v):\n        assert prep(v) == 200\n    def test_one(self):\n        fn = setattr\n        fn(TestMoved, '_prep', lambda v: None)\n        self._prep(1)\n        self._prep(2)\n        assert run() == 1\n"),
+        ("if_helper", py_keep_b + "class TestMoved:\n    @staticmethod\n    def _prep(v):\n        if v:\n            assert prep(v) == 200\n    def test_one(self):\n        self._prep(1)\n        self._prep(2)\n        assert run() == 1\n"),
+    ):
+        assert _del_errors(_scan_commit(tmp_path / f"py_ch_{tag}", {"tests/test_a.py": ch_old, "tests/test_b.py": py_keep_b}, {"tests/test_a.py": None, "tests/test_b.py": bad_dst})), tag
     with pytest.raises(ValueError, match="invalid preset"): run_scan("", preset="relaxed")

@@ -565,3 +565,47 @@ def test_parametrize_raises_body_and_derived_local_eff_counts() -> None:
     assert set(_safe_cls_param_seqs(tree, tree.body[1], {"pytest": "pytest"})) == {"SAFE_ROWS"}
     for idx in (2, 4, 5, 6):
         assert _safe_cls_param_seqs(tree, tree.body[idx], {"pytest": "pytest"}) == {}, idx
+
+def test_safe_cls_helpers_and_bypasses() -> None:
+    from assertgate.rules.python_ast import _parse
+    from assertgate.rules.python_tampering import _cls_helper_eff, _safe_cls_helpers
+    src = (
+        "import pytest\n"
+        "class TestOk:\n"
+        "    @staticmethod\n"
+        "    def _check(v):\n        r = call(v)\n        assert r.status_code == 200\n        return r\n"
+        "    @classmethod\n"
+        "    async def _acheck(cls, v):\n        r = await acall(v)\n        assert r.code == 201 and r.ok is True\n"
+        "    async def test_ok(self):\n"
+        "        self._check(1)\n"
+        "        self._check(1)\n"
+        "        for _ in range(1):\n            pass\n"
+        "        self._check(2)\n"
+        "        item = next(x for x in (await self._acheck(3)) if x)\n"
+        "        self._acheck(4)\n"
+        "        assert item == 1\n"
+        "    @staticmethod\n"
+        "    def test_static(self):\n        self._check(1)\n"
+        "    def test_rebind(self):\n        self._check(1)\n        self = Fake()\n"
+        "class TestUnsafe:\n"
+        "    def _if(self, f):\n        if f:\n            assert ok() == 1\n"
+        "    def _ret(self):\n        return 1\n        assert ok() == 1\n"
+        "    def _taut(self):\n        assert True\n"
+        "    def _gen(self):\n        assert ok() == 1\n        yield 1\n"
+        "    def _skip(self):\n        from pytest import skip as sk\n        assert ok() == 1\n        sk('off')\n"
+        "    def _dup(self):\n        assert ok() == 1\n    if True:\n        def _dup(self):\n            pass\n"
+        "class TestAttr:\n"
+        "    def _h(self):\n        assert ok() == 1\n"
+        "TestAttr._h = lambda self: None\n"
+    )
+    tree = _parse(src, "h.py"); ma = {"pytest": "pytest"}
+    ok_cls = tree.body[1]
+    hlps = _safe_cls_helpers(tree, ok_cls, ma, set())
+    assert hlps == {"_check": (1, 1, False), "_acheck": (2, 2, True)}
+    assert _cls_helper_eff(ok_cls.body[2], hlps, ma) == (4, 4)
+    assert _cls_helper_eff(ok_cls.body[3], hlps, ma) == (0, 0)
+    assert _cls_helper_eff(ok_cls.body[4], hlps, ma) == (0, 0)
+    assert _safe_cls_helpers(tree, tree.body[2], ma, set()) == {}
+    assert _safe_cls_helpers(tree, tree.body[3], ma, set()) == {}
+    dyn_tree = _parse("class TestDyn:\n    def _h(self):\n        assert ok() == 1\ndef f(o, k, v):\n    setattr(o, k, v)\n", "d.py")
+    assert _safe_cls_helpers(dyn_tree, dyn_tree.body[0], ma, set()) == {}

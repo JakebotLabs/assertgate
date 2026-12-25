@@ -276,6 +276,120 @@ def _safe_cls_param_seqs(tree: ast.Module, cls_node: ast.ClassDef, mod_a: dict[s
     dec_binds = frozenset().union(*(_block_binds(st) for st in cls_node.body))
     fns = [(i, st) for i, st in enumerate(cls_node.body) if isinstance(st, _FN) and st.name.startswith("test_")]
     return _finalize_param_seqs(cls_node, cands, store_cnt, blocked, _allowed_param_loads(fns, cands, mod_a, dec_binds), mod_a)
+_CLS_SAFE_DECS = frozenset({"staticmethod", "classmethod"})
+_UNSAFE_HELPER_NAMES = frozenset({"skip", "xfail", "SkipTest", "exit", "quit", "_exit"})
+_UNSAFE_HELPER_CALLS = _SKIP_CALLS | _EXIT_ZERO_CALLS | {"eval", "exec", "globals", "locals", "pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail", "unittest.skip", "unittest.skipIf", "unittest.skipUnless", "unittest.expectedFailure", "unittest.SkipTest", "SkipTest", "skipTest"}
+_ATTR_MUT_CALLS = frozenset({"setattr", "delattr", "__setattr__", "__delattr__"})
+def _has_unsafe_node(root: ast.AST, mod_a: dict[str, str], *, reject_exit: bool = False) -> bool:
+    al = dict(mod_a)
+    for n in ast.walk(root):
+        if not reject_exit and isinstance(n, (ast.Yield, ast.YieldFrom)): return True
+        if isinstance(n, ast.ImportFrom):
+            if any(a.name == "*" for a in n.names): return True
+            if n.module and n.level == 0:
+                for a in n.names:
+                    qual = f"{n.module}.{a.name}"
+                    if qual in _UNSAFE_HELPER_CALLS or a.name in _UNSAFE_HELPER_NAMES: return True
+                    al[a.asname or a.name] = qual
+        elif isinstance(n, ast.Import):
+            for a in n.names: al[a.asname or a.name.split(".", 1)[0]] = a.name if a.asname else a.name.split(".", 1)[0]
+    for n in ast.walk(root):
+        if (reject_exit and isinstance(n, (ast.Return, ast.Raise))) or _is_dyn_ns(n) or _skip_hits(n, al) > 0: return True
+        if isinstance(n, ast.Call) and (_resolve(n.func, al) in _UNSAFE_HELPER_CALLS or ((ch := _chain(n.func)) and ch.rsplit(".", 1)[-1] in ("skipTest", "SkipTest", "eval", "exec"))): return True
+        if not reject_exit and isinstance(n, ast.Raise) and n.exc is not None:
+            exc_n = n.exc.func if isinstance(n.exc, ast.Call) else n.exc
+            if _resolve(exc_n, al) in ("unittest.SkipTest", "SkipTest") or ((ch := _chain(exc_n)) and ch.rsplit(".", 1)[-1] == "SkipTest"): return True
+    return False
+def _count_assert_conjuncts(test: ast.expr) -> tuple[int, int] | None:
+    if _bool_val(test): return None
+    seen: set[object] = set(); chk = strong = 0
+    for part in _and_conjuncts(test):
+        if _bool_val(part): return None
+        if (tpairs := _tuple_eq_pairs(part)) is not None:
+            for ae, be in tpairs:
+                if not _cmp_taut(ast.Eq(), ae, be) and (key := _pair_sig("eq", ae, be)) not in seen:
+                    seen.add(key); chk += 1; strong += 1
+        elif isinstance(part, ast.Compare) and len(part.ops) == 1 and isinstance(part.ops[0], (ast.Eq, ast.Is)):
+            if (key := _pair_sig("eq" if isinstance(part.ops[0], ast.Eq) else "is", part.left, part.comparators[0])) not in seen:
+                seen.add(key); chk += 1; strong += 1
+        elif (key := ("C", ast.dump(part))) not in seen:
+            seen.add(key); chk += 1
+    return (chk, strong) if chk > 0 else None
+def _count_cls_defs(stmts: list[ast.stmt], out: Counter[str]) -> None:
+    for st in stmts:
+        if isinstance(st, (*_FN, ast.ClassDef)): out[st.name] += 1; continue
+        for attr in ("body", "orelse", "finalbody"):
+            if isinstance(sub := getattr(st, attr, None), list): _count_cls_defs(sub, out)
+        for h in getattr(st, "handlers", ()): _count_cls_defs(h.body, out)
+        for mc in getattr(st, "cases", ()): _count_cls_defs(mc.body, out)
+def _safe_cls_helpers(tree: ast.Module, cls_node: ast.ClassDef, mod_a: dict[str, str], reasoned: set[int]) -> dict[str, tuple[int, int, bool]]:
+    if cls_node.bases or cls_node.keywords or cls_node.decorator_list or _has_scope_import(cls_node.body) or _mod_rebound(tree, skip_imports=False)[0]: return {}
+    cands: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {st.name: st for st in cls_node.body if isinstance(st, _FN) and not st.name.startswith("test_")}
+    if not cands: return {}
+    name_cnt: Counter[str] = Counter(); _count_cls_defs(cls_node.body, name_cnt)
+    cls_binds = set().union(*(_block_binds(st) for st in cls_node.body))
+    dyn, cls_stores, _ = _scan_param_scope(cls_node)
+    if dyn or sum(1 for st in tree.body if isinstance(st, (*_FN, ast.ClassDef)) and st.name == cls_node.name) != 1: return {}
+    blocked: set[str] = {nm for nm in cands if name_cnt[nm] != 1 or cls_stores[nm] > 0}
+    checked_attr_refs: set[int] = set()
+    for n in ast.walk(tree):
+        if _is_dyn_ns(n) or (isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.id == cls_node.name): return {}
+        if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.attr in cands: blocked.add(n.attr)
+        if isinstance(n, ast.Call):
+            fn_leaf = n.func.id if isinstance(n.func, ast.Name) else (n.func.attr if isinstance(n.func, ast.Attribute) else "")
+            if fn_leaf in ("eval", "exec") and isinstance(n.func, ast.Name): return {}
+            if fn_leaf in _ATTR_MUT_CALLS:
+                checked_attr_refs.add(id(n.func))
+                if n.keywords or any(isinstance(a, ast.Starred) for a in n.args): return {}
+                is_del = fn_leaf in ("delattr", "__delattr__")
+                attr_arg = n.args[1] if len(n.args) >= (2 if is_del else 3) else (n.args[0] if not is_del and len(n.args) == 2 else None)
+                if not (isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str)): return {}
+                blocked.update({attr_arg.value, attr_arg.value.rsplit(".", 1)[-1]} & cands.keys())
+    if any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in _ATTR_MUT_CALLS and id(n) not in checked_attr_refs for n in ast.walk(tree)): return {}
+    out: dict[str, tuple[int, int, bool]] = {}; mod_rb = _mod_rebound(tree, True)[1]
+    for nm, hfn in cands.items():
+        if nm in blocked or _fn_allows(hfn, reasoned) or len(hfn.decorator_list) > 1 or _has_unsafe_node(hfn, mod_a): continue
+        if hfn.decorator_list:
+            dec = hfn.decorator_list[0]; droot = (_chain(dec) or "").split(".", 1)[0]
+            if _resolve(dec, mod_a) not in _CLS_SAFE_DECS or droot in cls_binds or cls_stores[droot] > 0 or droot in mod_rb: continue
+        chk = strong = 0; seen_h: set[str] = set(); ok = True
+        for st in hfn.body:
+            if isinstance(st, ast.Assert):
+                if (cnt := _count_assert_conjuncts(st.test)) is None: ok = False; break
+                if (key := ast.dump(st.test)) not in seen_h: seen_h.add(key); chk += cnt[0]; strong += cnt[1]
+            elif isinstance(st, (ast.Return, ast.Raise)): break
+            elif not isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Expr, ast.Import, ast.ImportFrom, ast.Pass)): break
+        if ok and chk > 0: out[nm] = (chk, strong, isinstance(hfn, ast.AsyncFunctionDef))
+    return out
+def _cls_helper_eff(fn: ast.FunctionDef | ast.AsyncFunctionDef, helpers: dict[str, tuple[int, int, bool]], mod_a: dict[str, str]) -> tuple[int, int]:
+    if not helpers or any((_resolve(d, mod_a) == "staticmethod") or ((_chain(d) or "").rsplit(".", 1)[-1] == "staticmethod") for d in fn.decorator_list): return 0, 0
+    pos = [*fn.args.posonlyargs, *fn.args.args]
+    if not pos or (recv := pos[0].arg) in set().union(*_fn_scope_info(fn)): return 0, 0
+    chk = strong = 0; seen: set[str] = set(); fa = dict(mod_a)
+    def visit(expr: ast.AST, awaited: bool = False) -> None:
+        nonlocal chk, strong
+        if isinstance(expr, ast.Await): visit(expr.value, isinstance(expr.value, ast.Call)); return
+        if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Attribute) and isinstance(expr.func.value, ast.Name) and expr.func.value.id == recv and (info := helpers.get(expr.func.attr)) is not None and info[2] == awaited:
+                if (ck := ast.dump(expr)) not in seen: seen.add(ck); chk += info[0]; strong += info[1]
+            else: visit(expr.func, False)
+            [visit(a, False) for a in (*expr.args, *(kw.value for kw in expr.keywords))]; return
+        if isinstance(expr, ast.Lambda): return
+        if isinstance(expr, ast.IfExp): visit(expr.test, False); return
+        if isinstance(expr, ast.BoolOp): visit(expr.values[0], False) if expr.values else None; return
+        if isinstance(expr, ast.Compare): visit(expr.left, False); return
+        if isinstance(expr, _COMPS): visit(expr.generators[0].iter, False) if expr.generators else None; return
+        [visit(ch, False) for ch in ast.iter_child_nodes(expr)]
+    for st in fn.body:
+        if isinstance(st, (ast.Import, ast.ImportFrom)): _apply_alias(fa, st); continue
+        if isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)): visit(st.value) if st.value is not None else None
+        elif isinstance(st, ast.Expr): visit(st.value)
+        elif isinstance(st, ast.Assert): visit(st.test)
+        elif isinstance(st, ast.Return): visit(st.value) if st.value is not None else None; break
+        elif isinstance(st, (ast.Raise, ast.Break, ast.Continue)): break
+        elif isinstance(st, (*_FN, ast.ClassDef)): continue
+        elif isinstance(st, _COMPOUND) and _has_unsafe_node(st, fa, reject_exit=True): break
+    return chk, strong
 def _fn_param_count(fn: ast.FunctionDef | ast.AsyncFunctionDef, mod_a: dict[str, str], mod_seqs: dict[str, tuple[str, int, int, list[ast.expr]]] | None) -> tuple[int, frozenset[str]]:
     mult = 1; pnames: set[str] = set(); seqs = mod_seqs or {}
     for d in fn.decorator_list:
@@ -787,7 +901,9 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str) -> tuple
     old_r, reasoned = _scan_allows(old_tree, old_src, path)[1], _scan_allows(new_tree, new_src, path)[1]; old_t, new_t = _iter_tests(old_tree), _iter_tests(new_tree)
     old_seqs, new_seqs = _safe_mod_param_seqs(old_tree, old_a), _safe_mod_param_seqs(new_tree, new_a)
     old_cls_cache: dict[int, dict[str, tuple[str, int, int, list[ast.expr]]]] = {}; new_cls_cache: dict[int, dict[str, tuple[str, int, int, list[ast.expr]]]] = {}
+    old_hlp_cache: dict[int, dict[str, tuple[int, int, bool]]] = {}; new_hlp_cache: dict[int, dict[str, tuple[int, int, bool]]] = {}
     _seqs = lambda tr, ma, ms, cache, cls: ms if cls is None else {**ms, **cache.setdefault(id(cls), _safe_cls_param_seqs(tr, cls, ma))}
+    _hlp_eff = lambda tr, ma, r, cache, cls, fn: (0, 0) if cls is None else _cls_helper_eff(fn, cache.setdefault(id(cls), _safe_cls_helpers(tr, cls, ma, r)), ma)
     mod_skip = _has_module_skip(new_tree, new_a)
     unmatched_new: dict[tuple[str, str, str, str], list[str]] = {}
     [unmatched_new.setdefault(_fn_sig(nfn), []).append(nq) for nq, (nfn, _) in new_t.items() if nq not in old_t]
@@ -799,8 +915,9 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str) -> tuple
         nq = oq if oq in new_t else (b.pop(0) if (b := unmatched_new.get(osig)) else None)
         if nq is None:
             if oa + ora > 0:
+                hc, hs = _hlp_eff(old_tree, old_a, old_r, old_hlp_cache, ocls, ofn)
                 f = Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, ofn.lineno, f"deleted test '{oq}' (asserts={oa} raises={ora})", oq)
-                out.append(f); del_moves.append((path, f, osig, (oa, ora, os_, osk, ot, ousk, o_pm, _skip_dec_sig(ofn, ocls, old_a), o_tot)))
+                out.append(f); del_moves.append((path, f, osig, (oa, ora, os_, osk, ot, ousk, o_pm, _skip_dec_sig(ofn, ocls, old_a), (o_tot[0] + hc, o_tot[1], o_tot[2] + hs))))
             continue
         matched_new.add(nq); nfn, ncls = new_t[nq]
         if nq != oq: renames[f"<module>.{oq}"] = f"<module>.{nq}"
@@ -831,7 +948,9 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str) -> tuple
     for nq, (nfn, ncls) in new_t.items():
         if nq in matched_new or _fn_allows(nfn, reasoned): continue
         nm = _fn_metrics(nfn, ncls, new_a, reasoned, mod_seqs=_seqs(new_tree, new_a, new_seqs, new_cls_cache, ncls))
-        if not mod_skip: add_moves.append((path, nq, _fn_sig(nfn), (nm[0], nm[1], nm[2], nm[5], nm[6], nm[9], nm[11], _skip_dec_sig(nfn, ncls, new_a), nm[10])))
+        if not mod_skip:
+            hc, hs = _hlp_eff(new_tree, new_a, reasoned, new_hlp_cache, ncls, nfn)
+            add_moves.append((path, nq, _fn_sig(nfn), (nm[0], nm[1], nm[2], nm[5], nm[6], nm[9], nm[11], _skip_dec_sig(nfn, ncls, new_a), (nm[10][0] + hc, nm[10][1], nm[10][2] + hs))))
         if nm[5] > 0:
             sk_sev, sk_msg = (Severity.ERROR, "skip/xfail added on new test") if nm[9] > 0 else (Severity.WARNING, "conditional skip added on new test")
             out.append(Finding(RuleId.SKIP_ADDED, sk_sev, path, nfn.lineno, sk_msg, nq))
