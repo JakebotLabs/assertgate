@@ -577,20 +577,28 @@ def _remap_scope(scope: str, renames: dict[str, str]) -> str:
     cur = scope
     while cur not in renames and "." in cur: cur = cur.rsplit(".", 1)[0]
     return renames[cur] + scope[len(cur):] if cur in renames else scope
-def scan_python_tampering(path: str, old_src: str, new_src: str) -> list[Finding]:
-    """Flag deleted tests/assertions, added skips, softened/rewritten checks, and exit(0)."""
+def _has_module_skip(tree: ast.Module, aliases: dict[str, str]) -> bool:
+    return any(isinstance(s, (ast.Assign, ast.AnnAssign)) and s.value is not None and any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in (s.targets if isinstance(s, ast.Assign) else (s.target,))) and _skip_hits(s.value, aliases) > 0 for s in tree.body)
+def _skip_dec_sig(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str]) -> tuple[str, ...]:
+    return tuple(sorted(ast.dump(d) for d in (*(cls_node.decorator_list if cls_node else ()), *fn.decorator_list) if _skip_hits(d, mod_a) > 0))
+def _scan_python_tampering_moves(path: str, old_src: str, new_src: str) -> tuple[list[Finding], list[tuple], list[tuple]]:
+    """Scan Python test tampering and return (findings, deleted_moves, added_moves)."""
     old_tree, new_tree = _parse(old_src, path), _parse(new_src, path); old_a: dict[str, str] = {}; new_a: dict[str, str] = {}
     for s in old_tree.body: _apply_alias(old_a, s)
     for s in new_tree.body: _apply_alias(new_a, s)
     old_r, reasoned = _scan_allows(old_tree, old_src, path)[1], _scan_allows(new_tree, new_src, path)[1]; old_t, new_t = _iter_tests(old_tree), _iter_tests(new_tree)
+    mod_skip = _has_module_skip(new_tree, new_a)
     unmatched_new: dict[tuple[str, str, str, str], list[str]] = {}
     [unmatched_new.setdefault(_fn_sig(nfn), []).append(nq) for nq, (nfn, _) in new_t.items() if nq not in old_t]
-    out: list[Finding] = []; matched_new = {q for q in old_t if q in new_t}; renames: dict[str, str] = {}
+    out: list[Finding] = []; del_moves: list[tuple] = []; add_moves: list[tuple] = []; matched_new = {q for q in old_t if q in new_t}; renames: dict[str, str] = {}
     for oq, (ofn, ocls) in old_t.items():
         oa, ora, os_, _, ow, osk, ot, o_eq, _, ousk = _fn_metrics(ofn, ocls, old_a, old_r)
-        nq = oq if oq in new_t else (b.pop(0) if (b := unmatched_new.get(_fn_sig(ofn))) else None)
+        osig = _fn_sig(ofn)
+        nq = oq if oq in new_t else (b.pop(0) if (b := unmatched_new.get(osig)) else None)
         if nq is None:
-            if oa + ora > 0: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, ofn.lineno, f"deleted test '{oq}' (asserts={oa} raises={ora})", oq))
+            if oa + ora > 0:
+                f = Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, ofn.lineno, f"deleted test '{oq}' (asserts={oa} raises={ora})", oq)
+                out.append(f); del_moves.append((path, f, osig, (oa, ora, os_, osk, ot, ousk, len(_parametrize_envs(ofn, old_a)), _skip_dec_sig(ofn, ocls, old_a))))
             continue
         matched_new.add(nq); nfn, ncls = new_t[nq]
         if nq != oq: renames[f"<module>.{oq}"] = f"<module>.{nq}"
@@ -620,6 +628,7 @@ def scan_python_tampering(path: str, old_src: str, new_src: str) -> list[Finding
     for nq, (nfn, ncls) in new_t.items():
         if nq in matched_new or _fn_allows(nfn, reasoned): continue
         nm = _fn_metrics(nfn, ncls, new_a, reasoned)
+        if not mod_skip: add_moves.append((path, nq, _fn_sig(nfn), (nm[0], nm[1], nm[2], nm[5], nm[6], nm[9], len(_parametrize_envs(nfn, new_a)), _skip_dec_sig(nfn, ncls, new_a))))
         if nm[5] > 0:
             sk_sev, sk_msg = (Severity.ERROR, "skip/xfail added on new test") if nm[9] > 0 else (Severity.WARNING, "conditional skip added on new test")
             out.append(Finding(RuleId.SKIP_ADDED, sk_sev, path, nfn.lineno, sk_msg, nq))
@@ -627,4 +636,7 @@ def scan_python_tampering(path: str, old_src: str, new_src: str) -> list[Finding
     for key, nhs in _exit_zero_hits(new_tree).items():
         ohs = list(old_e.get(key, ())); rem = [nh for nh in nhs if (i := next((j for j, oh in enumerate(ohs) if oh[1] == nh[1] and oh[2] == nh[2]), None)) is None or ohs.pop(i) is None]
         [out.append(Finding(RuleId.EXIT_ZERO_IN_TEST, Severity.ERROR, path, nh[0], "exit(0) added or moved in test file", key[0])) for nh in rem if (i := next((j for j, oh in enumerate(ohs) if not _moved(oh, nh)), None)) is None or ohs.pop(i) is None]
-    return out
+    return out, del_moves, add_moves
+def scan_python_tampering(path: str, old_src: str, new_src: str) -> list[Finding]:
+    """Flag deleted tests/assertions, added skips, softened/rewritten checks, and exit(0)."""
+    return _scan_python_tampering_moves(path, old_src, new_src)[0]
