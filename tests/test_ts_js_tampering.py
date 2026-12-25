@@ -501,3 +501,13 @@ def test_outer_helper_tampering_extract_and_drop() -> None:
     assert [f for f in scan_ts_tampering("a.test.ts", "async function h() { expect(get()).toBe(1); }\nit('t', async (): Promise<void> => { expect(get()).toBe(1); });\n", "async function h() { expect(get()).toBe(1); }\nit('t', async (): Promise<void> => { return h(); });\n") if f.severity == Severity.ERROR] == []
     assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("a.test.ts", "function h() { expect(get()).toBe(1); }\ndescribe('s', () => { it('t', () => { h(); expect(m).toHaveBeenCalled(); }); });\n", "function h() { expect(get()).toBe(1); }\ndescribe('s', () => { if (true) { setup(); } const h = () => {}; it('t', () => { h(); expect(m).toHaveBeenCalled(); }); });\n"))
     assert scan_ts_tampering("a.test.ts", "const fn = Object.assign", "const fn = Object.assign") == []
+    assert [f for f in scan_ts_tampering("a.test.ts", "const x = 1\nimport './setup'\nit('t', () => { expect(get()).toBe(1); })\n", "const x = 1\nimport './setup'\nfunction h() { expect(get()).toBe(1) }\nit('t', () => { h() })\n") if f.severity == Severity.ERROR] == []
+    for bad_new in (
+        "function h() { expect(get()).toBe(1); }\ndescribe('s', () => {\n  const x = 1\n  const h = () => {}\n  it('t', () => { h(); });\n});\n",
+        "async function h() { await expect(get()).resolves.toBe(1).catch(() => {}); }\nit('t', async () => { await h(); });\n",
+        "function h() { expect(get()).toBe(1); }\nit('t', () => { return h()['catch'](() => {}); });\n",
+        "function h() { expect(get()).toBe(1); }\ndescribe('s', () => { const { h }: Foo = make(); it('t', () => { h(); }); });\n",
+        "function h() { expect(get()).toBe(1); }\ndescribe('s', () => { function* h() {} it('t', () => { h(); }); });\n",
+        "const h = () => } expect(get()).toBe(1);\nit('t', () => { h(); });\n",
+    ):
+        assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("a.test.ts", "function h() { expect(get()).toBe(1); }\nit('t', () => { expect(get()).toBe(1); });\n", bad_new))
