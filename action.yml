@@ -53,6 +53,9 @@ inputs:
   format:
     description: "Stdout format (check, json, sarif, or markdown)."
     default: "check"
+  preset:
+    description: "Rule preset (standard or strict)."
+    default: "standard"
   fail-on:
     description: "Minimum severity to fail (error, warning, info, or none)."
     default: "error"
@@ -142,6 +145,7 @@ runs:
         INPUT_CRITIC_ENDPOINT: ${{ inputs.critic-endpoint }}
         INPUT_CRITIC_MODEL: ${{ inputs.critic-model }}
         INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_PRESET: ${{ inputs.preset }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
         EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -202,7 +206,9 @@ runs:
         workspace = env.get("CALLER_WORKSPACE") or os.getcwd()
         _abs = lambda raw: raw if (not raw or os.path.isabs(raw)) else os.path.abspath(os.path.join(workspace, raw))
         fmt, critic_flag = get("INPUT_FORMAT") or "check", (get("INPUT_ENABLE_CRITIC") or "false").lower()
+        preset = get("INPUT_PRESET") or "standard"
         if fmt not in ("check", "json", "sarif", "markdown"): raise SystemExit(fail_early(f"invalid format input: {fmt!r}"))
+        if preset not in ("standard", "strict"): raise SystemExit(fail_early(f"invalid preset input: {preset!r}"))
         if critic_flag not in ("true", "false"): raise SystemExit(fail_early(f"invalid enable-critic input: {critic_flag!r}"))
         diff_file, repo_dir, cloud_url = _abs(get("INPUT_DIFF_FILE")), _abs(env.get("INPUT_REPO_DIR") or "."), get("INPUT_CLOUD_URL")
         ev_base_sha, ev_head_sha, ev_base_ref, ev_pr = get("EVENT_BASE_SHA"), get("EVENT_HEAD_SHA"), get("EVENT_BASE_REF"), get("EVENT_PR_NUMBER")
@@ -213,7 +219,7 @@ runs:
         replay_results, replay_cmd = get("ASSERTGATE_REPLAY_RESULTS"), env.get("INPUT_REPLAY_BASE_TESTS") or ""
         if not replay_results and replay_cmd and (env.get("ASSERTGATE_API_KEY") or env.get("ASSERTGATE_CRITIC_API_KEY")):
             raise SystemExit(fail_early("replay-base-tests requires the isolated replay step when credentials are present"))
-        args = [f"--repo-dir={repo_dir}", f"--fail-mode={get('INPUT_FAIL_MODE') or 'closed'}", f"--fail-on={get('INPUT_FAIL_ON') or 'error'}", "--format=json"]
+        args = [f"--repo-dir={repo_dir}", f"--fail-mode={get('INPUT_FAIL_MODE') or 'closed'}", f"--preset={preset}", f"--fail-on={get('INPUT_FAIL_ON') or 'error'}", "--format=json"]
         pairs = [("--diff-file", diff_file), ("--base", base), ("--head", head), ("--policy-file", _abs(get("INPUT_POLICY_FILE"))), (("--replay-results-file", replay_results) if replay_results else ("--replay-base-tests", replay_cmd)), ("--cloud-url", cloud_url), ("--repo", get("INPUT_REPO")), ("--pr-number", get("INPUT_PR_NUMBER") or (ev_pr if cloud_url else ""))]
         if critic_flag == "true":
             args.append("--enable-critic")

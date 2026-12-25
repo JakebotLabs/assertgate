@@ -33,6 +33,7 @@ _GENERATED_FILE_RE = re.compile(r"(?:\.generated\.[^/]+|\.pb\.(?:ts|py)|_pb2\.py
 _TEST_BAD_RULES = frozenset({RuleId.MOCK_ONLY_THEATER, RuleId.HOLLOW_ASSERTION, RuleId.DESTRUCTIVE_UNSHIMMED, RuleId.SKIP_ADDED})
 _MOD_BAD_RULES = frozenset({RuleId.SUT_MOCKING, RuleId.EXIT_ZERO_IN_TEST})
 _DUP_SYM_RE = re.compile(r"#\d+$")
+_PRESETS = frozenset({"standard", "strict"})
 
 def _norm_rel(path: str) -> str: return posixpath.normpath(path.replace("\\", "/")).lstrip("./")
 def _safe_git_ref(ref: str) -> str:
@@ -176,7 +177,7 @@ def _filter_preexisting_theater(
         out.append(f)
     return out
 
-def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: list[tuple]) -> None:
+def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: list[tuple], *, preset: str = "standard") -> None:
     if not deleted or not added: return
     blocked_syms: dict[str, set[str]] = {}; blocked_mods: set[str] = set()
     for f in report.findings:
@@ -197,7 +198,20 @@ def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: l
             if dest_path == del_path or (dest_path, nq) in used or _is_blocked(dest_path, nq): continue
             if na < oa or nra < ora or nt > ot or bool(os_ - ns) or n_ex < o_ex or nsk > osk or nusk > ousk or (nsk > 0 and n_sk_sig != o_sk_sig): continue
             used.add((dest_path, nq)); suppressed.add(id(finding)); break
-    if suppressed: report.findings = [f for f in report.findings if id(f) not in suppressed]
+    demote_ids: set[int] = set()
+    if preset == "standard":
+        rem_del = [(dp, fn, m) for dp, fn, _, m in deleted if id(fn) not in suppressed]
+        if rem_del:
+            del_checks = sum((m[0] + m[1]) * max(1, m[6]) for _, _, m in rem_del)
+            del_raises = sum(m[1] * max(1, m[6]) for _, _, m in rem_del)
+            del_strong = sum(m[2].total() for _, _, m in rem_del)
+            clean_add = [m for dest_p, nq, _, m in added if (dest_p, nq) not in used and not _is_blocked(dest_p, nq) and m[3] == 0 and m[4] == 0 and m[5] == 0 and (m[0] + m[1]) > 0]
+            add_checks = sum((m[0] + m[1]) * max(1, m[6]) for m in clean_add)
+            add_raises = sum(m[1] * max(1, m[6]) for m in clean_add)
+            add_strong = sum(m[2].total() for m in clean_add)
+            if add_checks > 0 and add_checks >= del_checks and add_raises >= del_raises and add_strong >= del_strong: demote_ids = {id(fn) for _, fn, _ in rem_del}
+    if suppressed or demote_ids:
+        report.findings = [Finding(f.rule_id, Severity.WARNING, f.path, f.line, f.message, f.symbol) if id(f) in demote_ids else f for f in report.findings if id(f) not in suppressed]
 
 def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: ScanReport, moves: tuple[list, list, list, list] | None = None) -> None:
     old_p, new_p = df.old_path or "", df.new_path or ""
@@ -236,9 +250,10 @@ _SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 def _run_scan_with_context(
     diff_text: str, *, base_ref: str | None = None, head_ref: str | None = None, repo_dir: Path | None = None,
     base_sources: Mapping[str, str] | None = None, head_sources: Mapping[str, str] | None = None,
-    policy: CloudPolicyBundle | None = None,
+    policy: CloudPolicyBundle | None = None, preset: str = "standard",
 ) -> tuple[ScanReport, set[str]]:
     """Parse diff_text, run deterministic rules, and return loaded policy paths."""
+    if preset not in _PRESETS: raise ValueError(f"invalid preset: {preset!r}")
     root, files, report = repo_dir or Path.cwd(), parse_unified_diff(diff_text), ScanReport()
     policy_sources: dict[str, str] = dict(head_sources or {})
     moves: tuple[list, list, list, list] = ([], [], [], [])
@@ -249,8 +264,8 @@ def _run_scan_with_context(
         report.errors.extend(errs)
         if df.new_path and df.status != "deleted" and new_src is not None: policy_sources[df.new_path] = new_src
         if not errs and not skipped: _scan_file(df, old_src, new_src, report, moves)
-    _resolve_cross_file_moves(report, moves[0], moves[1])
-    _resolve_cross_file_moves(report, moves[2], moves[3])
+    _resolve_cross_file_moves(report, moves[0], moves[1], preset=preset)
+    _resolve_cross_file_moves(report, moves[2], moves[3], preset=preset)
     if policy is not None:
         if head_ref is not None:
             norm_loaded = {_norm_rel(k) for k in policy_sources}
@@ -269,10 +284,11 @@ def _run_scan_with_context(
     return report, {_norm_rel(k) for k in policy_sources}
 def run_scan(
     diff_text: str, *, base_ref: str | None = None, head_ref: str | None = None, repo_dir: Path | None = None,
-    base_sources: Mapping[str, str] | None = None, head_sources: Mapping[str, str] | None = None, policy: CloudPolicyBundle | None = None,
+    base_sources: Mapping[str, str] | None = None, head_sources: Mapping[str, str] | None = None,
+    policy: CloudPolicyBundle | None = None, preset: str = "standard",
 ) -> ScanReport:
     """Parse diff_text and run all applicable AssertGate deterministic rule packs."""
-    return _run_scan_with_context(diff_text, base_ref=base_ref, head_ref=head_ref, repo_dir=repo_dir, base_sources=base_sources, head_sources=head_sources, policy=policy)[0]
+    return _run_scan_with_context(diff_text, base_ref=base_ref, head_ref=head_ref, repo_dir=repo_dir, base_sources=base_sources, head_sources=head_sources, policy=policy, preset=preset)[0]
 
 def _esc_data(val: str) -> str: return val.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 def _esc_prop(val: str) -> str: return _esc_data(val).replace(":", "%3A").replace(",", "%2C")
@@ -348,6 +364,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--critic-endpoint", default=os.environ.get("ASSERTGATE_CRITIC_ENDPOINT", ""), help="Critic HTTP endpoint URL.")
     ap.add_argument("--critic-model", default=os.environ.get("ASSERTGATE_CRITIC_MODEL", ""), help="Critic model identifier.")
     ap.add_argument("--format", choices=("check", "json", "sarif", "markdown"), default="check", dest="fmt")
+    ap.add_argument("--preset", choices=("standard", "strict"), default="standard", help="Rule preset: standard (warns on deleted tests when replaced by >= clean assertions) or strict (always errors on deleted tests).")
     ap.add_argument("--fail-on", choices=("error", "warning", "info", "none"), default="error")
     args = ap.parse_args(argv)
     repo_dir, cloud_key = Path(args.repo_dir), os.environ.get("ASSERTGATE_API_KEY", "")
@@ -363,7 +380,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.diff_file: diff_text = Path(args.diff_file).read_text("utf-8")
         elif args.base and args.head: diff_text = _git_bytes(repo_dir, ["-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", _safe_git_ref(args.base), _safe_git_ref(args.head), "--"]).decode("utf-8", "replace")
         else: ap.error("provide --diff-file or both --base and --head")
-        report, loaded_paths = _run_scan_with_context(diff_text, base_ref=args.base, head_ref=args.head, repo_dir=repo_dir, policy=policy)
+        report, loaded_paths = _run_scan_with_context(diff_text, base_ref=args.base, head_ref=args.head, repo_dir=repo_dir, policy=policy, preset=args.preset)
         if args.replay_results_file:
             rd = json.loads(Path(args.replay_results_file).read_text("utf-8"))
             report.findings.extend(Finding(RuleId(f["rule_id"]), Severity(f["severity"]), f["path"], int(f["line"]), f["message"], f.get("symbol", "")) for f in rd.get("findings", []))
