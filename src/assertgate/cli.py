@@ -193,8 +193,10 @@ def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: l
     for dest_path, nq, sig, nm in sorted(added, key=lambda x: (x[0], x[1])):
         pool.setdefault(sig, []).append((dest_path, nq, nm))
     suppressed: set[int] = set(); used: set[tuple[str, str]] = set()
-    for del_path, finding, sig, (oa, ora, os_, osk, ot, ousk, o_ex, o_sk_sig) in deleted:
-        for dest_path, nq, (na, nra, ns, nsk, nt, nusk, n_ex, n_sk_sig) in pool.get(sig, ()):
+    for del_path, finding, sig, dm in deleted:
+        oa, ora, os_, osk, ot, ousk, o_ex, o_sk_sig = dm[:8]
+        for dest_path, nq, nm in pool.get(sig, ()):
+            na, nra, ns, nsk, nt, nusk, n_ex, n_sk_sig = nm[:8]
             if dest_path == del_path or (dest_path, nq) in used or _is_blocked(dest_path, nq): continue
             if na < oa or nra < ora or nt > ot or bool(os_ - ns) or n_ex < o_ex or nsk > osk or nusk > ousk or (nsk > 0 and n_sk_sig != o_sk_sig): continue
             used.add((dest_path, nq)); suppressed.add(id(finding)); break
@@ -202,13 +204,12 @@ def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: l
     if preset == "standard":
         rem_del = [(dp, fn, m) for dp, fn, _, m in deleted if id(fn) not in suppressed]
         if rem_del:
-            del_checks = sum((m[0] + m[1]) * max(1, m[6]) for _, _, m in rem_del)
-            del_raises = sum(m[1] * max(1, m[6]) for _, _, m in rem_del)
-            del_strong = sum(m[2].total() for _, _, m in rem_del)
-            clean_add = [m for dest_p, nq, _, m in added if (dest_p, nq) not in used and not _is_blocked(dest_p, nq) and m[3] == 0 and m[4] == 0 and m[5] == 0 and (m[0] + m[1]) > 0]
-            add_checks = sum((m[0] + m[1]) * max(1, m[6]) for m in clean_add)
-            add_raises = sum(m[1] * max(1, m[6]) for m in clean_add)
-            add_strong = sum(m[2].total() for m in clean_add)
+            _add_tot = lambda m: m[8] if len(m) > 8 else ((m[0] + m[1]) * max(1, m[6]), m[1] * max(1, m[6]), m[2].total())
+            _del_tot = lambda m: (max(m[8][0], (m[0] + m[1]) * max(1, m[6])), max(m[8][1], m[1] * max(1, m[6])), max(m[8][2], m[2].total())) if len(m) > 8 else ((m[0] + m[1]) * max(1, m[6]), m[1] * max(1, m[6]), m[2].total())
+            dt = [_del_tot(m) for _, _, m in rem_del]
+            del_checks, del_raises, del_strong = sum(t[0] for t in dt), sum(t[1] for t in dt), sum(t[2] for t in dt)
+            clean_add = [_add_tot(m) for dest_p, nq, _, m in added if (dest_p, nq) not in used and not _is_blocked(dest_p, nq) and m[3] == 0 and m[4] == 0 and m[5] == 0 and (m[0] + m[1]) > 0]
+            add_checks, add_raises, add_strong = sum(t[0] for t in clean_add), sum(t[1] for t in clean_add), sum(t[2] for t in clean_add)
             if add_checks > 0 and add_checks >= del_checks and add_raises >= del_raises and add_strong >= del_strong: demote_ids = {id(fn) for _, fn, _ in rem_del}
     if suppressed or demote_ids:
         report.findings = [Finding(f.rule_id, Severity.WARNING, f.path, f.line, f.message, f.symbol) if id(f) in demote_ids else f for f in report.findings if id(f) not in suppressed]
