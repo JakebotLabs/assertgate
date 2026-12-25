@@ -173,3 +173,17 @@ def test_diff_aware_theater_keeps_modified_copied_unparseable_and_destructive(tm
     ts_keep_new = "// note\n" + ts_keep_old.replace("expect(a(1)).toBe(2);", "expect(a(1)).toBe(2);\n  expect(a(2)).toBe(4);")
     keep_rep = run_scan(_git_diff_pair(tmp_path / "sutok", "tests/worker.test.ts", ts_keep_old, ts_keep_new), base_sources={"tests/worker.test.ts": ts_keep_old}, head_sources={"tests/worker.test.ts": ts_keep_new})
     assert keep_rep.errors == [] and keep_rep.findings == []
+def test_cli_skips_oversized_non_code_file_but_errors_on_oversized_py(tmp_path: Path, capsys) -> None:
+    base = _init_repo(tmp_path)
+    (tmp_path / "uv.lock").write_text("x" * 2_050_000, "utf-8")
+    _git(tmp_path, "add", "uv.lock"); _git(tmp_path, "commit", "-m", "lock")
+    lock_head = _git(tmp_path, "rev-parse", "HEAD")
+    assert main(["--repo-dir", str(tmp_path), "--base", base, "--head", lock_head, "--format", "json"]) == 0
+    lock_data = json.loads(capsys.readouterr().out)
+    assert lock_data["errors"] == [] and lock_data["files_scanned"] == 1
+    (tmp_path / "src/huge.py").write_text("# " + "a" * 2_050_000 + "\n", "utf-8")
+    _git(tmp_path, "add", "src/huge.py"); _git(tmp_path, "commit", "-m", "huge py")
+    py_head = _git(tmp_path, "rev-parse", "HEAD")
+    assert main(["--repo-dir", str(tmp_path), "--base", lock_head, "--head", py_head, "--format", "json"]) == 1
+    py_data = json.loads(capsys.readouterr().out)
+    assert any("src/huge.py" in err and "oversized" in err for err in py_data["errors"])

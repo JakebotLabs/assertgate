@@ -48,6 +48,13 @@ def _is_test_file(path: str) -> bool:
 def _is_src_excluded(path: str) -> bool:
     parts = path.lower().split("/")
     return parts[-1] == "conftest.py" or bool(set(parts[:-1]) & (_TEST_DIRS | _EXCLUDED_SRC_DIRS))
+def _needs_source(df: DiffFile, policy: CloudPolicyBundle | None) -> bool:
+    paths = [p for p in (df.old_path, df.new_path) if p]
+    if any(_is_ci_workflow(p) or _is_py_file(p) or _is_ts_file(p) for p in paths): return True
+    if policy is not None and policy.pinned_test_hashes:
+        norm_pinned = {_norm_rel(k) for k in policy.pinned_test_hashes}
+        if any(_norm_rel(p) in norm_pinned for p in paths): return True
+    return False
 
 def _git_bytes(repo_dir: Path, args: Sequence[str]) -> bytes:
     try: proc = subprocess.run(["git", "-C", str(repo_dir), *args], capture_output=True, check=False, timeout=30)
@@ -201,7 +208,7 @@ def _run_scan_with_context(
     policy_sources: dict[str, str] = dict(head_sources or {})
     for df in files:
         report.files_scanned += 1
-        if df.is_binary: continue
+        if df.is_binary or not _needs_source(df, policy): continue
         old_src, new_src, errs, skipped = _resolve_sources(df, base_ref, head_ref, root, base_sources, head_sources)
         report.errors.extend(errs)
         if df.new_path and df.status != "deleted" and new_src is not None: policy_sources[df.new_path] = new_src

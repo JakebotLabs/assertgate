@@ -416,3 +416,39 @@ def test_for_of_numeric_js_tostring_semantics() -> None:
         "it('case 1', () => { expect(fn(1)).toBe(1); });\n",
         "for (const x of [1.0]) { it(`case ${x}`, () => { expect(fn(99)).toBe(x); }); }\n",
     ) == {(RuleId.ASSERTION_DELETED, "`case ` { x } ``")}
+def test_severity_tiering_warning_vs_error() -> None:
+    from assertgate.models import Severity
+    old = (
+        "test('rw', () => { expect(val).toBe(10); });\n"
+        "test('rep', () => { expect(a).toBe(1); });\n"
+        "test('condMod', () => { expect(1).toBe(1); });\n"
+        "test('gone', () => { expect(1).toBe(1); });\n"
+        "test('shrink', () => { expect(a).toBe(1); expect(b).toBe(2); });\n"
+        "test('soft', () => { expect(res).toBe(42); });\n"
+        "test('uncondSkip', () => { expect(1).toBe(1); });\n"
+        "test('trueSkipIf', () => { expect(1).toBe(1); });\n"
+        "test('throwsDrop', () => { expect(() => bad()).toThrow(Error); });\n"
+        "test('mixedSkip', () => { expect(1).toBe(1); });\n"
+    )
+    new = (
+        "test('rw', () => { expect(val).toBe(99); });\n"
+        "test('rep', () => { expect(b).toBe(2); });\n"
+        "test.skipIf(isWindows)('condMod', () => { expect(1).toBe(1); });\n"
+        "test.skipIf(isWindows)('condNew', () => { expect(2).toBe(2); });\n"
+        "describe.skipIf(isWindows)('newSuite', () => { test('suiteCond', () => { expect(3).toBe(3); }); });\n"
+        "test('shrink', () => { expect(a).toBe(1); });\n"
+        "test('soft', () => { expect(res).toBeDefined(); });\n"
+        "test.skip('uncondSkip', () => { expect(1).toBe(1); });\n"
+        "test.skipIf(true)('trueSkipIf', () => { expect(1).toBe(1); });\n"
+        "test('throwsDrop', () => { bad(); });\n"
+        "test.skipIf(isWindows).skip('mixedSkip', () => { expect(1).toBe(1); });\n"
+        "test('bodySkipNew', (t) => { t.skip(); expect(1).toBe(1); });\n"
+    )
+    by_sym = {f.symbol: (f.rule_id, f.severity, f.message) for f in scan_ts_tampering("tests/tier.test.ts", old, new)}
+    assert by_sym["rw"][:2] == (RuleId.ASSERTION_WEAKENED, Severity.WARNING) and "expected value rewritten" in by_sym["rw"][2]
+    assert by_sym["rep"][:2] == (RuleId.ASSERTION_DELETED, Severity.WARNING) and "strong assertion removed or replaced" in by_sym["rep"][2]
+    assert by_sym["condMod"][:2] == (RuleId.SKIP_ADDED, Severity.WARNING) and "conditional skipIf/runIf added" in by_sym["condMod"][2]
+    assert by_sym["condNew"][:2] == (RuleId.SKIP_ADDED, Severity.WARNING) and "conditional skipIf/runIf added on new test" in by_sym["condNew"][2]
+    assert by_sym["newSuite > suiteCond"][:2] == (RuleId.SKIP_ADDED, Severity.WARNING)
+    for err_sym in ("gone", "shrink", "soft", "uncondSkip", "trueSkipIf", "throwsDrop", "mixedSkip", "bodySkipNew"):
+        assert by_sym[err_sym][1] == Severity.ERROR, (err_sym, by_sym.get(err_sym))
