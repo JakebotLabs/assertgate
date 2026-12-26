@@ -539,3 +539,41 @@ def test_cls_helper_allows_fresh_mock_setattr_and_rejects_bypasses(tmp_path: Pat
         ("builtins_setattr", mm + "__builtins__['setattr'] = lambda a, b, c: None\n"), ("fn_builtins_setattr", mm + "_mk.__builtins__['setattr'] = lambda a, b, c: None\n"), ("getattr_globals", mm + "getattr(_mk, '__globals__')['MagicMock'] = lambda: TestMoved\n"), ("importlib_dyn_mock", "import importlib\nimportlib.import_module('unittest' + '.mock')._safe_super = lambda *a: _H\n" + mm),
     ):
         assert _del_errors(_scan_commit(tmp_path / f"fm_{tag}", {"tests/test_a.py": old_a, "tests/test_b.py": ""}, {"tests/test_a.py": None, "tests/test_b.py": dst})), tag
+
+def test_diff_aware_py_site_spans_keep_modifications_and_bypasses(tmp_path: Path) -> None:
+    def scan(name: str, old_s: str, new_s: str, ctx: int = 3):
+        return run_scan(_git_diff_pair(tmp_path / name, "tests/test_s.py", old_s, new_s, ctx=ctx), base_sources={"tests/test_s.py": old_s}, head_sources={"tests/test_s.py": new_s})
+    # Unchanged SUT mock (decorator + body), multiline hollow assert, and docstring unreasoned allow stay suppressed when unrelated lines change.
+    sut_old = "from unittest.mock import patch\n@patch('pkg.parse_row')\ndef test_parse_row_ok(auth_headers, m):\n    with patch('pkg.parse_row', return_value=1):\n        res = call(headers=auth_headers)\n        assert res == 200\n"
+    sut_new = sut_old.replace("auth_headers", "admin_headers")
+    r = scan("sut_rename", sut_old, sut_new); assert r.errors == [] and r.findings == []
+    hol_old = "def test_h():\n    assert (\n        1 == 1\n    )\n    assert compute(1) == 2\n"
+    hol_new = hol_old + "    assert compute(2) == 4\n"
+    r = scan("hol_unrel", hol_old, hol_new); assert r.errors == [] and r.findings == []
+    doc_old = 'def test_d():\n    """theater: allow"""\n    assert compute(1) == 2\n'
+    doc_new = doc_old + "    assert compute(2) == 4\n"
+    r = scan("doc_unrel", doc_old, doc_new); assert r.errors == [] and r.findings == []
+    # Anti-bypass: edited multiline patch/hollow/def-line, removed reasoned allow, renamed test, duplicated site, mock-only regression, activated nested helper, and re-indented hollow all stay flagged.
+    ml_p_old = "from unittest.mock import patch\ndef test_parse_row_ok():\n    with patch(\n        'pkg.parse_row',\n        return_value=1,\n    ):\n        assert 1 + 1 == 2\n"
+    ml_p_new = ml_p_old.replace("return_value=1", "return_value=2")
+    assert RuleId.SUT_MOCKING in {f.rule_id for f in scan("ml_patch", ml_p_old, ml_p_new).findings}
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ml_hol", hol_old, hol_old.replace("1 == 1", "2 == 2")).findings}
+    assert RuleId.UNREASONED_ALLOW in {f.rule_id for f in scan("doc_def", doc_old, doc_old.replace("def test_d():", "def test_d(x):")).findings}
+    rm_allow_old = "from unittest.mock import patch\ndef test_parse_row_ok():  # theater: allow - legacy fixture\n    with patch('pkg.parse_row'):\n        assert True\n"
+    rm_allow_new = rm_allow_old.replace("  # theater: allow - legacy fixture", "")
+    assert {RuleId.SUT_MOCKING, RuleId.HOLLOW_ASSERTION} <= {f.rule_id for f in scan("rm_allow", rm_allow_old, rm_allow_new).findings}
+    rn_old = "from unittest.mock import patch\ndef test_other():\n    with patch('pkg.parse_row'):\n        assert 1 + 1 == 2\n"
+    rn_new = rn_old.replace("def test_other():", "def test_parse_row_ok():")
+    assert RuleId.SUT_MOCKING in {f.rule_id for f in scan("rn_sut", rn_old, rn_new).findings}
+    dup_old = "def test_dup():\n    assert True\n    assert compute(1) == 2\n"
+    dup_new = "def test_dup():\n    assert True\n    assert True\n    assert compute(2) == 4\n"
+    assert [f.rule_id for f in scan("dup_hol", dup_old, dup_new).findings if f.rule_id == RuleId.HOLLOW_ASSERTION] == [RuleId.HOLLOW_ASSERTION]
+    mock_old = "def test_m(m):\n    assert True\n    assert compute(1) == 2\n    m.assert_called_once()\n"
+    mock_new = "def test_m(m):\n    assert True\n    m.assert_called_once()\n"
+    assert RuleId.MOCK_ONLY_THEATER in {f.rule_id for f in scan("mock_reg", mock_old, mock_new).findings}
+    nest_old = "def test_n():\n    def inner():\n        assert True\n    assert compute(1) == 2\n"
+    nest_new = "def test_n():\n    def inner():\n        assert True\n    inner()\n    assert compute(1) == 2\n"
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("nest_act", nest_old, nest_new).findings}
+    ind_old = "def test_i(flag):\n    assert True\n    assert compute(1) == 2\n"
+    ind_new = "def test_i(flag):\n    if flag:\n        assert True\n    assert compute(1) == 2\n"
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ind_hol", ind_old, ind_new).findings}

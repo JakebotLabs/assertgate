@@ -127,14 +127,18 @@ def _valid_reason(raw: str) -> bool:
     cleaned = raw.strip().lstrip("-:;=,/. ")
     return cleaned.lower() not in _PLACEHOLDER_REASONS and bool(_WORD_RE.search(cleaned))
 
-def _scan_allows(tree: ast.Module, source: str, path: str) -> tuple[list[Finding], set[int]]:
+def _scan_allows(tree: ast.Module, source: str, path: str, *, site_spans: dict[int, tuple[int, int]] | None = None) -> tuple[list[Finding], set[int]]:
     findings, reasoned = [], set()
     for tok in tokenize.generate_tokens(io.StringIO(source).readline):
         if tok.type == tokenize.COMMENT and (m := _ALLOW_RE.search(tok.string)):
             (reasoned.add(tok.start[0]) if _valid_reason(m.group(1)) else findings.append(Finding(RuleId.UNREASONED_ALLOW, Severity.ERROR, path, tok.start[0], "allow marker missing reason")))
     for qname, fn in _iter_test_fns(tree):
         if m := _ALLOW_RE.search(ast.get_docstring(fn, clean=False) or ""):
-            (reasoned.add(fn.lineno) if _valid_reason(m.group(1)) else findings.append(Finding(RuleId.UNREASONED_ALLOW, Severity.ERROR, path, fn.lineno, "allow marker missing reason", qname)))
+            if _valid_reason(m.group(1)): reasoned.add(fn.lineno)
+            else:
+                f = Finding(RuleId.UNREASONED_ALLOW, Severity.ERROR, path, fn.lineno, "allow marker missing reason", qname)
+                findings.append(f)
+                if site_spans is not None: site_spans[id(f)] = (fn.lineno, fn.body[0].end_lineno or fn.body[0].lineno)
     return findings, reasoned
 
 def _fn_allows(fn: ast.FunctionDef | ast.AsyncFunctionDef, reasoned: set[int]) -> bool:
@@ -175,7 +179,7 @@ def _called_names(stmts: list[ast.stmt]) -> set[str]:
                 elif isinstance(n.func, ast.Attribute): names.add(n.func.attr)
     return names
 
-def _analyze_fn_body(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[int, int, list[int]]:
+def _analyze_fn_body(fn: ast.FunctionDef | ast.AsyncFunctionDef, hollow_spans: list[tuple[int, int]] | None = None) -> tuple[int, int, list[int]]:
     mock_n = real_n = 0
     hollow_lines: list[int] = []
     def walk_stmts(stmts: list[ast.stmt], active_calls: set[str]) -> None:
@@ -187,7 +191,7 @@ def _analyze_fn_body(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[int, i
                 continue
             elif isinstance(s, ast.Assert):
                 if _is_mock_expr(s.test): mock_n += 1
-                elif _is_hollow_assert(s.test): hollow_lines.append(s.lineno)
+                elif _is_hollow_assert(s.test): hollow_lines.append(s.lineno); (hollow_spans.append((s.lineno, s.end_lineno or s.lineno)) if hollow_spans is not None else None)
                 else: real_n += 1
             elif isinstance(s, (ast.With, ast.AsyncWith)):
                 real_n += sum(1 for item in s.items if isinstance(item.context_expr, ast.Call) and (ch := _chain(item.context_expr.func)) and ch.rsplit(".", 1)[-1] in _RAISES_SUFFIXES)
@@ -200,7 +204,7 @@ def _analyze_fn_body(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[int, i
                     if len(s.value.args) > idx and not (isinstance(s.value.args[idx], ast.Constant) and s.value.args[idx].value is None):
                         real_n += 1
                 elif ch.startswith("self.assert"):
-                    if leaf == "assertTrue" and s.value.args and isinstance(s.value.args[0], ast.Constant) and bool(s.value.args[0].value): hollow_lines.append(s.lineno)
+                    if leaf == "assertTrue" and s.value.args and isinstance(s.value.args[0], ast.Constant) and bool(s.value.args[0].value): hollow_lines.append(s.lineno); (hollow_spans.append((s.lineno, s.end_lineno or s.lineno)) if hollow_spans is not None else None)
                     elif any(_is_mock_expr(op) for op in _unittest_assert_operands(leaf, s.value)): mock_n += 1
                     else: real_n += 1
             else:
@@ -218,7 +222,7 @@ def _matches_sut(sut: str, target: str, root: str | None) -> bool:
     if len(target) < 4 or root in _STDLIB_MOCK_ROOTS: return False
     return sut[len(target) + 1:].split("_", 1)[0] in _SUT_NEXT_TOKENS
 
-def _check_sut_mock(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, path: str) -> list[Finding]:
+def _check_sut_mock(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, path: str, *, site_spans: dict[int, tuple[int, int]] | None = None) -> list[Finding]:
     sut = fn.name.removeprefix("test_")
     if len(sut) < 3: return []
     out: list[Finding] = []
@@ -241,7 +245,9 @@ def _check_sut_mock(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, path
                 else:
                     root, target = (arg.value.split(".", 1)[0] if "." in arg.value else None), arg.value.rsplit(".", 1)[-1]
         if target and _matches_sut(sut, target, root):
-            out.append(Finding(RuleId.SUT_MOCKING, Severity.ERROR, path, n.lineno, f"patches test target '{target}'", qname))
+            f = Finding(RuleId.SUT_MOCKING, Severity.ERROR, path, n.lineno, f"patches test target '{target}'", qname)
+            out.append(f)
+            if site_spans is not None: site_spans[id(f)] = (n.lineno, n.end_lineno or n.lineno)
     return out
 
 def _default_scope() -> _Scope:
@@ -1370,19 +1376,27 @@ def _test_line_spans(source: str, path: str) -> dict[str, list[tuple[int, int]]]
         spans.setdefault(qname, []).append((min([fn.lineno, *(d.lineno for d in fn.decorator_list)]), fn.end_lineno or fn.lineno))
     return spans
 
-def scan_python_theater(path: str, source: str) -> list[Finding]:
-    """Flag mock-only theater, hollow asserts, SUT mocks, unshimmed ops, and unreasoned allows."""
+def _scan_python_theater_with_sites(path: str, source: str) -> tuple[list[Finding], dict[int, tuple[int, int]]]:
     tree = _parse(source, path)
     mod_scope = _module_scope(tree)
     mod_env = _module_env(tree)
     mod_helpers, owners = _module_helpers(tree, mod_env, mod_scope)
-    findings, reasoned = _scan_allows(tree, source, path)
+    site_spans: dict[int, tuple[int, int]] = {}
+    findings, reasoned = _scan_allows(tree, source, path, site_spans=site_spans)
     for qname, fn in _iter_test_fns(tree):
         if _fn_allows(fn, reasoned): continue
-        mock_n, real_n, hollow_lines = _analyze_fn_body(fn)
+        hollow_spans: list[tuple[int, int]] = []
+        mock_n, real_n, hollow_lines = _analyze_fn_body(fn, hollow_spans)
         if mock_n > 0 and real_n == 0:
             findings.append(Finding(RuleId.MOCK_ONLY_THEATER, Severity.ERROR, path, fn.lineno, f"mock_asserts={mock_n} real_asserts=0", qname))
-        findings.extend(Finding(RuleId.HOLLOW_ASSERTION, Severity.ERROR, path, ln, "hollow constant or tautological assertion", qname) for ln in hollow_lines)
-        findings.extend(_check_sut_mock(fn, qname, path))
+        for ln, hsp in zip(hollow_lines, hollow_spans):
+            hf = Finding(RuleId.HOLLOW_ASSERTION, Severity.ERROR, path, ln, "hollow constant or tautological assertion", qname)
+            findings.append(hf)
+            site_spans[id(hf)] = hsp
+        findings.extend(_check_sut_mock(fn, qname, path, site_spans=site_spans))
         if bad := _check_destructive(fn, qname, path, mod_scope, mod_env, mod_helpers, owners.get(id(fn))): findings.append(bad)
-    return findings
+    return findings, site_spans
+
+def scan_python_theater(path: str, source: str) -> list[Finding]:
+    """Flag mock-only theater, hollow asserts, SUT mocks, unshimmed ops, and unreasoned allows."""
+    return _scan_python_theater_with_sites(path, source)[0]
