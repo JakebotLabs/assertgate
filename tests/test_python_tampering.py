@@ -666,6 +666,9 @@ def test_verbatim_tail_split_and_bypasses() -> None:
     a_old = "def test_a():\n    assert f() == 1\n    assert g() == 2\n"
     a_old_async = "async def test_a():\n    assert await f() == 1\n    assert await g() == 2\n"
     assert _scan_python_tampering_moves("a.py", a_old_async, "async def test_a():\n    assert await f() == 1\nasync def test_b():\n    assert await g() == 2\n")[0] == []
+    assert _scan_python_tampering_moves("a.py", "import pytest\npytestmark = pytest.mark.asyncio\n" + a_old, "import pytest\npytestmark = pytest.mark.asyncio\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\n")[0] == []
+    assert _scan_python_tampering_moves("a.py", a_old, "def test_a():\n    assert f() == 1\ndef test_b():\n    assert obj.test_b == 2\n")[0]
+    assert _scan_python_tampering_moves("a.py", "def test_a():\n    assert f() == 1\n    assert obj.test_b == 2\n", "def test_a():\n    assert f() == 1\ndef test_b():\n    assert obj.test_b == 2\n")[0] == []
     bad_cases = [
         ("def test_p(x):\n    assert x > 0\n    assert x < 9\n", "def test_p(x):\n    assert x > 0\ndef test_q():\n    assert x < 9\n"),
         ("def test_v():\n    v = 1\n    assert v == 1\n", "def test_v():\n    v = 1\ndef test_q():\n    assert v == 1\n"),
@@ -690,6 +693,15 @@ def test_verbatim_tail_split_and_bypasses() -> None:
         ("import pytest\ndef test_a():\n    assert f() == 1\n    assert pytest.raises(ValueError, g)\n", "import pytest\nif True:\n    pytest = object()\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert pytest.raises(ValueError, g)\n"),
         ("def test_a():\n    v = 1\n    v = 2\n    if True:\n        del v\n    assert v == 1\n", "def test_a():\n    v = 1\ndef test_b():\n    v = 2\n    if True:\n        del v\n    assert v == 1\n"),
         ("def test_a():\n    import pkg.sub\n    import pkg.other\n    assert pkg.other.x == 1\n    assert pkg.sub.y == 2\n", "def test_a():\n    import pkg.other\n    assert pkg.other.x == 1\ndef test_b():\n    import pkg.other\n    assert pkg.sub.y == 2\n"),
+        ("import pytest\n" + a_old, "import pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\ntest_b.pytestmark = pytest.mark.skip(reason='off')\n"),
+        ("import pytest\n" + a_old, "import pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\ntest_b.pytestmark = [pytest.mark.skip(reason='off')]\n"),
+        ("import pytest\n" + a_old, "import pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\npytest.mark.skip(reason='off')(test_b)\n"),
+        ("import pytest\n" + a_old, "import pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\nm = test_b\nm.pytestmark = pytest.mark.skip(reason='off')\n"),
+        ("import pytest\n" + a_old, "import pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\ndef test_helper():\n    test_b.pytestmark = pytest.mark.skip(reason='off')\n"),
+        ("import pytest, sys\n" + a_old, "import pytest, sys\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\nsys.modules[__name__].test_b.pytestmark = pytest.mark.skip(reason='off')\n"),
+        ("import pytest\n" + a_old, "import pytest\nif True:\n    pytestmark = pytest.mark.skip(reason='off')\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\n"),
+        ("import pytest\n" + a_old, "import pytest\nm = pytest.mark.skip(reason='off')\npytestmark = m\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\n"),
+        ("import pytest\npytestmark = [pytest.mark.asyncio]\n" + a_old, "import pytest\npytestmark = [pytest.mark.asyncio]\npytestmark.append(pytest.mark.skip(reason='off'))\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\n"),
     ]
     for old_c, new_c in bad_cases:
         errs = [f for f in _scan_python_tampering_moves("b.py", old_c, new_c)[0] if f.severity == Severity.ERROR]

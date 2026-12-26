@@ -1285,6 +1285,20 @@ def _split_free_loads(stmts: list[ast.stmt]) -> set[str]:
                     bad_assign.update(nms); assigned.difference_update(nms)
             _collect(st, frozenset(assigned))
     return loads
+def _safe_pytestmark_expr(expr: ast.expr, aliases: dict[str, str]) -> bool:
+    if isinstance(expr, (ast.List, ast.Tuple)): return all(_safe_pytestmark_expr(el, aliases) for el in expr.elts)
+    if isinstance(expr, ast.Call):
+        return (res := _resolve(expr.func, aliases)) is not None and res.startswith("pytest.mark.") and _skip_hits(expr, aliases) == 0 and all(_const_val(a)[0] for a in expr.args) and all(_const_val(k.value)[0] for k in expr.keywords)
+    return isinstance(expr, ast.Attribute) and (res := _resolve(expr, aliases)) is not None and res.startswith("pytest.mark.") and _skip_hits(expr, aliases) == 0
+def _unsafe_split_pytestmark(old_tree: ast.Module, new_tree: ast.Module, old_a: dict[str, str], new_a: dict[str, str]) -> bool:
+    old_pm = {ast.dump(s) for s in old_tree.body if isinstance(s, (ast.Assign, ast.AnnAssign)) and s.value is not None and any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in (s.targets if isinstance(s, ast.Assign) else (s.target,)))}
+    safe_ids: set[int] = set()
+    for st in new_tree.body:
+        if isinstance(st, (ast.Assign, ast.AnnAssign)) and st.value is not None and (tgts := st.targets if isinstance(st, ast.Assign) else (st.target,)) and all(isinstance(t, ast.Name) and t.id == "pytestmark" for t in tgts) and (not isinstance(st, ast.AnnAssign) or st.simple):
+            if _skip_hits(st.value, new_a) > 0: return True
+            if not (_safe_pytestmark_expr(st.value, new_a) or (ast.dump(st) in old_pm and all(old_a.get(nm) == new_a.get(nm) for nm in _split_free_loads([st])))): return True
+            safe_ids.update(id(t) for t in tgts)
+    return any((isinstance(n, ast.Name) and n.id == "pytestmark" and id(n) not in safe_ids) or (isinstance(n, ast.Attribute) and n.attr == "pytestmark") or (isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value == "pytestmark") or (isinstance(n, ast.Call) and any(k.arg == "pytestmark" for k in n.keywords)) for n in ast.walk(new_tree))
 def _unshadowed_split_fn(tree: ast.Module, xfn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     nm, bad_mod = xfn.name, _DYN_NS_NAMES | _ATTR_MUT_CALLS | {"eval", "exec"}
     if sum(1 for st in tree.body if isinstance(st, _FN) and st.name == nm) != 1 or any(st is not xfn and nm in _block_binds(st) for st in tree.body): return False
@@ -1293,8 +1307,9 @@ def _unshadowed_split_fn(tree: ast.Module, xfn: ast.FunctionDef | ast.AsyncFunct
         if isinstance(nd, ast.Call) and (ch := _chain(nd.func)) is not None and ch.rsplit(".", 1)[-1] in bad_mod: return True
         return any(_mod_unsafe(ch) for ch in ast.iter_child_nodes(nd))
     if any(_mod_unsafe(st) for st in tree.body): return False
+    xfn_ids = {id(nd) for nd in ast.walk(xfn)}
     for n in ast.walk(tree):
-        if (isinstance(n, ast.Name) and n.id == nm and isinstance(n.ctx, (ast.Store, ast.Del))) or (isinstance(n, ast.Attribute) and n.attr == nm and isinstance(n.ctx, (ast.Store, ast.Del))): return False
+        if (isinstance(n, ast.Name) and n.id == nm) or (isinstance(n, ast.Attribute) and n.attr == nm and (isinstance(n.ctx, (ast.Store, ast.Del)) or id(n) not in xfn_ids)): return False
         if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value == nm: return False
         if isinstance(n, ast.Call) and any(k.arg == nm for k in n.keywords): return False
     return True
@@ -1303,7 +1318,7 @@ def _find_verbatim_split(
     old_a: dict[str, str], new_a: dict[str, str], new_t: dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef | None]],
     matched_new: set[str], used_split_new: set[str], reasoned: set[int], mod_skip: bool, mod_star: bool, new_seqs: dict, new_cmut: tuple[bool, frozenset[str]],
 ) -> str | None:
-    if mod_skip or mod_star or type(ofn) is not type(nfn) or ast.dump(ofn.args) != ast.dump(nfn.args) or (ast.dump(ofn.returns) if ofn.returns else "") != (ast.dump(nfn.returns) if nfn.returns else "") or [ast.dump(d) for d in ofn.decorator_list] != [ast.dump(d) for d in nfn.decorator_list]: return None
+    if mod_skip or mod_star or type(ofn) is not type(nfn) or ast.dump(ofn.args) != ast.dump(nfn.args) or (ast.dump(ofn.returns) if ofn.returns else "") != (ast.dump(nfn.returns) if nfn.returns else "") or [ast.dump(d) for d in ofn.decorator_list] != [ast.dump(d) for d in nfn.decorator_list] or _unsafe_split_pytestmark(old_tree, new_tree, old_a, new_a): return None
     if (ospl := _split_doc_imports(ofn.body)) is None or (nspl := _split_doc_imports(nfn.body)) is None: return None
     o_imps, o_rest = ospl; n_imps, n_rest = nspl; k = len(n_rest)
     if not (0 < k < len(o_rest)) or [ast.dump(s) for s in n_rest] != [ast.dump(s) for s in o_rest[:k]] or not _imp_subseq_ok(n_imps, o_imps): return None
