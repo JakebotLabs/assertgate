@@ -616,3 +616,85 @@ def test_safe_cls_helpers_and_bypasses() -> None:
         bm = _parse(bad_mod, "bm.py"); assert _safe_cls_helpers(bm, next(n for n in bm.body if isinstance(n, ast.ClassDef)), {"pytest": "pytest", "unittest": "unittest"}, set()) == {}, bad_mod
     ok_patch = _parse("from unittest.mock import patch\nclass T:\n    def _h(self): assert ok() == 1\n    def test_x(self, client, mocker):\n        with patch('other.mod.fn'), mocker.patch('other.mod.g'):\n            client.patch('/items', json={'a': 1}); self._h()\n", "okp.py")
     assert _safe_cls_helpers(ok_patch, ok_patch.body[1], {}, set()) == {"_h": (1, 1, False)}
+
+def test_verbatim_tail_split_and_bypasses() -> None:
+    from assertgate.cli import run_scan
+    from assertgate.models import Severity
+    from assertgate.rules.python_tampering import _scan_python_tampering_moves
+    base_src = (
+        "import pytest, sys\n"
+        "@pytest.mark.parametrize('p', ['a', 'b'])\n"
+        "def test_paths(p):\n"
+        "    \"\"\"doc.\"\"\"\n"
+        "    import importlib\n"
+        "    with pytest.raises(ModuleNotFoundError):\n"
+        "        importlib.import_module(p)\n"
+        "    with pytest.raises(ModuleNotFoundError, match='nope'):\n"
+        "        importlib.import_module('nope')\n"
+        "@pytest.mark.parametrize('pkg', ['x', 'y'])\n"
+        "def test_sub(pkg):\n"
+        "    import subprocess\n"
+        "    with pytest.raises(ImportError):\n"
+        "        exec(f'from {pkg} import z')\n"
+        "    code = 'import sys'\n"
+        "    r = subprocess.run([sys.executable, '-c', code])\n"
+        "    assert r.returncode == 0\n"
+    )
+    ok_split = (
+        "import pytest, sys\n"
+        "@pytest.mark.parametrize('p', ['a', 'b'])\n"
+        "def test_paths(p):\n"
+        "    import importlib\n"
+        "    with pytest.raises(ModuleNotFoundError):\n"
+        "        importlib.import_module(p)\n"
+        "def test_unknown():\n"
+        "    import importlib\n"
+        "    with pytest.raises(ModuleNotFoundError, match='nope'):\n"
+        "        importlib.import_module('nope')\n"
+        "@pytest.mark.parametrize('pkg', ['x', 'y'])\n"
+        "def test_sub(pkg):\n"
+        "    with pytest.raises(ImportError):\n"
+        "        exec(f'from {pkg} import z')\n"
+        "def test_fresh():\n"
+        "    import subprocess\n"
+        "    code = 'import sys'\n"
+        "    r = subprocess.run([sys.executable, '-c', code])\n"
+        "    assert r.returncode == 0\n"
+    )
+    findings, _, add_m = _scan_python_tampering_moves("t.py", base_src, ok_split)
+    assert findings == [] and add_m == []
+    a_old = "def test_a():\n    assert f() == 1\n    assert g() == 2\n"
+    a_old_async = "async def test_a():\n    assert await f() == 1\n    assert await g() == 2\n"
+    assert _scan_python_tampering_moves("a.py", a_old_async, "async def test_a():\n    assert await f() == 1\nasync def test_b():\n    assert await g() == 2\n")[0] == []
+    bad_cases = [
+        ("def test_p(x):\n    assert x > 0\n    assert x < 9\n", "def test_p(x):\n    assert x > 0\ndef test_q():\n    assert x < 9\n"),
+        ("def test_v():\n    v = 1\n    assert v == 1\n", "def test_v():\n    v = 1\ndef test_q():\n    assert v == 1\n"),
+        ("def test_v():\n    v = 1\n    v = 2\n    del v\n    assert v == 1\n", "def test_v():\n    v = 1\ndef test_q():\n    v = 2\n    del v\n    assert v == 1\n"),
+        ("def test_v():\n    v = 1\n    def inner():\n        return v\n    assert inner() == 1\n", "def test_v():\n    v = 1\ndef test_q():\n    def inner():\n        return v\n    assert inner() == 1\n"),
+        (a_old, "import pytest\ndef test_a():\n    assert f() == 1\n@pytest.mark.skip(reason='off')\ndef test_b():\n    assert g() == 2\n"),
+        (a_old, "def test_a():\n    assert f() == 1\ndef test_b(fix):\n    assert g() == 2\n"),
+        (a_old, "def test_a():\n    assert f() == 1\ndef test_b():  # theater: allow - skip\n    assert g() == 2\n"),
+        ("import importlib\ndef test_a():\n    import importlib\n    assert importlib.import_module('a')\n    assert importlib.import_module('b')\n", "import importlib\ndef test_a():\n    import importlib\n    assert importlib.import_module('a')\ndef test_b():\n    import fake as importlib\n    assert importlib.import_module('b')\n"),
+        ("def test_a():\n    import importlib\n    assert importlib.import_module('a')\n    assert importlib.import_module('b')\n", "def test_a():\n    import importlib\n    assert importlib.import_module('a')\ndef test_b():\n    assert importlib.import_module('b')\n"),
+        (a_old, "def test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\ntest_b = lambda: None\n"),
+        (a_old, "def test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\nsetattr(m, 'test_b', None)\n"),
+        (a_old, "def test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\nexec('pass')\n"),
+        (a_old, "def test_a():\n    assert f() == 1\nasync def test_b():\n    assert g() == 2\n"),
+        ("def test_a():\n    assert f() == 1\n    yield 1\n    assert g() == 2\n", "def test_a():\n    assert f() == 1\ndef test_b():\n    yield 1\n    assert g() == 2\n"),
+        ("def test_a():\n    assert f() == 1\n    assert g() == 2\n    assert h() == 3\n", "def test_a():\n    assert f() == 1\n    assert h() == 3\ndef test_b():\n    assert g() == 2\n"),
+        ("import pytest\ndef test_a():\n    assert f() == 1\n    assert g() == 2\n", "import pytest\npytestmark = pytest.mark.skip(reason='off')\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\n"),
+        ("import pytest\ndef test_a():\n    assert f() == 1\n    assert pytest.raises(ValueError, g)\n", "import fake as pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert pytest.raises(ValueError, g)\n"),
+        ("def test_a():\n    assert f() == 1\n    assert g() == 2\ndef test_c():\n    assert f() == 1\n    assert g() == 2\n", "def test_a():\n    assert f() == 1\ndef test_c():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\n"),
+        ("def test_a():\n    assert f() == 1\n    assert True\n", "def test_a():\n    assert f() == 1\ndef test_b():\n    assert True\n"),
+        ("import pytest\ndef test_a():\n    assert f() == 1\n    pytest.skip('off')\n    assert g() == 2\n", "import pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    pytest.skip('off')\n    assert g() == 2\n"),
+        ("import pytest\ndef test_a():\n    assert f() == 1\n    assert pytest.raises(ValueError, g)\n", "import pytest\nif True:\n    pytest = object()\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert pytest.raises(ValueError, g)\n"),
+        ("def test_a():\n    v = 1\n    v = 2\n    if True:\n        del v\n    assert v == 1\n", "def test_a():\n    v = 1\ndef test_b():\n    v = 2\n    if True:\n        del v\n    assert v == 1\n"),
+        ("def test_a():\n    import pkg.sub\n    import pkg.other\n    assert pkg.other.x == 1\n    assert pkg.sub.y == 2\n", "def test_a():\n    import pkg.other\n    assert pkg.other.x == 1\ndef test_b():\n    import pkg.other\n    assert pkg.sub.y == 2\n"),
+    ]
+    for old_c, new_c in bad_cases:
+        errs = [f for f in _scan_python_tampering_moves("b.py", old_c, new_c)[0] if f.severity == Severity.ERROR]
+        assert errs, f"expected ERROR for:\nOLD:\n{old_c}\nNEW:\n{new_c}"
+    diff = "diff --git a/tests/test_a.py b/tests/test_a.py\n--- a/tests/test_a.py\n+++ b/tests/test_a.py\n@@ -1 +1 @@\n-x\n+y\ndiff --git a/tests/test_del.py b/tests/test_del.py\ndeleted file mode 100644\n--- a/tests/test_del.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"
+    rep = run_scan(diff, base_sources={"tests/test_a.py": a_old, "tests/test_del.py": "def test_gone():\n    assert g() == 2\n"}, head_sources={"tests/test_a.py": "def test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\n"})
+    assert any(f.path == "tests/test_del.py" and f.severity == Severity.ERROR for f in rep.findings)
+    assert not any(f.path == "tests/test_a.py" for f in rep.findings)

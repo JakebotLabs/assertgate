@@ -1232,6 +1232,99 @@ def _has_module_skip(tree: ast.Module, aliases: dict[str, str]) -> bool:
     return any(isinstance(s, (ast.Assign, ast.AnnAssign)) and s.value is not None and any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in (s.targets if isinstance(s, ast.Assign) else (s.target,))) and _skip_hits(s.value, aliases) > 0 for s in tree.body)
 def _skip_dec_sig(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str]) -> tuple[str, ...]:
     return tuple(sorted(ast.dump(d) for d in (*(cls_node.decorator_list if cls_node else ()), *fn.decorator_list) if _skip_hits(d, mod_a) > 0))
+_SPLIT_FORBIDDEN_NODES = (ast.Global, ast.Nonlocal, ast.Yield, ast.YieldFrom, ast.Return)
+def _split_doc_imports(stmts: list[ast.stmt]) -> tuple[list[ast.stmt], list[ast.stmt]] | None:
+    i = 1 if (stmts and isinstance(stmts[0], ast.Expr) and isinstance(stmts[0].value, ast.Constant) and isinstance(stmts[0].value.value, str)) else 0
+    imps: list[ast.stmt] = []
+    while i < len(stmts) and isinstance(stmts[i], (ast.Import, ast.ImportFrom)):
+        if any(a.name == "*" for a in stmts[i].names): return None  # type: ignore[union-attr]
+        imps.append(stmts[i]); i += 1
+    return imps, stmts[i:]
+def _imp_subseq_ok(sub: list[ast.stmt], full: list[ast.stmt]) -> bool:
+    it = iter(ast.dump(s) for s in full)
+    return all(any(cand == w for cand in it) for w in (ast.dump(s) for s in sub))
+def _imp_bind_map(imps: list[ast.stmt]) -> dict[str, tuple]:
+    out: dict[str, list[tuple]] = {}
+    for s in imps:
+        if isinstance(s, ast.Import): [out.setdefault(a.asname or a.name.split(".", 1)[0], []).append(("imp", a.name)) for a in s.names]
+        elif isinstance(s, ast.ImportFrom): [out.setdefault(a.asname or a.name, []).append(("from", s.level, s.module or "", a.name)) for a in s.names]
+    return {k: tuple(v) for k, v in out.items()}
+def _split_free_loads(stmts: list[ast.stmt]) -> set[str]:
+    loads: set[str] = set(); assigned: set[str] = set(); bad_assign: set[str] = set()
+    def _collect(node: ast.AST, bound: frozenset[str]) -> None:
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load) and node.id not in bound: loads.add(node.id)
+            return
+        if isinstance(node, (*_FN, ast.ClassDef)):
+            exs = (*node.bases, *(k.value for k in node.keywords)) if isinstance(node, ast.ClassDef) else (*node.args.defaults, *(d for d in node.args.kw_defaults if d), *(a.annotation for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs, node.args.vararg, node.args.kwarg) if a and a.annotation), *([node.returns] if node.returns else ()))
+            for ex in (*node.decorator_list, *exs): _collect(ex, bound)
+            globs, nonlocs, locs = _scope_info(node.body); inner_b = (bound | (_fn_args(node) if isinstance(node, _FN) else set()) | locs) - globs - nonlocs
+            for b_st in node.body: _collect(b_st, inner_b)
+            return
+        if isinstance(node, ast.Lambda):
+            for d in (*node.args.defaults, *(x for x in node.args.kw_defaults if x)): _collect(d, bound)
+            _collect(node.body, bound | _fn_args(node)); return
+        if isinstance(node, _COMPS):
+            cur = bound
+            for g in node.generators:
+                _collect(g.iter, cur); cur = cur | {x.id for x in ast.walk(g.target) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}
+                for fl in g.ifs: _collect(fl, cur)
+            for attr in ("elt", "key", "value"):
+                if hasattr(node, attr): _collect(getattr(node, attr), cur)
+            return
+        for ch in ast.iter_child_nodes(node): _collect(ch, bound)
+    for st in stmts:
+        if isinstance(st, (ast.Assign, ast.AnnAssign)) and (tgt := _single_target_name(st)) is not None and st.value is not None:
+            _collect(st.value, frozenset(assigned))
+            if isinstance(st, ast.AnnAssign) and st.annotation is not None: _collect(st.annotation, frozenset(assigned))
+            if tgt.id not in bad_assign and (not isinstance(st, ast.AnnAssign) or st.simple): assigned.add(tgt.id)
+        else:
+            for nd in ast.walk(st):
+                if isinstance(nd, (ast.AugAssign, ast.Delete)):
+                    nms = {n.id for n in ast.walk(nd) if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))}
+                    bad_assign.update(nms); assigned.difference_update(nms)
+            _collect(st, frozenset(assigned))
+    return loads
+def _unshadowed_split_fn(tree: ast.Module, xfn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    nm, bad_mod = xfn.name, _DYN_NS_NAMES | _ATTR_MUT_CALLS | {"eval", "exec"}
+    if sum(1 for st in tree.body if isinstance(st, _FN) and st.name == nm) != 1 or any(st is not xfn and nm in _block_binds(st) for st in tree.body): return False
+    def _mod_unsafe(nd: ast.AST) -> bool:
+        if isinstance(nd, (*_FN, ast.ClassDef)): return False
+        if isinstance(nd, ast.Call) and (ch := _chain(nd.func)) is not None and ch.rsplit(".", 1)[-1] in bad_mod: return True
+        return any(_mod_unsafe(ch) for ch in ast.iter_child_nodes(nd))
+    if any(_mod_unsafe(st) for st in tree.body): return False
+    for n in ast.walk(tree):
+        if (isinstance(n, ast.Name) and n.id == nm and isinstance(n.ctx, (ast.Store, ast.Del))) or (isinstance(n, ast.Attribute) and n.attr == nm and isinstance(n.ctx, (ast.Store, ast.Del))): return False
+        if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value == nm: return False
+        if isinstance(n, ast.Call) and any(k.arg == nm for k in n.keywords): return False
+    return True
+def _find_verbatim_split(
+    old_tree: ast.Module, new_tree: ast.Module, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef,
+    old_a: dict[str, str], new_a: dict[str, str], new_t: dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef | None]],
+    matched_new: set[str], used_split_new: set[str], reasoned: set[int], mod_skip: bool, mod_star: bool, new_seqs: dict, new_cmut: tuple[bool, frozenset[str]],
+) -> str | None:
+    if mod_skip or mod_star or type(ofn) is not type(nfn) or ast.dump(ofn.args) != ast.dump(nfn.args) or (ast.dump(ofn.returns) if ofn.returns else "") != (ast.dump(nfn.returns) if nfn.returns else "") or [ast.dump(d) for d in ofn.decorator_list] != [ast.dump(d) for d in nfn.decorator_list]: return None
+    if (ospl := _split_doc_imports(ofn.body)) is None or (nspl := _split_doc_imports(nfn.body)) is None: return None
+    o_imps, o_rest = ospl; n_imps, n_rest = nspl; k = len(n_rest)
+    if not (0 < k < len(o_rest)) or [ast.dump(s) for s in n_rest] != [ast.dump(s) for s in o_rest[:k]] or not _imp_subseq_ok(n_imps, o_imps): return None
+    o_map, n_map = _imp_bind_map(o_imps), _imp_bind_map(n_imps); n_loads = _split_free_loads(n_rest); x_rest_o = o_rest[k:]
+    mod_bad = set().union(*(_block_binds(s) for s in new_tree.body if isinstance(s, _COMPOUND))) | {n.id for s in new_tree.body if isinstance(s, ast.Delete) for n in ast.walk(s) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Del)}
+    if any(nm in n_loads and n_map.get(nm) != o_map[nm] for nm in o_map) or any(nm not in n_map and (old_a.get(nm) != new_a.get(nm) or nm in mod_bad) for nm in n_loads): return None
+    if any(isinstance(n, _SPLIT_FORBIDDEN_NODES) for s in x_rest_o for n in ast.walk(s)): return None
+    x_dumps = [ast.dump(s) for s in x_rest_o]; x_loads = _split_free_loads(x_rest_o)
+    prefix_binds = _fn_args(ofn) | set().union(*(_block_binds(s) for s in o_rest[:k]))
+    if x_loads & prefix_binds: return None
+    for xq, (xfn, xcls) in new_t.items():
+        if xq in matched_new or xq in used_split_new or xcls is not None or type(xfn) is not type(ofn) or xfn.decorator_list or xfn.returns is not None or any((xfn.args.posonlyargs, xfn.args.args, xfn.args.kwonlyargs, xfn.args.vararg, xfn.args.kwarg)) or _fn_allows(xfn, reasoned): continue
+        if (xspl := _split_doc_imports(xfn.body)) is None: continue
+        x_imps, x_rest = xspl
+        if [ast.dump(s) for s in x_rest] != x_dumps or not _imp_subseq_ok(x_imps, o_imps): continue
+        x_map = _imp_bind_map(x_imps)
+        if any(nm in x_loads and x_map.get(nm) != o_map[nm] for nm in o_map) or any(nm not in x_map and (old_a.get(nm) != new_a.get(nm) or nm in mod_bad) for nm in x_loads): continue
+        if not _unshadowed_split_fn(new_tree, xfn): continue
+        x_nm = _fn_metrics(xfn, None, new_a, reasoned, mod_seqs=new_seqs, cond_mut=new_cmut)
+        if x_nm[0] + x_nm[1] > 0 and x_nm[5] == 0 and x_nm[6] == 0: return xq
+    return None
 def _scan_python_tampering_moves(path: str, old_src: str, new_src: str) -> tuple[list[Finding], list[tuple], list[tuple]]:
     """Scan Python test tampering and return (findings, deleted_moves, added_moves)."""
     old_tree, new_tree = _parse(old_src, path), _parse(new_src, path); old_a: dict[str, str] = {}; new_a: dict[str, str] = {}
@@ -1245,10 +1338,10 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str) -> tuple
     old_cmut, new_cmut = _cond_mut_roots(old_tree, old_mal), _cond_mut_roots(new_tree, new_mal)
     _seqs = lambda tr, ma, ms, cache, cls: ms if cls is None else {**ms, **cache.setdefault(id(cls), _safe_cls_param_seqs(tr, cls, ma))}
     _hlp_eff = lambda tr, ma, mal, r, cache, cls, fn: (0, 0) if cls is None else _cls_helper_eff(fn, cache.setdefault(id(cls), _safe_cls_helpers(tr, cls, ma, r, mal)), ma, mal)
-    mod_skip = _has_module_skip(new_tree, new_a)
+    mod_skip = _has_module_skip(new_tree, new_a); mod_star = _mod_rebound(old_tree, skip_imports=False)[0] or _mod_rebound(new_tree, skip_imports=False)[0]
     unmatched_new: dict[tuple[str, str, str, str], list[str]] = {}
     [unmatched_new.setdefault(_fn_sig(nfn), []).append(nq) for nq, (nfn, _) in new_t.items() if nq not in old_t]
-    out: list[Finding] = []; del_moves: list[tuple] = []; add_moves: list[tuple] = []; matched_new = {q for q in old_t if q in new_t}; renames: dict[str, str] = {}
+    out: list[Finding] = []; del_moves: list[tuple] = []; add_moves: list[tuple] = []; matched_new = {q for q in old_t if q in new_t}; used_split_new: set[str] = set(); renames: dict[str, str] = {}
     for oq, (ofn, ocls) in old_t.items():
         oseqs = _seqs(old_tree, old_a, old_seqs, old_cls_cache, ocls)
         oa, ora, os_, _, ow, osk, ot, o_eq, _, ousk, o_tot, o_pm, o_csigs = _fn_metrics(ofn, ocls, old_a, old_r, mod_seqs=oseqs, cond_mut=old_cmut)
@@ -1267,14 +1360,16 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str) -> tuple
         if skip_env := _stable_call_fixtures(ofn, nfn, old_a, new_a) | _with_patch_wrapped_assigns(new_tree, ofn, nfn, old_a, new_a) | _helper_poll_kw_assigns(old_tree, new_tree, ofn, nfn, old_a, new_a):
             oa, ora, os_, _, ow, osk, ot, o_eq, _, ousk, _, _, _ = _fn_metrics(ofn, ocls, old_a, old_r, skip_env, oseqs, old_cmut)
         na, nra, ns, nsl, nw, nsk, nt, _, n_full, nusk, _, _, _ = _fn_metrics(nfn, ncls, new_a, reasoned, skip_env, nseqs, new_cmut)
-        if na < oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"assertions reduced: {oa} -> {na}", nq))
-        if nra < ora: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"raises checks dropped: {ora} -> {nra}", nq))
         if nsk > osk or nusk > ousk:
             if nusk > ousk:
                 sk_sev, sk_msg = Severity.ERROR, (f"skip/xfail added: {osk} -> {nsk}" if nsk > osk else f"conditional skip escalated to unconditional skip: {ousk} -> {nusk}")
             else:
                 sk_sev, sk_msg = Severity.WARNING, f"conditional skip added: {osk} -> {nsk}"
             out.append(Finding(RuleId.SKIP_ADDED, sk_sev, path, nfn.lineno, sk_msg, nq))
+        if ocls is None and ncls is None and (na < oa or nra < ora or bool(os_ - ns) or nt > ot) and (split_xq := _find_verbatim_split(old_tree, new_tree, ofn, nfn, old_a, new_a, new_t, matched_new, used_split_new, reasoned, mod_skip, mod_star, new_seqs, new_cmut)) is not None:
+            used_split_new.add(split_xq); continue
+        if na < oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"assertions reduced: {oa} -> {na}", nq))
+        if nra < ora: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"raises checks dropped: {ora} -> {nra}", nq))
         added_s, added_w, added_taut, weak_hit = ns - os_, nw - ow, nt > ot, False
         added_s_nonlit = {o: nsl[s] for s in added_s for o in s[1] if o.startswith("E:")}
         for ms in os_ - ns:
@@ -1289,7 +1384,7 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str) -> tuple
     for nq, (nfn, ncls) in new_t.items():
         if nq in matched_new or _fn_allows(nfn, reasoned): continue
         nm = _fn_metrics(nfn, ncls, new_a, reasoned, mod_seqs=_seqs(new_tree, new_a, new_seqs, new_cls_cache, ncls), cond_mut=new_cmut)
-        if not mod_skip:
+        if not mod_skip and nq not in used_split_new:
             hc, hs = _hlp_eff(new_tree, new_a, new_mal, reasoned, new_hlp_cache, ncls, nfn)
             add_moves.append((path, nq, _fn_sig(nfn), (nm[0], nm[1], nm[2], nm[5], nm[6], nm[9], nm[11], _skip_dec_sig(nfn, ncls, new_a), (nm[10][0] + hc, nm[10][1], nm[10][2] + hs), nm[12])))
         if nm[5] > 0:
