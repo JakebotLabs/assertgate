@@ -636,4 +636,25 @@ def test_diff_aware_ts_hollow_site_spans_keep_modifications_and_bypasses(tmp_pat
     suite_old = "describe('a', () => {\n  it('x', () => {\n    expect(true).toBe(true);\n  });\n});\n"
     suite_new = suite_old.replace("describe('a'", "describe('b'")
     assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_suite_mv", suite_old, suite_new).findings}
+    # Execution/header activation edits around an unchanged hollow site must still flag, while benign preceding edits stay suppressed.
+    for tag, old_c, new_c in (
+        ("rm_ret", "it('t', () => {\n  return;\n  expect(true).toBe(true);\n});\n", "it('t', () => {\n  expect(true).toBe(true);\n});\n"),
+        ("if_ft", "it('t', () => {\n  if (false) {\n    expect(true).toBe(true);\n  }\n});\n", "it('t', () => {\n  if (true) {\n    expect(true).toBe(true);\n  }\n});\n"),
+        ("it_skip", "it.skip('t', () => {\n  expect(true).toBe(true);\n});\n", "it('t', () => {\n  expect(true).toBe(true);\n});\n"),
+        ("desc_skip", "describe.skip('s', () => {\n  it('t', () => {\n    expect(true).toBe(true);\n  });\n});\n", "describe('s', () => {\n  it('t', () => {\n    expect(true).toBe(true);\n  });\n});\n"),
+        ("opt_skip", "test('t', { skip: true }, () => {\n  expect(true).toBe(true);\n});\n", "test('t', () => {\n  expect(true).toBe(true);\n});\n"),
+        ("rm_tskip", "it('t', () => {\n  t.skip();\n  expect(true).toBe(true);\n});\n", "it('t', () => {\n  expect(true).toBe(true);\n});\n"),
+        ("short_and", "it('t', () => {\n  false &&\n    expect(true).toBe(true);\n});\n", "it('t', () => {\n  true &&\n    expect(true).toBe(true);\n});\n"),
+        ("try_catch", "it('t', () => {\n  try {\n    work();\n  } catch (e) {\n    expect(true).toBe(true);\n  }\n});\n", "it('t', () => {\n  try {\n    throw new Error('x');\n  } catch (e) {\n    expect(true).toBe(true);\n  }\n});\n"),
+        ("const_flag", "it('t', () => {\n  const run = false;\n  if (run) {\n    expect(true).toBe(true);\n  }\n});\n", "it('t', () => {\n  const run = true;\n  if (run) {\n    expect(true).toBe(true);\n  }\n});\n"),
+        ("hook_skip", "describe('s', () => {\n  beforeEach(() => { test.skip(); });\n  it('t', () => {\n    expect(true).toBe(true);\n  });\n});\n", "describe('s', () => {\n  beforeEach(() => { setup(); });\n  it('t', () => {\n    expect(true).toBe(true);\n  });\n});\n"),
+        ("wrap_if", "if (false) {\n  it('t', () => {\n    expect(true).toBe(true);\n  });\n}\n", "if (true) {\n  it('t', () => {\n    expect(true).toBe(true);\n  });\n}\n"),
+        ("else_flip", "it('t', () => {\n  if (true) {\n    work();\n  } else {\n    expect(true).toBe(true);\n  }\n});\n", "it('t', () => {\n  if (false) {\n    work();\n  } else {\n    expect(true).toBe(true);\n  }\n});\n"),
+        ("switch_brk", "it('t', () => {\n  switch (x) {\n    case 0:\n      break;\n    case 1:\n      expect(true).toBe(true);\n  }\n});\n", "it('t', () => {\n  switch (x) {\n    case 0:\n    case 1:\n      expect(true).toBe(true);\n  }\n});\n"),
+        ("foreach_cb", "it('t', () => {\n  [].forEach(() => {\n    expect(true).toBe(true);\n  });\n});\n", "it('t', () => {\n  [1].forEach(() => {\n    expect(true).toBe(true);\n  });\n});\n"),
+    ):
+        assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan(f"ts_act_{tag}", old_c, new_c).findings}, tag
+    benign_old = "describe('s', () => {\n  beforeEach(() => { setup(1); });\n  it('t', () => {\n    const helper = () => { return 1; };\n    expect(helper()).toBe(1);\n    expect(true).toBe(true);\n  });\n});\n"
+    benign_new = benign_old.replace("setup(1);", "setup(2);").replace("return 1;", "return 2;").replace("expect(helper()).toBe(1);", "expect(helper()).toBe(1);\n    expect(helper()).toBeGreaterThan(0);")
+    assert scan("ts_benign_pre", benign_old, benign_new).findings == []
 
