@@ -329,28 +329,40 @@ def _collect_outer_helpers(toks: list[Tok], s: int, e: int, m: dict[int, int], i
         if t.val in ("{", "(", "[") and i in m and m[i] < e: i = m[i] + 1; continue
         i += 1
     return out
-def _local_bindings(toks: list[Tok], s: int, e: int, m: dict[int, int], init: tuple[str, ...] = (), is_ts: bool = False) -> set[str]:
-    out = set(init); i = s
+def _lhs_end(toks: list[Tok], q: int, e: int, m: dict[int, int], is_ts: bool) -> int:
+    while q < e and (toks[q].val in (".", "[") or (is_ts and toks[q].val == "!")): q = q + 2 if toks[q].val == "." and q + 1 < e and toks[q + 1].kind == "id" else (m[q] + 1 if toks[q].val == "[" and q in m and m[q] < e else (q + 1 if is_ts and toks[q].val == "!" else e))
+    return q
+def _local_bindings(toks: list[Tok], s: int, e: int, m: dict[int, int], init: tuple[str, ...] = (), is_ts: bool = False) -> tuple[set[str], set[str]]:
+    out, bad, pmut, aliases, c_cnt, c_inits, i = set(init), set(init), set(), [], {}, set(), s
     while i < e:
         t = toks[i]
-        if t.kind == "id" and _is_bare(toks, i) and i + 1 < e:
-            if t.val in ("const", "let", "var"): out.update(toks[a].val if a == b else x.val for a, b, _, _ in _walk_decls(toks, i, e, m, is_ts)[0] for x in (toks[a : a + 1] if a == b else toks[a + 1 : b]) if x.kind == "id")
-            elif t.val in ("function", "class") and (ni := i + 1 + (t.val == "function" and toks[i + 1].val == "*")) < e and toks[ni].kind == "id": out.add(toks[ni].val)
-            elif t.val == "catch" and toks[i + 1].val == "(" and i + 1 in m: out.update(x.val for x in toks[i + 2 : m[i + 1]] if x.kind == "id")
+        if t.val in ("{", "[") and i in m and m[i] + 1 < e and toks[m[i] + 1].val in _ASSIGN_OPS: bad.update(x.val for x in toks[i + 1 : m[i]] if x.kind == "id")
+        if t.kind == "id" and _is_bare(toks, i):
+            prev = toks[i - 1].val if i > s else ""
+            if i + 1 < e and t.val in ("const", "let", "var"):
+                for a, b, vs, ve in _walk_decls(toks, i, e, m, is_ts)[0]:
+                    if a == b: nm = toks[a].val; out.add(nm); (aliases.append((nm, uw[0].val)) if vs >= 0 and len(uw := _unwrap(toks[vs:ve])) == 1 and uw[0].kind == "id" else None); ((c_cnt.__setitem__(nm, c_cnt.get(nm, 0) + 1), c_inits.add(a) if vs >= 0 else bad.add(nm)) if t.val == "const" else bad.add(nm))
+                    else: nms = {x.val for x in toks[a + 1 : b] if x.kind == "id"}; out.update(nms); bad.update(nms)
+            elif i + 1 < e and t.val in ("function", "class") and (ni := i + 1 + (t.val == "function" and toks[i + 1].val == "*")) < e and toks[ni].kind == "id": out.add(toks[ni].val); bad.add(toks[ni].val)
+            elif i + 1 < e and t.val == "catch" and toks[i + 1].val == "(" and i + 1 in m: nms = {x.val for x in toks[i + 2 : m[i + 1]] if x.kind == "id"}; out.update(nms); bad.update(nms)
+            q = _lhs_end(toks, i + 1, e, m, is_ts)
+            if q < e and toks[q].val == "=" and q == i + 1 and len(uw := _unwrap(toks[q + 1 : _stmt_end(toks, q + 1, e, m, is_ts)])) == 1 and uw[0].kind == "id": aliases.append((t.val, uw[0].val))
+            if prev in ("delete", "++", "--") or (q < e and toks[q].val in (_ASSIGN_OPS | {"++", "--"}) and not (q == i + 1 and i in c_inits and toks[q].val == "=")): bad.add(t.val); ((pmut.add(t.val)) if (prev == "delete" and i + 1 < e and toks[i + 1].val in (".", "[")) or (q > i + 1 and q < e and toks[q].val in (_ASSIGN_OPS | {"++", "--"})) else None)
         i += 1
-    return out
+    while (nxt := {src for dst, src in aliases if dst in pmut and src not in pmut}): pmut.update(nxt); bad.update(nxt)
+    bad.update(nm for nm, cnt in c_cnt.items() if cnt > 1); return out, bad
 def _eval_helper_asserts(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool, helpers: _H_TYPE, hdr_idx: int, is_test: bool, is_async_fn: bool, cb_params: tuple[str, ...], seen: frozenset[tuple[int, int]] = frozenset(), deliv: bool = True) -> tuple[int, int, int, int]:
-    if not helpers or s >= e or ((shadow := _local_bindings(toks, s, e, m, cb_params, is_ts)) & _ASSERT_IDS): return (0, 0, 0, 0)
-    real_n = mock_n = throws_n = taut_n = 0; i = s; is_concise = s > 0 and toks[s - 1].val == "=>"
-    def _credit(pos: int, had_aw: bool, is_ret: bool) -> int:
-        nonlocal real_n, mock_n, throws_n, taut_n
+    if not helpers or s >= e or ((ls := _local_bindings(toks, s, e, m, cb_params, is_ts))[0] & _ASSERT_IDS): return (0, 0, 0, 0)
+    shadow, bad_const = ls; real_n = mock_n = throws_n = taut_n = 0; i = s; is_concise = s > 0 and toks[s - 1].val == "=>"; pend: dict[str, list] = {}
+    def _add_c(c: tuple[int, int, int, int]) -> None: nonlocal real_n, mock_n, throws_n, taut_n; real_n += c[0]; mock_n += c[1]; throws_n += c[2]; taut_n += c[3]
+    _clean_end = lambda pos: pos >= e or toks[pos].val == ";" or (toks[pos].line > toks[pos - 1].line and toks[pos].kind == "id" and toks[pos].val not in ("in", "instanceof", "as", "satisfies", "extends"))
+    _add_h = lambda ent, nd: (_add_c(_eval_helper_asserts(toks, ent[0], ent[1], m, is_ts, ent[5], hdr_idx, False, ent[2], ent[4], seen | {(ent[0], ent[1])}, nd)) if not (ent[2] and not nd) else None)
+    def _credit(pos: int, had_aw: bool, is_ret: bool, bnm: str | None = None) -> int:
         if pos >= e or toks[pos].kind != "id" or not _is_bare(toks, pos) or (op := skip_generic(toks, pos + 1) if is_ts and pos + 1 < e and toks[pos + 1].val == "<" else pos + 1) >= e or toks[op].val != "(" or op not in m or m[op] >= e: return -1
-        nm, nxt, nd = toks[pos].val, m[op] + 1, had_aw or (is_ret and deliv)
-        if (nxt < e and toks[nxt].val in _STOP_AFTER_CALL) or nm in shadow or (ent := helpers.get(nm)) is None: return -1
-        hbs, hbe, h_async, h_decl, h_ps, h_env = ent
-        if h_decl >= hdr_idx or (hbs, hbe) in seen or (h_async and not nd): return -1
-        r, mk, th, tt = _eval_helper_asserts(toks, hbs, hbe, m, is_ts, h_env, hdr_idx, False, h_async, h_ps, seen | {(hbs, hbe)}, nd)
-        real_n += r; mock_n += mk; throws_n += th; taut_n += tt; return nxt
+        nm, nxt, nd = toks[pos].val, m[op] + 1, (is_async_fn and had_aw) or (is_ret and deliv)
+        if (nxt < e and toks[nxt].val in _STOP_AFTER_CALL) or nm in shadow or (ent := helpers.get(nm)) is None or ent[3] >= hdr_idx or (ent[0], ent[1]) in seen: return -1
+        if bnm is not None and not nd and not had_aw and _clean_end(nxt): pend[bnm] = ["h", ent, False]; return nxt
+        _add_h(ent, nd); return nxt
     while i < e:
         while i < e and toks[i].val == ";": i += 1
         if i >= e: break
@@ -367,44 +379,45 @@ def _eval_helper_asserts(toks: list[Tok], s: int, e: int, m: dict[int, int], is_
             if _has_early_exit(toks, i + 1, m[i], m, is_ts): break
             i = m[i] + 1; continue
         if t.kind == "id" and _is_bare(toks, i) and (t.val in ("throw", "yield", "break", "continue") or (t.val in ("process", "Deno") and i + 2 < e and toks[i + 1].val == "." and toks[i + 2].val == "exit") or (t.val in ("t", "ctx", "context", "test", "it", "this") and i + 2 < e and toks[i + 1].val == "." and toks[i + 2].val in _SKIP_PROP_CALLS)): break
-        is_ret, p = (True, i + 1) if t.kind == "id" and _is_bare(toks, i) and t.val == "return" else (is_concise and i == s, i)
+        is_ret, p, bind_nm = (True, i + 1, None) if t.kind == "id" and _is_bare(toks, i) and t.val == "return" else (is_concise and i == s, i, None)
         if is_ret and t.val == "return" and (p >= e or toks[p].line != t.line): break
-        if not is_ret and t.kind == "id" and _is_bare(toks, i) and t.val in ("const", "let", "var") and i + 1 < e and (q := i + 2 if toks[i + 1].kind == "id" else (m[i + 1] + 1 if toks[i + 1].val in ("{", "[") and i + 1 in m else -1)) > 0 and (q := _skip_fn_type(toks, q, e, m, is_ts)) < e and toks[q].val == "=": p = q + 1
+        if not is_ret and t.kind == "id" and _is_bare(toks, i):
+            if t.val in ("const", "let", "var") and i + 1 < e and (q := i + 2 if toks[i + 1].kind == "id" else (m[i + 1] + 1 if toks[i + 1].val in ("{", "[") and i + 1 in m else -1)) > 0 and (q := _skip_fn_type(toks, q, e, m, is_ts)) < e and toks[q].val == "=": p, bind_nm = q + 1, (toks[i + 1].val if t.val == "const" and toks[i + 1].kind == "id" and toks[i + 1].val not in bad_const else None)
+            elif (q := _lhs_end(toks, i + 1, e, m, is_ts)) < e and toks[q].val == "=" and not _has_early_exit(toks, i, q, m, is_ts): p = q + 1
         had_aw = p < e and toks[p].kind == "id" and toks[p].val == "await" and _is_bare(toks, p); p += int(had_aw)
-        if (nxt := _credit(p, had_aw, is_ret)) > 0:
+        if (nxt := _credit(p, had_aw, is_ret, bind_nm)) > 0:
             if is_ret: break
             i = nxt + (nxt < e and toks[nxt].val == ";"); continue
+        if p < e and toks[p].kind == "id" and _is_bare(toks, p) and toks[p].val in pend and _clean_end(p + 1):
+            slot = pend[toks[p].val]
+            if (is_async_fn and had_aw) or (is_ret and deliv): (None if slot[2] else (slot.__setitem__(2, True), _add_h(slot[1], True) if slot[0] == "h" else _add_c(slot[1])))
+            elif bind_nm is not None and not is_ret and not had_aw: pend[bind_nm] = slot
+            if is_ret: break
+            i = max(i + 1, p + 1 + (p + 1 < e and toks[p + 1].val == ";")); continue
         if not is_test and p < e and toks[p].kind == "id" and toks[p].val == "expect" and _is_bare(toks, p) and p + 1 < e and toks[p + 1].val != "." and (j := skip_generic(toks, p + 1) if is_ts and toks[p + 1].val == "<" else p + 1) < e and toks[j].val == "(" and j in m and m[j] < e:
             actual, k, neg, is_rej, is_res, ok = toks[j + 1 : m[j]], m[j] + 1, False, False, False, False
             while k + 1 < e and toks[k].val == "." and toks[k + 1].kind == "id":
                 if (prop := toks[k + 1].val) in ("not", "resolves", "rejects"): neg ^= (prop == "not"); is_rej |= (prop == "rejects" and not neg); is_res |= (prop == "resolves" and not neg); k += 2; continue
                 if k + 2 < e and toks[k + 2].val == "(" and k + 2 in m and m[k + 2] < e:
                     margs, nxt, ok = split_args(toks, k + 2, m[k + 2], m, is_ts=is_ts), m[k + 2] + 1, True
-                    if (nxt >= e or toks[nxt].val not in _STOP_AFTER_CALL) and (not (is_rej or is_res) or (is_async_fn and had_aw) or (is_ret and deliv)):
-                        is_m = prop in _MOCK_MATCHERS or _is_mock_expr(actual); is_h = (not is_m) and _is_hollow_expect(actual, prop, margs, neg)
-                        is_th = prop in ("toThrow", "toThrowError", "toThrowErrorMatchingSnapshot", "toThrowErrorMatchingInlineSnapshot") and not neg
-                        throws_n += int(is_rej or is_th); taut_n += int((prop not in _MOCK_MATCHERS) and is_h); mock_n += int(is_m); real_n += int((not is_m) and (not is_h) and (not is_th))
+                    if nxt >= e or toks[nxt].val not in _STOP_AFTER_CALL: is_m = prop in _MOCK_MATCHERS or _is_mock_expr(actual); is_h = (not is_m) and _is_hollow_expect(actual, prop, margs, neg); is_th = prop in ("toThrow", "toThrowError", "toThrowErrorMatchingSnapshot", "toThrowErrorMatchingInlineSnapshot") and not neg; cnt = (int((not is_m) and (not is_h) and (not is_th)), int(is_m), int(is_rej or is_th), int((prop not in _MOCK_MATCHERS) and is_h)); (_add_c(cnt) if (not (is_rej or is_res) or (is_async_fn and had_aw) or (is_ret and deliv)) else (pend.__setitem__(bind_nm, ["c", cnt, False]) if bind_nm is not None and not had_aw and _clean_end(nxt) else None))
                     i = nxt + (nxt < e and toks[nxt].val == ";"); break
                 k += 2
             if is_ret: break
             if ok: continue
         elif not is_test and p < e and toks[p].kind == "id" and toks[p].val == "assert" and _is_bare(toks, p):
-            if p + 1 < e and toks[p + 1].val == "(" and p + 1 in m and m[p + 1] < e:
-                args, nxt = split_args(toks, p + 1, m[p + 1], m, is_ts=is_ts), m[p + 1] + 1
-                if args and (nxt >= e or toks[nxt].val not in _STOP_AFTER_CALL): is_m = _is_mock_expr(args[0]); is_h = (not is_m) and bool((la := _lit_val(args[0])) and _is_truthy(la)); mock_n += int(is_m); taut_n += int(is_h); real_n += int(not is_m and not is_h)
-                if is_ret: break
-                i = nxt + (nxt < e and toks[nxt].val == ";"); continue
+            if p + 1 < e and toks[p + 1].val == "(" and p + 1 in m and m[p + 1] < e: args, nxt = split_args(toks, p + 1, m[p + 1], m, is_ts=is_ts), m[p + 1] + 1; (is_m := _is_mock_expr(args[0]), is_h := (not is_m) and bool((la := _lit_val(args[0])) and _is_truthy(la)), _add_c((int(not is_m and not is_h), int(is_m), 0, int(is_h)))) if args and (nxt >= e or toks[nxt].val not in _STOP_AFTER_CALL) else None; i = e if is_ret else nxt + (nxt < e and toks[nxt].val == ";"); continue
             if p + 3 < e and toks[p + 1].val == "." and toks[p + 2].kind == "id" and toks[p + 3].val == "(" and p + 3 in m and m[p + 3] < e:
                 meth, args, nxt = toks[p + 2].val, split_args(toks, p + 3, m[p + 3], m, is_ts=is_ts), m[p + 3] + 1
-                if (nxt >= e or toks[nxt].val not in _STOP_AFTER_CALL) and (meth not in ("rejects", "doesNotReject") or (is_async_fn and had_aw) or (is_ret and deliv)):
-                    is_th = meth in ("throws", "rejects"); is_m = any(_is_mock_expr(a) for a in args[:2]); is_h = (not is_m) and ((meth == "ok" and bool(args) and bool((la := _lit_val(args[0])) and _is_truthy(la))) or (meth in _ASSERT_EQ and len(args) >= 2 and _is_hollow_eq(args[0], args[1])))
-                    throws_n += int(is_th); mock_n += int(is_m); taut_n += int(is_h); real_n += int(not is_m and not is_h and not is_th)
-                if is_ret: break
-                i = nxt + (nxt < e and toks[nxt].val == ";"); continue
+                if nxt >= e or toks[nxt].val not in _STOP_AFTER_CALL: is_th = meth in ("throws", "rejects"); is_m = any(_is_mock_expr(a) for a in args[:2]); is_h = (not is_m) and ((meth == "ok" and bool(args) and bool((la := _lit_val(args[0])) and _is_truthy(la))) or (meth in _ASSERT_EQ and len(args) >= 2 and _is_hollow_eq(args[0], args[1]))); cnt = (int(not is_m and not is_h and not is_th), int(is_m), int(is_th), int(is_h)); (_add_c(cnt) if (meth not in ("rejects", "doesNotReject") or (is_async_fn and had_aw) or (is_ret and deliv)) else (pend.__setitem__(bind_nm, ["c", cnt, False]) if bind_nm is not None and not had_aw and _clean_end(nxt) else None))
+                i = e if is_ret else nxt + (nxt < e and toks[nxt].val == ";"); continue
         if is_ret: break
         se = _stmt_end(toks, i, e, m, is_ts)
         if _has_early_exit(toks, i, se, m, is_ts): break
         i = max(i + 1, se + (se < e and toks[se].val == ";"))
+    seen_s: set[int] = set()
+    for slot in pend.values():
+        if not slot[2] and id(slot) not in seen_s: seen_s.add(id(slot)); (_add_h(slot[1], False) if slot[0] == "h" else None)
     return (real_n, mock_n, throws_n, taut_n)
 def scan_ts_theater(path: str, source: str) -> list[Finding]:
     """Flag mock-only theater, hollow assertions, SUT mocks, and unreasoned allows in TS/JS tests."""
