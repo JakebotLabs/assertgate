@@ -13,7 +13,7 @@ _DECL_PREV, _IMPURE, _LIT_IDS = frozenset({".", "?.", "function", "class", "cons
 _CONT_OPS, _CLS_MODS = frozenset({".", "?.", ",", "(", "[", "{", "=>", "+", "-", "*", "/", "&&", "||", "??", "?", ":", "=", "===", "!==", "==", "!="}), frozenset({"public", "private", "protected", "static", "async", "readonly", "override", "abstract", "declare", "get", "set"})
 _ASSERT_IDS, _EARLY_EXIT_IDS, _CTRL_KW, _STOP_AFTER_CALL = frozenset({"expect", "assert", "sinon"}), frozenset({"return", "yield"}), frozenset({"if", "for", "while", "do", "switch", "try", "catch", "finally", "with"}), frozenset({"&&", "||", "??", "?", ":", ",", ".", "?.", "["})
 _SKIP_PROP_CALLS, _MUT_PROP_CALLS, _ASSIGN_OPS, _RET_TYPE_KW, _H_TYPE = frozenset({"skip", "fixme", "todo"}), frozenset({"defineProperty", "defineProperties", "setPrototypeOf", "set"}), frozenset({"=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??=", "&=", "|=", "^=", "<<=", ">>=", ">>>="}), frozenset({"extends", "is", "asserts", "infer", "keyof", "typeof", "readonly", "unique", "new", "abstract"}), dict[str, tuple[int, int, bool, int, tuple[str, ...], dict, tuple] | None]
-_BARRIER_PROP_CALLS, _BARRIER_FAIL_ROOTS = frozenset({"skip", "fixme", "todo", "fail"}), frozenset({"t", "ctx", "context", "test", "it", "this"})
+_BARRIER_PROP_CALLS, _BARRIER_FAIL_ROOTS, _HOOK_NAMES = frozenset({"skip", "fixme", "todo", "fail"}), frozenset({"t", "ctx", "context", "test", "it", "this"}), frozenset({"beforeEach", "beforeAll", "before"})
 _JS_NON_VAR_IDS = frozenset({"true", "false", "null", "undefined", "NaN", "Infinity", "this", "super", "typeof", "void", "delete", "in", "instanceof", "new", "await", "yield", "async", "function", "class", "if", "else", "for", "while", "do", "switch", "case", "default", "try", "catch", "finally", "with", "return", "throw", "break", "continue", "const", "let", "var", "of", "as", "satisfies", "is", "keyof", "extends", "import", "export", "from", "type", "interface"})
 def _is_bare(toks: list[Tok], i: int) -> bool: return i == 0 or toks[i - 1].kind not in ("punc", "op") or toks[i - 1].val not in (".", "?.")
 def _step(toks: list[Tok], k: int, m: dict[int, int], is_ts: bool) -> int: return m[k] + 1 if k in m else (g if is_ts and toks[k].val == "<" and (g := skip_generic(toks, k)) > k else k + 1)
@@ -459,12 +459,9 @@ def _stmt_barriers(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bo
             if _has_call_barrier(toks, cb[0], cb[1]): return True
             k = cb[2]; continue
         if bare and t.val == "do":
-            be_d = _skip_stmt_body(toks, k + 1, e, m, is_ts)
-            if _stmt_barriers(toks, k + 1, be_d, m, is_ts, False, allow_return, allow_throw): return True
-            if be_d < e and toks[be_d].kind == "id" and toks[be_d].val == "while" and (cp := _paren_ctrl(toks, be_d, e, m)) >= 0:
-                if _has_call_barrier(toks, be_d, cp + 1): return True
-                k = cp + 1; continue
-            k = be_d; continue
+            be_d = _skip_stmt_body(toks, k + 1, e, m, is_ts); has_w = be_d < e and toks[be_d].kind == "id" and toks[be_d].val == "while" and (cp := _paren_ctrl(toks, be_d, e, m)) >= 0
+            if _stmt_barriers(toks, k + 1, be_d, m, is_ts, False, allow_return, allow_throw) or (has_w and _has_call_barrier(toks, be_d, cp + 1)): return True
+            k = cp + 1 if has_w else be_d; continue
         if bare and t.val in ("for", "while", "switch") and (cp := _paren_ctrl(toks, k, e, m)) >= 0:
             be_l = m[cp + 1] + 1 if t.val == "switch" and cp + 1 < e and toks[cp + 1].val == "{" and cp + 1 in m else _skip_stmt_body(toks, cp + 1, e, m, is_ts)
             if _has_call_barrier(toks, k, cp + 1) or _stmt_barriers(toks, cp + 1, be_l, m, is_ts, False, allow_return, allow_throw): return True
@@ -480,15 +477,52 @@ def _stmt_barriers(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bo
         if (bare and ((allow_return and t.val == "return") or (allow_throw and t.val == "throw") or (t.val in ("break", "continue") and (in_loop_sw or (k + 1 < e and toks[k + 1].kind == "id" and toks[k + 1].line == t.line))))) or _is_barrier_call(toks, k, e): return True
         k += 1
     return False
-def _collect_hook_barriers(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool) -> tuple[tuple[tuple[str, str], ...], ...]:
-    """Collect normalized bodies of beforeEach/beforeAll hooks in [s, e) that throw, skip, or exit."""
+def _hook_call_end(toks: list[Tok], idx: int, e: int, m: dict[int, int]) -> int:
+    """Return closing paren index of a beforeEach/beforeAll/before call at idx, or -1."""
+    return m[idx + 1] if toks[idx].kind == "id" and toks[idx].val in _HOOK_NAMES and (_is_bare(toks, idx) or (idx >= 2 and toks[idx - 1].val == "." and toks[idx - 2].val in ("test", "suite"))) and idx + 1 < e and toks[idx + 1].val == "(" and idx + 1 in m and m[idx + 1] < e else -1
+def _dotted_key(toks: list[Tok], k: int, e: int) -> str: return f"{toks[k].val}.{toks[k + 2].val}" if k + 2 < e and toks[k + 1].val == "." and toks[k + 2].kind == "id" else toks[k].val
+def _fn_decl_name_idx(toks: list[Tok], i: int, e: int) -> int:
+    """Return identifier token index for a function/async-function declaration at i, or -1."""
+    if toks[i].kind != "id" or not _is_bare(toks, i) or not (toks[i].val == "function" or (toks[i].val == "async" and i + 1 < e and toks[i + 1].val == "function")): return -1
+    ni = i + 1 + (toks[i].val == "async") + (i + 1 + (toks[i].val == "async") < e and toks[i + 1 + (toks[i].val == "async")].val == "*")
+    return ni if ni < e and toks[ni].kind == "id" else -1
+def _collect_scope_fns(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool, parent: dict[str, list[tuple[int, int]]] | None = None) -> dict[str, list[tuple[int, int]]]:
+    """Collect function and arrow-callback body spans in [s, e) keyed by name or obj.prop."""
+    out: dict[str, list[tuple[int, int]]] = {k: list(v) for k, v in parent.items()} if parent else {}; i = s
+    while i < e:
+        if (tp := _parse_test_call(toks, i, m, is_ts)) is not None: i = tp[3]; continue
+        if (hcp := _hook_call_end(toks, i, e, m)) >= 0: i = hcp + 1; continue
+        t, bare = toks[i], toks[i].kind == "id" and _is_bare(toks, i)
+        if bare and t.val == "class" and (cl := _parse_class(toks, i, e, m, is_ts)): i = cl[4]; continue
+        if (ni := _fn_decl_name_idx(toks, i, e)) >= 0 and (cb := _extract_cb(toks, i, e, m, is_ts)): out.setdefault(toks[ni].val, []).append((cb[0], cb[1])); i = cb[2]; continue
+        if bare and t.val in ("const", "let", "var") and i + 1 < e:
+            ds, i = _walk_decls(toks, i, e, m, is_ts)
+            for a, b, vs, ve in ds:
+                if a != b or vs < 0: continue
+                nm = toks[a].val
+                if (cb := _extract_cb(toks, vs, ve, m, is_ts, True)) is not None: out.setdefault(nm, []).append((cb[0], cb[1]))
+                elif vs + 1 == ve and toks[vs].kind == "id" and toks[vs].val in out: out.setdefault(nm, []).extend(out[toks[vs].val])
+                elif toks[vs].val == "{" and vs in m and m[vs] <= ve: [out.setdefault(f"{nm}.{toks[pk].val}", []).append(sp) for pa, pb in _arg_bounds(toks, vs, m[vs], m, is_ts) for pk in (pa + (pa < pb and toks[pa].val in ("async", "*")),) if pk + 1 < pb and toks[pk].kind == "id" and (sp := (cb[0], cb[1]) if toks[pk + 1].val == ":" and (cb := _extract_cb(toks, pk + 2, pb, m, is_ts, True)) else ((bk + 1, m[bk]) if toks[pk + 1].val == "(" and pk + 1 in m and m[pk + 1] < pb and (bk := next((x for x in range(m[pk + 1] + 1, pb) if toks[x].val == "{" and x in m and m[x] < pb), -1)) >= 0 else None))]
+            continue
+        i = cb[2] if (bare and i + 1 < e and toks[i + 1].val == "=" and (cb := _extract_cb(toks, i + 2, e, m, is_ts, True)) and out.setdefault(t.val, []).append((cb[0], cb[1])) is None) else i + 1
+    return out
+def _body_barriers(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool, fns: dict[str, list[tuple[int, int]]], seen: frozenset[tuple[str, int, int]] = frozenset()) -> tuple:
+    """Return normalized barrier tree if [bs, be) throws, skips, exits, or calls a local barrier fn."""
+    direct = _stmt_barriers(toks, bs, be, m, is_ts, False, allow_return=False)
+    subs = [(key, sub) for k in range(bs, be) if toks[k].kind == "id" and _is_bare(toks, k) for key in (_dotted_key(toks, k, be),) for fbs, fbe in fns.get(key, ()) if (key, fbs, fbe) not in seen and (sub := _body_barriers(toks, fbs, fbe, m, is_ts, fns, seen | {(key, fbs, fbe)}))]
+    return (_norm_toks(toks, bs, be), tuple(subs)) if direct or subs else ()
+def _collect_hook_barriers(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool, fns: dict[str, list[tuple[int, int]]]) -> tuple:
+    """Collect barrier signatures for beforeEach/beforeAll/before hooks (inline and named) in [s, e)."""
     out, idx = [], s
     while idx < e:
         if (tp := _parse_test_call(toks, idx, m, is_ts)) is not None: idx = tp[3]; continue
-        if (t := toks[idx]).kind == "id" and _is_bare(toks, idx) and t.val in ("beforeEach", "beforeAll") and idx + 1 < e and toks[idx + 1].val == "(" and idx + 1 in m and m[idx + 1] < e:
-            if (args := _arg_bounds(toks, idx + 1, m[idx + 1], m, is_ts)) and (cb := _extract_cb(toks, *args[0], m, is_ts)) is not None and _stmt_barriers(toks, cb[0], cb[1], m, is_ts, False, allow_return=False): out.append(_norm_toks(toks, cb[0], cb[1]))
-            idx = m[idx + 1] + 1; continue
-        idx = (m[idx] + 1) if t.val in ("{", "(", "[") and idx in m and m[idx] < e else idx + 1
+        if (hcp := _hook_call_end(toks, idx, e, m)) >= 0:
+            if args := _arg_bounds(toks, idx + 1, hcp, m, is_ts):
+                a0, b0 = args[0]
+                if (cb := _extract_cb(toks, a0, b0, m, is_ts)) is not None: (out.append(("cb", bb)) if (bb := _body_barriers(toks, cb[0], cb[1], m, is_ts, fns)) else None)
+                else: out.append(("ref", _norm_toks(toks, a0, b0))); out.extend(("fn", key, bb) for k in range(a0, b0) if toks[k].kind == "id" and _is_bare(toks, k) for key in (_dotted_key(toks, k, b0),) for fbs, fbe in fns.get(key, ()) if (bb := _body_barriers(toks, fbs, fbe, m, is_ts, fns, frozenset({(key, fbs, fbe)}))))
+            idx = hcp + 1; continue
+        idx = (m[idx] + 1) if toks[idx].val in ("{", "(", "[") and idx in m and m[idx] < e else idx + 1
     return tuple(out)
 def _split_switch_clauses(toks: list[Tok], ob: int, cb: int, m: dict[int, int], is_ts: bool) -> list[tuple[tuple[tuple[str, str], ...], int, int]]:
     """Split a switch body { ... } into (clause_header_norm, body_start, body_end) entries."""
@@ -502,48 +536,73 @@ def _split_switch_clauses(toks: list[Tok], ob: int, cb: int, m: dict[int, int], 
         k += 1
     return [(hdr, bs_c, raw[ci + 1][0] if ci + 1 < len(raw) else cb) for ci, (_, hdr, bs_c) in enumerate(raw)]
 def _extract_ctrl_ids(obj: object, out: set[str]) -> None:
-    """Extract non-keyword identifier names from normalized control-context tuples."""
+    """Extract bare non-keyword identifier names from normalized control-context tuples."""
     if isinstance(obj, tuple):
-        if len(obj) == 2 and obj[0] == "id" and isinstance(obj[1], str): (out.add(obj[1]) if obj[1] not in _JS_NON_VAR_IDS else None); return
+        if all(isinstance(x, tuple) and len(x) == 2 and isinstance(x[0], str) for x in obj): out.update(val for idx, (knd, val) in enumerate(obj) if knd == "id" and val not in _JS_NON_VAR_IDS and (idx == 0 or obj[idx - 1][1] not in (".", "?."))); return
         for item in obj: _extract_ctrl_ids(item, out)
-def _header_ctrl_ids(toks: list[Tok], s: int, e: int, m: dict[int, int], out: set[str]) -> None:
-    """Extract condition identifier names from skipIf/runIf calls and options objects in a test/suite header."""
-    k = s
-    while k < e:
-        if (t := toks[k]).kind == "id" and t.val in ("skipIf", "runIf") and k + 1 < e and toks[k + 1].val == "(" and k + 1 in m and m[k + 1] < e: out.update(toks[p].val for p in range(k + 2, m[k + 1]) if toks[p].kind == "id" and _is_bare(toks, p) and toks[p].val not in _JS_NON_VAR_IDS); k = m[k + 1] + 1; continue
-        if t.val == "{" and k in m and m[k] < e: out.update(toks[p].val for p in range(k + 1, m[k]) if toks[p].kind == "id" and _is_bare(toks, p) and toks[p].val not in _JS_NON_VAR_IDS and p > k + 1 and toks[p - 1].val == ":"); k = m[k] + 1; continue
-        k += 1
-def _collect_assign_barriers(toks: list[Tok], s: int, limit: int, m: dict[int, int], is_ts: bool, names: set[str]) -> tuple[tuple[tuple[str, str], ...], ...]:
-    """Collect normalized statements in [s, limit) that declare or mutate identifiers in names."""
-    if not names or s >= limit: return ()
-    out, i = [], s
-    while i < limit:
-        while i < limit and toks[i].val == ";": i += 1
-        if i >= limit: break
-        if (tp := _parse_test_call(toks, i, m, is_ts)) is not None: i = tp[3]; continue
-        stmt_e = min(limit, max(i + 1, _skip_stmt_body(toks, i, limit, m, is_ts)))
-        is_decl = toks[i].kind == "id" and _is_bare(toks, i) and toks[i].val in ("const", "let", "var") and any(toks[k].kind == "id" and toks[k].val in names for a, b, _, _ in _walk_decls(toks, i, stmt_e, m, is_ts)[0] for k in range(a, b + 1))
-        if is_decl or any(toks[k].kind == "id" and _is_bare(toks, k) and toks[k].val in names and ((k + 1 < stmt_e and toks[k + 1].val in (_ASSIGN_OPS | {"++", "--"})) or (k > i and toks[k - 1].val in ("++", "--"))) for k in range(i, stmt_e)): out.append(_norm_toks(toks, i, stmt_e))
-        i = stmt_e
-    return tuple(out)
+def _bare_ids(toks: list[Tok], s: int, e: int, extra_skip: frozenset[str] = frozenset()) -> set[str]:
+    """Return bare non-keyword identifier names in [s, e) excluding object-literal keys."""
+    skip = _JS_NON_VAR_IDS | extra_skip
+    return {toks[k].val for k in range(max(0, s), min(len(toks), e)) if toks[k].kind == "id" and _is_bare(toks, k) and toks[k].val not in skip and not (k + 1 < e and toks[k + 1].val == ":" and k > s and toks[k - 1].val in ("{", ","))}
+def _header_ctrl_ids(toks: list[Tok], s: int, e: int, out: set[str], cb_params: tuple[str, ...] = ()) -> None:
+    """Extract variable/function identifier names from test/suite header modifiers, options, and defaults."""
+    out.update(_bare_ids(toks, s + (s < e and toks[s].val in (_TEST_ROOTS | _SUITE_ROOTS)), e, frozenset(cb_params)))
+def _stmt_deps(toks: list[Tok], st_s: int, st_e: int, m: dict[int, int], is_ts: bool, names: set[str], mut_fns: set[str]) -> tuple[bool, set[str], set[str]]:
+    """Return (matched, new_names, new_mut_fns) for one statement under dependency closure."""
+    matched, new_n, new_mf, hd = False, set(), set(), st_s + (st_s < st_e and toks[st_s].kind == "id" and toks[st_s].val == "export")
+    hd += hd < st_e and toks[hd].kind == "id" and toks[hd].val == "default"; fn_nm, mutated = "", False
+    if hd < st_e and toks[hd].kind == "id" and _is_bare(toks, hd):
+        if toks[hd].val in ("const", "let", "var"):
+            ds = _walk_decls(toks, hd, st_e, m, is_ts)[0]; fn_nm = toks[ds[0][0]].val if len(ds) == 1 and ds[0][0] == ds[0][1] and ds[0][2] >= 0 and _extract_cb(toks, ds[0][2], ds[0][3], m, is_ts, True) is not None else ""
+            for a, b, vs, ve in ds:
+                if any(toks[k].kind == "id" and toks[k].val in names for k in range(a, b + 1)): matched = True; (new_n.update(_bare_ids(toks, vs, ve)) if vs >= 0 else None)
+        elif (ni := _fn_decl_name_idx(toks, hd, st_e)) >= 0: fn_nm = toks[ni].val; matched |= (fn_nm in names); (new_n.update(_bare_ids(toks, ni + 1, st_e)) if fn_nm in names else None)
+        elif toks[hd].val == "class" and hd + 1 < st_e and toks[hd + 1].kind == "id" and toks[hd + 1].val in names: matched = True; new_n.update(_bare_ids(toks, hd + 2, st_e))
+    for k in range(st_s, st_e):
+        tk = toks[k]
+        if tk.kind == "id" and _is_bare(toks, k):
+            if tk.val in names and (((q := _lhs_end(toks, k + 1, st_e, m, is_ts)) < st_e and toks[q].val in (_ASSIGN_OPS | {"++", "--"})) or (k > st_s and toks[k - 1].val in ("++", "--", "delete", "const", "let", "var"))): mutated = True; (new_n.update(_bare_ids(toks, q + 1, _stmt_end(toks, q + 1, st_e, m, is_ts))) if q < st_e and toks[q].val in _ASSIGN_OPS else None)
+            if tk.val in mut_fns and k + 1 < st_e and toks[k + 1].val == "(": matched = True
+            if tk.val in ("Object", "Reflect") and k + 3 < st_e and toks[k + 1].val == "." and toks[k + 2].val in (_MUT_PROP_CALLS | {"assign", "deleteProperty"}) and toks[k + 3].val == "(" and k + 3 in m and m[k + 3] < st_e and (ab := _arg_bounds(toks, k + 3, m[k + 3], m, is_ts)) and (_bare_ids(toks, ab[0][0], ab[0][1]) & names): mutated = True; new_n.update(_bare_ids(toks, ab[0][1], m[k + 3]))
+            if tk.val == "for" and (cp := _paren_ctrl(toks, k, st_e, m)) >= 0 and (oi := next((j for j in range(k + 2, cp) if toks[j].kind == "id" and toks[j].val in ("of", "in")), -1)) > 0 and (_bare_ids(toks, k + 2, oi) & names): mutated = True; new_n.update(_bare_ids(toks, oi + 1, cp))
+        elif tk.val in ("{", "[") and k in m and m[k] + 1 < st_e and toks[m[k] + 1].val in (_ASSIGN_OPS | {"of", "in"}) and (_bare_ids(toks, k + 1, m[k]) & names): mutated = True; new_n.update(_bare_ids(toks, m[k] + 2, _stmt_end(toks, m[k] + 2, st_e, m, is_ts)))
+    if mutated: matched = True; ((new_mf.add(fn_nm), new_n.add(fn_nm)) if fn_nm else None)
+    return matched, new_n, new_mf
+def _collect_dep_barriers(toks: list[Tok], scopes: tuple[tuple[int, int], ...], m: dict[int, int], is_ts: bool, init_names: set[str], skip_tests_except_last: bool = True) -> tuple:
+    """Collect normalized statements across scopes declaring/mutating init_names and transitive deps."""
+    if not init_names: return ()
+    stmts: list[list[tuple[int, int]]] = []
+    for sp_idx, (sp_s, sp_e) in enumerate(scopes):
+        cur, i = [], sp_s
+        while i < sp_e:
+            while i < sp_e and toks[i].val == ";": i += 1
+            if i < sp_e: i = tp[3] if (not skip_tests_except_last or sp_idx < len(scopes) - 1) and (tp := _parse_test_call(toks, i, m, is_ts)) is not None else (cur.append((i, se)) or se if (se := min(sp_e, max(i + 1, _skip_stmt_body(toks, i, sp_e, m, is_ts)))) else sp_e)
+        stmts.append(cur)
+    names, mut_fns, hit = set(init_names), set(), set()
+    for _ in range(8):
+        prev = (len(names), len(mut_fns))
+        [hit.add((sp_idx, st_s, st_e)) or names.update(nn) or mut_fns.update(nmf) for sp_idx, cur in enumerate(stmts) for st_s, st_e in cur for ok, nn, nmf in (_stmt_deps(toks, st_s, st_e, m, is_ts, names, mut_fns),) if ok]
+        if (len(names), len(mut_fns)) == prev: break
+    return tuple(tuple(_norm_toks(toks, st_s, st_e) for st_s, st_e in cur if (sp_idx, st_s, st_e) in hit) for sp_idx, cur in enumerate(stmts))
 
-def _direct_hollow_contexts(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool, targets: set[int], suite_ctx: tuple, hdr_ctx: tuple, scope_spans: tuple[tuple[int, int], ...], hdr_ctrl_ids: set[str]) -> dict[int, tuple]:
+def _direct_hollow_contexts(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool, targets: set[int], suite_ctx: tuple, hdr_ctx: tuple, scope_spans: tuple[tuple[int, int], ...], hdr_ctrl_ids: set[str], fns: dict[str, list[tuple[int, int]]]) -> dict[int, tuple]:
     """Compute execution-context signatures for direct hollow assertions in a test callback."""
     out: dict[int, tuple] = {}
     if not targets: return out
-    has_tgt = lambda a, b: any(a <= t < b for t in targets)
+    has_tgt, test_fns = (lambda a, b: any(a <= t < b for t in targets)), _collect_scope_fns(toks, bs, be, m, is_ts, fns)
     def _walk_stmts(s: int, e: int, ctrl: tuple, barriers: tuple, in_loop_sw: bool) -> None:
         cur_b, i = list(barriers), s
         def _finish(st_s: int, st_e: int, body_s: int, body_e: int, frame: tuple, inner_loop: bool) -> int:
             if has_tgt(body_s, body_e): _walk_stmts(body_s, body_e, (*ctrl, frame), tuple(cur_b), inner_loop)
             if _stmt_barriers(toks, st_s, st_e, m, is_ts, in_loop_sw): cur_b.append(_norm_toks(toks, st_s, st_e))
+            elif (fn_bs := [bb for k in range(st_s, st_e) if toks[k].kind == "id" and _is_bare(toks, k) and k + 1 < st_e and toks[k + 1].val in ("(", ".") for key in (_dotted_key(toks, k, st_e),) for fbs, fbe in test_fns.get(key, ()) if (bb := _body_barriers(toks, fbs, fbe, m, is_ts, test_fns, frozenset({(key, fbs, fbe)})))]): cur_b.append((_norm_toks(toks, st_s, st_e), tuple(fn_bs)))
             return max(st_s + 1, st_e)
         while i < e and has_tgt(i, e):
             while i < e and toks[i].val == ";": i += 1
             if i >= e: break
             t, bare = toks[i], toks[i].kind == "id" and _is_bare(toks, i)
             if bare and t.val == "class" and (cl := _parse_class(toks, i, e, m, is_ts)): i = cl[4]; continue
-            if bare and t.val == "function" and i + 1 < e and (cb := _extract_cb(toks, i, e, m, is_ts)) and (ni := i + 1 + (toks[i + 1].val == "*")) < e and toks[ni].kind == "id": (cur_b.append(_norm_toks(toks, i, cb[2])) if _has_call_barrier(toks, cb[0], cb[1]) else None); i = cb[2]; continue
+            if _fn_decl_name_idx(toks, i, e) >= 0 and (cb := _extract_cb(toks, i, e, m, is_ts)): (cur_b.append(_norm_toks(toks, i, cb[2])) if _has_call_barrier(toks, cb[0], cb[1]) else None); i = cb[2]; continue
             if bare and t.val in ("const", "let", "var") and i + 1 < e and toks[i + 1].kind == "id":
                 q = i + 2 + (is_ts and i + 2 < e and toks[i + 2].val == ":")
                 while is_ts and q > i + 2 and q < e and toks[q].val not in ("=", ";", ","): q = _step(toks, q, m, is_ts)
@@ -561,16 +620,9 @@ def _direct_hollow_contexts(toks: list[Tok], bs: int, be: int, m: dict[int, int]
                         else_e = _skip_stmt_body(toks, nxt, e, m, is_ts); (_walk_stmts(nxt, else_e, (*ctrl, ("else", tuple(chain_conds))), tuple(cur_b), in_loop_sw) if has_tgt(nxt, else_e) else None); stmt_end = else_e; break
                     stmt_end = then_e; break
                 i = _finish(i, stmt_end, 0, 0, (), in_loop_sw); continue
-            if bare and t.val in ("for", "while", "with") and (cp := _paren_ctrl(toks, i, e, m)) >= 0:
-                hdr_norm = _norm_toks(toks, i, cp + 1); [out.__setitem__(tgt, ((*ctrl, (f"{t.val}_cond", hdr_norm)), tuple(cur_b), _norm_toks(toks, i, tgt))) for tgt in sorted(t_i for t_i in targets if i + 1 <= t_i < cp + 1)]
-                body_e = _skip_stmt_body(toks, cp + 1, e, m, is_ts); i = _finish(i, body_e, cp + 1, body_e, (t.val, hdr_norm), in_loop_sw if t.val == "with" else True); continue
-            if bare and t.val == "do":
-                body_e = _skip_stmt_body(toks, i + 1, e, m, is_ts); has_w = body_e < e and toks[body_e].kind == "id" and toks[body_e].val == "while" and (cp := _paren_ctrl(toks, body_e, e, m)) >= 0
-                hdr_norm, stmt_end = (_norm_toks(toks, body_e, cp + 1), cp + 1 + (cp + 1 < e and toks[cp + 1].val == ";")) if has_w else ((), body_e); i = _finish(i, stmt_end, i + 1, body_e, ("do", hdr_norm), True); continue
-            if bare and t.val == "switch" and (cp := _paren_ctrl(toks, i, e, m)) >= 0 and cp + 1 < e and toks[cp + 1].val == "{" and cp + 1 in m and m[cp + 1] < e:
-                sw_hdr, cb_i, seen_cl = _norm_toks(toks, i, cp + 1), m[cp + 1], []
-                for ch_norm, cbs, cbe in _split_switch_clauses(toks, cp + 1, cb_i, m, is_ts): seen_cl.append((ch_norm, _stmt_barriers(toks, cbs, cbe, m, is_ts, True))); (_walk_stmts(cbs, cbe, (*ctrl, ("switch", sw_hdr, tuple(seen_cl[:-1]), ch_norm)), tuple(cur_b), True) if has_tgt(cbs, cbe) else None)
-                i = _finish(i, cb_i + 1, 0, 0, (), in_loop_sw); continue
+            if bare and t.val in ("for", "while", "with") and (cp := _paren_ctrl(toks, i, e, m)) >= 0: hdr_norm = _norm_toks(toks, i, cp + 1); [out.__setitem__(tgt, ((*ctrl, (f"{t.val}_cond", hdr_norm)), tuple(cur_b), _norm_toks(toks, i, tgt))) for tgt in sorted(t_i for t_i in targets if i + 1 <= t_i < cp + 1)]; body_e = _skip_stmt_body(toks, cp + 1, e, m, is_ts); i = _finish(i, body_e, cp + 1, body_e, (t.val, hdr_norm), in_loop_sw if t.val == "with" else True); continue
+            if bare and t.val == "do": body_e = _skip_stmt_body(toks, i + 1, e, m, is_ts); has_w = body_e < e and toks[body_e].kind == "id" and toks[body_e].val == "while" and (cp := _paren_ctrl(toks, body_e, e, m)) >= 0; hdr_norm, stmt_end = (_norm_toks(toks, body_e, cp + 1), cp + 1 + (cp + 1 < e and toks[cp + 1].val == ";")) if has_w else ((), body_e); i = _finish(i, stmt_end, i + 1, body_e, ("do", hdr_norm), True); continue
+            if bare and t.val == "switch" and (cp := _paren_ctrl(toks, i, e, m)) >= 0 and cp + 1 < e and toks[cp + 1].val == "{" and cp + 1 in m and m[cp + 1] < e: sw_hdr, cb_i, seen_cl = _norm_toks(toks, i, cp + 1), m[cp + 1], []; [((seen_cl.append((ch_norm, _stmt_barriers(toks, cbs, cbe, m, is_ts, True)))), (_walk_stmts(cbs, cbe, (*ctrl, ("switch", sw_hdr, tuple(seen_cl[:-1]), ch_norm)), tuple(cur_b), True) if has_tgt(cbs, cbe) else None)) for ch_norm, cbs, cbe in _split_switch_clauses(toks, cp + 1, cb_i, m, is_ts)]; i = _finish(i, cb_i + 1, 0, 0, (), in_loop_sw); continue
             if bare and t.val == "try" and i + 1 < e and toks[i + 1].val == "{" and i + 1 in m and m[i + 1] < e:
                 tb_s, tb_e, cur = i + 2, m[i + 1], m[i + 1] + 1; (_walk_stmts(tb_s, tb_e, (*ctrl, ("try",)), tuple(cur_b), in_loop_sw) if has_tgt(tb_s, tb_e) else None)
                 for kw in ("catch", "finally"):
@@ -583,16 +635,10 @@ def _direct_hollow_contexts(toks: list[Tok], bs: int, be: int, m: dict[int, int]
                 (out.__setitem__(k, (ctrl, tuple(cur_b), _norm_toks(toks, i, k))) if k in targets else None); k += 1
             i = _finish(i, stmt_e, 0, 0, (), in_loop_sw)
     _walk_stmts(bs, be, (), (), False)
-    final: dict[int, tuple] = {}
-    for tgt, (ctrl, barriers, stmt_pfx) in out.items():
-        cids = set(hdr_ctrl_ids); _extract_ctrl_ids(ctrl, cids); _extract_ctrl_ids(barriers, cids); _extract_ctrl_ids(stmt_pfx, cids)
-        final[tgt] = (suite_ctx, hdr_ctx, ctrl, barriers, stmt_pfx, tuple(_collect_assign_barriers(toks, sp_s, sp_e, m, is_ts, cids) for sp_s, sp_e in (*scope_spans, (bs, tgt))) if cids else ())
-    return final
-
+    return {tgt: (suite_ctx, hdr_ctx, ctrl, barriers, stmt_pfx, _collect_dep_barriers(toks, (*scope_spans, (bs, tgt)), m, is_ts, cids)) for tgt, (ctrl, barriers, stmt_pfx) in out.items() if (cids := set(hdr_ctrl_ids)) is not None and (_extract_ctrl_ids((ctrl, barriers, stmt_pfx), cids) is None)}
 def _ctrl_wrap_hdr(toks: list[Tok], idx: int, ne: int, m: dict[int, int]) -> tuple[tuple[str, str], ...]:
     """Return normalized header tokens for a suite/module-level control-flow wrapper."""
     return _norm_toks(toks, idx, cp + 1) if toks[idx].val in ("if", "for", "while", "switch", "with") and (cp := _paren_ctrl(toks, idx, ne, m)) >= 0 else (("id", toks[idx].val),)
-
 def _scan_ts_theater_with_sites(path: str, source: str) -> tuple[list[Finding], dict[int, tuple[int, int]], dict[int, object]]:
     toks, comments = tokenize_ts(source); m, is_ts, sut_stem = match_delims(toks), is_ts_path(path), norm_mod_stem(path)
     findings, reasoned, only_reasoned = scan_ts_allows(path, comments); local_imports, mocked, _, _ = _collect_imports_and_mocks(toks, m, is_ts, posixpath.dirname(path.replace("\\", "/")))
@@ -601,31 +647,32 @@ def _scan_ts_theater_with_sites(path: str, source: str) -> tuple[list[Finding], 
         if spec.startswith(_LOCAL_PREF) and len(sut_stem) >= 3 and stem == sut_stem: emitted_sut.add(key); (None if _is_allowed(ln, reasoned, only_reasoned) else findings.append(Finding(RuleId.SUT_MOCKING, Severity.ERROR, path, ln, f"mocks test target '{spec}'", "<module>")))
     if local_imports and local_imports <= mocked_local and local_imports != emitted_sut and not _is_allowed((last_ln := max(ln for ln, spec, key, _ in mocked if spec.startswith(_LOCAL_PREF) and key in local_imports)), reasoned, only_reasoned): findings.append(Finding(RuleId.SUT_MOCKING, Severity.ERROR, path, last_ln, f"all local imports mocked ({len(local_imports)}/{len(local_imports)})", "<module>"))
     blk_h = _assert_globals_mutated(toks, m, is_ts); fmut = set() if blk_h else _file_mutated_names(toks, m, is_ts); top_h = _collect_outer_helpers(toks, 0, len(toks), m, is_ts, None, fmut, blk_h)
-    top_suite_ctx = (("module_hooks", _collect_hook_barriers(toks, 0, len(toks), m, is_ts)),)
-    def _walk(s: int, e: int, prefix: tuple[str, ...], allowed: bool, outer_h: _H_TYPE, suite_ctx: tuple, scope_starts: tuple[int, ...], hdr_cids: frozenset[str]) -> None:
+    top_fns = _collect_scope_fns(toks, 0, len(toks), m, is_ts); top_hooks = _collect_hook_barriers(toks, 0, len(toks), m, is_ts, top_fns)
+    top_cids: set[str] = set(); [_extract_ctrl_ids(h[1:], top_cids) for h in top_hooks if h[0] != "ref"]; top_suite_ctx = (("module_hooks", top_hooks),)
+    def _walk(s: int, e: int, prefix: tuple[str, ...], allowed: bool, outer_h: _H_TYPE, suite_ctx: tuple, scope_bounds: tuple[tuple[int, int], ...], hdr_cids: frozenset[str], cur_fns: dict[str, list[tuple[int, int]]]) -> None:
         idx = s
         while idx < e:
             if (parsed := _parse_test_call(toks, idx, m, is_ts)) is None:
-                if (t_tok := toks[idx]).kind == "id" and _is_bare(toks, idx) and t_tok.val in _CTRL_KW and (ne := _non_suite_end(toks, idx, e, m, is_ts)) is not None: whdr = _ctrl_wrap_hdr(toks, idx, ne, m); wcids: set[str] = set(); _extract_ctrl_ids(whdr, wcids); _walk(idx + 1, ne, prefix, allowed, {}, (*suite_ctx, ("wrap", whdr)), scope_starts, hdr_cids | wcids); idx = ne
-                elif outer_h and (ne := _non_suite_end(toks, idx, e, m, is_ts)) is not None: _walk(idx + 1, ne, prefix, allowed, {}, suite_ctx, scope_starts, hdr_cids); idx = ne
+                if (t_tok := toks[idx]).kind == "id" and _is_bare(toks, idx) and t_tok.val in _CTRL_KW and (ne := _non_suite_end(toks, idx, e, m, is_ts)) is not None: whdr = _ctrl_wrap_hdr(toks, idx, ne, m); wcids: set[str] = set(); _extract_ctrl_ids(whdr, wcids); _walk(idx + 1, ne, prefix, allowed, {}, (*suite_ctx, ("wrap", whdr)), scope_bounds, hdr_cids | wcids, cur_fns); idx = ne
+                elif outer_h and (ne := _non_suite_end(toks, idx, e, m, is_ts)) is not None: _walk(idx + 1, ne, prefix, allowed, {}, suite_ctx, scope_bounds, hdr_cids, cur_fns); idx = ne
                 else: idx += 1
                 continue
             hdr_idx, (kind, name, (bs, be), nxt, (ia, ps)) = idx, parsed; hdr_ln, hdr_ok, idx = toks[idx].line, allowed or _is_allowed(toks[idx].line, reasoned, only_reasoned), nxt
-            shdr = (_norm_toks(toks, hdr_idx, bs), _norm_toks(toks, be, nxt)); scids: set[str] = set(); _header_ctrl_ids(toks, hdr_idx, bs, m, scids); _header_ctrl_ids(toks, be, nxt, m, scids)
-            if kind == "suite": _walk(bs, be, (*prefix, name), hdr_ok, _collect_outer_helpers(toks, bs, be, m, is_ts, outer_h, fmut, blk_h, ps), (*suite_ctx, ("suite", shdr, _collect_hook_barriers(toks, bs, be, m, is_ts))), (*scope_starts, bs), hdr_cids | scids); continue
+            shdr = (_norm_toks(toks, hdr_idx, bs), _norm_toks(toks, be, nxt)); scids: set[str] = set(); _header_ctrl_ids(toks, hdr_idx, bs, scids, ps); _header_ctrl_ids(toks, be, nxt, scids, ps)
+            if kind == "suite": sfns = _collect_scope_fns(toks, bs, be, m, is_ts, cur_fns); shooks = _collect_hook_barriers(toks, bs, be, m, is_ts, sfns); [_extract_ctrl_ids(h[1:], scids) for h in shooks if h[0] != "ref"]; _walk(bs, be, (*prefix, name), hdr_ok, _collect_outer_helpers(toks, bs, be, m, is_ts, outer_h, fmut, blk_h, ps), (*suite_ctx, ("suite", shdr, shooks)), (*scope_bounds, (bs, be)), hdr_cids | scids, sfns); continue
             if not hdr_ok:
                 qname, hollow_spans, hollow_starts = " > ".join((*prefix, name)), [], []
                 mock_n, real_n, hollow = _analyze_body(toks, bs, be, m, is_ts, hollow_spans=hollow_spans, hollow_starts=hollow_starts)
                 er, em, eth, _ = _eval_helper_asserts(toks, bs, be, m, is_ts, outer_h, hdr_idx, True, ia, ps); mock_n += em; real_n += er + eth
-                if mock_n > 0 and real_n == 0: mf = Finding(RuleId.MOCK_ONLY_THEATER, Severity.ERROR, path, hdr_ln, f"mock_asserts={mock_n} real_asserts=0", qname); findings.append(mf); site_ctxs[id(mf)] = suite_ctx
-                targets = {hst for hst in hollow_starts if hst is not None}
-                dctx = _direct_hollow_contexts(toks, bs, be, m, is_ts, targets, suite_ctx, shdr, tuple((sc_s, hdr_idx) for sc_s in scope_starts), set(hdr_cids) | scids) if targets else {}
+                all_cids = set(hdr_cids) | scids; non_direct_ctx = (suite_ctx, shdr, _collect_dep_barriers(toks, scope_bounds, m, is_ts, all_cids, skip_tests_except_last=False))
+                if mock_n > 0 and real_n == 0: mf = Finding(RuleId.MOCK_ONLY_THEATER, Severity.ERROR, path, hdr_ln, f"mock_asserts={mock_n} real_asserts=0", qname); findings.append(mf); site_ctxs[id(mf)] = non_direct_ctx
+                targets = {hst for hst in hollow_starts if hst is not None}; dctx = _direct_hollow_contexts(toks, bs, be, m, is_ts, targets, suite_ctx, shdr, scope_bounds, all_cids, cur_fns) if targets else {}
                 for hln, hsp, hst in zip(hollow, hollow_spans, hollow_starts):
                     if not _is_allowed(hln, reasoned, only_reasoned):
                         hf = Finding(RuleId.HOLLOW_ASSERTION, Severity.ERROR, path, hln, "hollow constant or tautological assertion", qname); findings.append(hf)
                         if hsp is not None and hst is not None and hst in dctx: site_spans[id(hf)], site_ctxs[id(hf)] = hsp, dctx[hst]
-                        else: site_ctxs[id(hf)] = suite_ctx
-    _walk(0, len(toks), (), False, top_h, top_suite_ctx, (0,), frozenset()); return findings, site_spans, site_ctxs
+                        else: site_ctxs[id(hf)] = non_direct_ctx
+    _walk(0, len(toks), (), False, top_h, top_suite_ctx, ((0, len(toks)),), frozenset(top_cids), top_fns); return findings, site_spans, site_ctxs
 def scan_ts_theater(path: str, source: str) -> list[Finding]:
     """Flag mock-only theater, hollow assertions, SUT mocks, and unreasoned allows in TS/JS tests."""
     return _scan_ts_theater_with_sites(path, source)[0]

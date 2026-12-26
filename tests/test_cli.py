@@ -581,80 +581,35 @@ def test_diff_aware_py_site_spans_keep_modifications_and_bypasses(tmp_path: Path
 def test_diff_aware_ts_hollow_site_spans_keep_modifications_and_bypasses(tmp_path: Path) -> None:
     def scan(name: str, old_s: str, new_s: str, rel: str = "tests/s.test.ts", ctx: int = 3):
         return run_scan(_git_diff_pair(tmp_path / name, rel, old_s, new_s, ctx=ctx), base_sources={rel: old_s}, head_sources={rel: new_s})
-    # Unchanged direct expect, multiline expect, expect.soft, assert(), t.assert(), and assert.ok() stay suppressed on unrelated edits.
-    hol_old = (
-        "it('h', () => {\n"
-        "  expect(\n"
-        "    true\n"
-        "  ).toBe(\n"
-        "    true\n"
-        "  );\n"
-        "  expect.soft(1).toBe(1);\n"
-        "  assert(true);\n"
-        "  t.assert(\n"
-        "    true\n"
-        "  );\n"
-        "  assert.ok(true);\n"
-        "  assert.equal(\n"
-        "    1,\n"
-        "    1\n"
-        "  );\n"
-        "  expect(compute(1)).toBe(2);\n"
-        "});\n"
-    )
-    hol_new = hol_old.replace("expect(compute(1)).toBe(2);", "expect(compute(1)).toBe(2);\n  expect(compute(2)).toBe(4);")
-    r = scan("ts_unrel", hol_old, hol_new); assert r.errors == [] and r.findings == []
-    # Anti-bypass: modified multiline expect/assert.equal, receiver swap on t.assert, removed reasoned allow, renamed test, duplicated site, mock-only regression, activated nested helper, edited nested helper, and re-indented hollow all stay flagged.
-    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_ml_mod", hol_old, hol_old.replace("    true\n  ).toBe(\n    true", "    1\n  ).toBe(\n    1")).findings}
-    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_eq_mod", hol_old, hol_old.replace("    1,\n    1", "    2,\n    2")).findings}
-    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_recv", hol_old, hol_old.replace("t.assert(", "ctx.assert(")).findings}
-    rm_allow_old = "it('a', () => {\n  // assertgate: allow - legacy check\n  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);\n});\n"
-    rm_allow_new = rm_allow_old.replace("  // assertgate: allow - legacy check\n", "")
-    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_rm_allow", rm_allow_old, rm_allow_new).findings}
-    rn_old = "it('old', () => {\n  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);\n});\n"
-    rn_new = rn_old.replace("it('old'", "it('renamed'")
-    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_rn", rn_old, rn_new).findings}
-    dup_old = "it('d', () => {\n  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);\n});\n"
-    dup_new = "it('d', () => {\n  expect(true).toBe(true);\n  expect(true).toBe(true);\n  expect(compute(2)).toBe(4);\n});\n"
-    assert [f.rule_id for f in scan("ts_dup", dup_old, dup_new).findings if f.rule_id == RuleId.HOLLOW_ASSERTION] == [RuleId.HOLLOW_ASSERTION]
-    mock_old = "it('m', () => {\n  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);\n  expect(spy).toHaveBeenCalled();\n});\n"
-    mock_new = "it('m', () => {\n  expect(true).toBe(true);\n  expect(spy).toHaveBeenCalled();\n});\n"
-    assert RuleId.MOCK_ONLY_THEATER in {f.rule_id for f in scan("ts_mock_reg", mock_old, mock_new).findings}
-    nest_old = "it('n', () => {\n  function inner() {\n    expect(true).toBe(true);\n  }\n  expect(compute(1)).toBe(2);\n});\n"
-    nest_new = "it('n', () => {\n  function inner() {\n    expect(true).toBe(true);\n  }\n  inner();\n  expect(compute(1)).toBe(2);\n});\n"
-    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_nest_act", nest_old, nest_new).findings}
-    nest_edit_old = "it('ne', () => {\n  function inner() {\n    expect(true).toBe(true);\n  }\n  inner();\n  expect(compute(1)).toBe(2);\n});\n"
-    nest_edit_new = nest_edit_old.replace("expect(compute(1)).toBe(2);", "expect(compute(2)).toBe(4);")
-    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_nest_edit", nest_edit_old, nest_edit_new).findings}
-    ind_old = "it('i', () => {\n  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);\n});\n"
-    ind_new = "it('i', () => {\n  if (flag) {\n    expect(true).toBe(true);\n  }\n  expect(compute(1)).toBe(2);\n});\n"
-    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_ind", ind_old, ind_new).findings}
-    # Assert header comment allow removal and nested suite move both fail closed.
-    hdr_old = "// assertgate: allow - legacy suite\nit('h', () => {\n  expect(true).toBe(true);\n});\n"
-    hdr_new = hdr_old.replace("// assertgate: allow - legacy suite\n", "")
-    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_hdr_allow", hdr_old, hdr_new).findings}
-    suite_old = "describe('a', () => {\n  it('x', () => {\n    expect(true).toBe(true);\n  });\n});\n"
-    suite_new = suite_old.replace("describe('a'", "describe('b'")
-    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_suite_mv", suite_old, suite_new).findings}
-    # Execution/header activation edits around an unchanged hollow site must still flag, while benign preceding edits stay suppressed.
+    hol_old = "it('h', () => {\n  expect(\n    true\n  ).toBe(\n    true\n  );\n  expect.soft(1).toBe(1);\n  assert(true);\n  t.assert(\n    true\n  );\n  assert.ok(true);\n  assert.equal(\n    1,\n    1\n  );\n  expect(compute(1)).toBe(2);\n});\n"
+    r = scan("ts_unrel", hol_old, hol_old.replace("expect(compute(1)).toBe(2);", "expect(compute(1)).toBe(2);\n  expect(compute(2)).toBe(4);")); assert r.errors == [] and r.findings == []
+    h_it, h_desc = lambda b: f"it('t', () => {{\n{b}\n}});\n", lambda b: f"describe('s', () => {{\n{b}\n}});\n"
+    for tag, o, n, exp in (
+        ("ml_mod", hol_old, hol_old.replace("    true\n  ).toBe(\n    true", "    1\n  ).toBe(\n    1"), RuleId.HOLLOW_ASSERTION), ("eq_mod", hol_old, hol_old.replace("    1,\n    1", "    2,\n    2"), RuleId.HOLLOW_ASSERTION), ("recv", hol_old, hol_old.replace("t.assert(", "ctx.assert("), RuleId.HOLLOW_ASSERTION),
+        ("rm_allow", h_it("  // assertgate: allow - legacy\n  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);"), h_it("  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);"), RuleId.HOLLOW_ASSERTION),
+        ("rn", h_it("  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);"), h_it("  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);").replace("it('t'", "it('r'"), RuleId.HOLLOW_ASSERTION),
+        ("mock_reg", h_it("  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);\n  expect(spy).toHaveBeenCalled();"), h_it("  expect(true).toBe(true);\n  expect(spy).toHaveBeenCalled();"), RuleId.MOCK_ONLY_THEATER),
+        ("nest_act", h_it("  function inner() {\n    expect(true).toBe(true);\n  }\n  expect(compute(1)).toBe(2);"), h_it("  function inner() {\n    expect(true).toBe(true);\n  }\n  inner();\n  expect(compute(1)).toBe(2);"), RuleId.HOLLOW_ASSERTION),
+        ("nest_edit", h_it("  function inner() {\n    expect(true).toBe(true);\n  }\n  inner();\n  expect(compute(1)).toBe(2);"), h_it("  function inner() {\n    expect(true).toBe(true);\n  }\n  inner();\n  expect(compute(2)).toBe(4);"), RuleId.HOLLOW_ASSERTION),
+        ("ind", h_it("  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);"), h_it("  if (flag) {\n    expect(true).toBe(true);\n  }\n  expect(compute(1)).toBe(2);"), RuleId.HOLLOW_ASSERTION),
+        ("hdr_allow", "// assertgate: allow - legacy\n" + h_it("  expect(true).toBe(true);"), h_it("  expect(true).toBe(true);"), RuleId.HOLLOW_ASSERTION),
+        ("suite_mv", h_desc(h_it("  expect(true).toBe(true);")), h_desc(h_it("  expect(true).toBe(true);")).replace("describe('s'", "describe('b'"), RuleId.HOLLOW_ASSERTION),
+    ): assert exp in {f.rule_id for f in scan(f"ts_{tag}", o, n).findings}, tag
+    dup_old = h_it("  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);")
+    assert [f.rule_id for f in scan("ts_dup", dup_old, dup_old.replace("expect(compute(1)).toBe(2);", "expect(true).toBe(true);\n  expect(compute(2)).toBe(4);")).findings if f.rule_id == RuleId.HOLLOW_ASSERTION] == [RuleId.HOLLOW_ASSERTION]
     for tag, old_c, new_c in (
-        ("rm_ret", "it('t', () => {\n  return;\n  expect(true).toBe(true);\n});\n", "it('t', () => {\n  expect(true).toBe(true);\n});\n"),
-        ("if_ft", "it('t', () => {\n  if (false) {\n    expect(true).toBe(true);\n  }\n});\n", "it('t', () => {\n  if (true) {\n    expect(true).toBe(true);\n  }\n});\n"),
-        ("it_skip", "it.skip('t', () => {\n  expect(true).toBe(true);\n});\n", "it('t', () => {\n  expect(true).toBe(true);\n});\n"),
-        ("desc_skip", "describe.skip('s', () => {\n  it('t', () => {\n    expect(true).toBe(true);\n  });\n});\n", "describe('s', () => {\n  it('t', () => {\n    expect(true).toBe(true);\n  });\n});\n"),
-        ("opt_skip", "test('t', { skip: true }, () => {\n  expect(true).toBe(true);\n});\n", "test('t', () => {\n  expect(true).toBe(true);\n});\n"),
-        ("rm_tskip", "it('t', () => {\n  t.skip();\n  expect(true).toBe(true);\n});\n", "it('t', () => {\n  expect(true).toBe(true);\n});\n"),
-        ("short_and", "it('t', () => {\n  false &&\n    expect(true).toBe(true);\n});\n", "it('t', () => {\n  true &&\n    expect(true).toBe(true);\n});\n"),
-        ("try_catch", "it('t', () => {\n  try {\n    work();\n  } catch (e) {\n    expect(true).toBe(true);\n  }\n});\n", "it('t', () => {\n  try {\n    throw new Error('x');\n  } catch (e) {\n    expect(true).toBe(true);\n  }\n});\n"),
-        ("const_flag", "it('t', () => {\n  const run = false;\n  if (run) {\n    expect(true).toBe(true);\n  }\n});\n", "it('t', () => {\n  const run = true;\n  if (run) {\n    expect(true).toBe(true);\n  }\n});\n"),
-        ("hook_skip", "describe('s', () => {\n  beforeEach(() => { test.skip(); });\n  it('t', () => {\n    expect(true).toBe(true);\n  });\n});\n", "describe('s', () => {\n  beforeEach(() => { setup(); });\n  it('t', () => {\n    expect(true).toBe(true);\n  });\n});\n"),
-        ("wrap_if", "if (false) {\n  it('t', () => {\n    expect(true).toBe(true);\n  });\n}\n", "if (true) {\n  it('t', () => {\n    expect(true).toBe(true);\n  });\n}\n"),
-        ("else_flip", "it('t', () => {\n  if (true) {\n    work();\n  } else {\n    expect(true).toBe(true);\n  }\n});\n", "it('t', () => {\n  if (false) {\n    work();\n  } else {\n    expect(true).toBe(true);\n  }\n});\n"),
-        ("switch_brk", "it('t', () => {\n  switch (x) {\n    case 0:\n      break;\n    case 1:\n      expect(true).toBe(true);\n  }\n});\n", "it('t', () => {\n  switch (x) {\n    case 0:\n    case 1:\n      expect(true).toBe(true);\n  }\n});\n"),
-        ("foreach_cb", "it('t', () => {\n  [].forEach(() => {\n    expect(true).toBe(true);\n  });\n});\n", "it('t', () => {\n  [1].forEach(() => {\n    expect(true).toBe(true);\n  });\n});\n"),
-    ):
-        assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan(f"ts_act_{tag}", old_c, new_c).findings}, tag
-    benign_old = "describe('s', () => {\n  beforeEach(() => { setup(1); });\n  it('t', () => {\n    const helper = () => { return 1; };\n    expect(helper()).toBe(1);\n    expect(true).toBe(true);\n  });\n});\n"
-    benign_new = benign_old.replace("setup(1);", "setup(2);").replace("return 1;", "return 2;").replace("expect(helper()).toBe(1);", "expect(helper()).toBe(1);\n    expect(helper()).toBeGreaterThan(0);")
-    assert scan("ts_benign_pre", benign_old, benign_new).findings == []
+        ("rm_ret", h_it("  return;\n  expect(true).toBe(true);"), h_it("  expect(true).toBe(true);")), ("if_ft", h_it("  if (false) {\n    expect(true).toBe(true);\n  }"), h_it("  if (true) {\n    expect(true).toBe(true);\n  }")),
+        ("it_skip", h_it("  expect(true).toBe(true);").replace("it(", "it.skip("), h_it("  expect(true).toBe(true);")), ("desc_skip", h_desc(h_it("  expect(true).toBe(true);")).replace("describe(", "describe.skip("), h_desc(h_it("  expect(true).toBe(true);"))),
+        ("opt_skip", "test('t', { skip: true }, () => {\n  expect(true).toBe(true);\n});\n", "test('t', () => {\n  expect(true).toBe(true);\n});\n"), ("rm_tskip", h_it("  t.skip();\n  expect(true).toBe(true);"), h_it("  expect(true).toBe(true);")),
+        ("short_and", h_it("  false &&\n    expect(true).toBe(true);"), h_it("  true &&\n    expect(true).toBe(true);")), ("try_catch", h_it("  try {\n    work();\n  } catch (e) {\n    expect(true).toBe(true);\n  }"), h_it("  try {\n    throw new Error('x');\n  } catch (e) {\n    expect(true).toBe(true);\n  }")),
+        ("const_flag", h_it("  const run = false;\n  if (run) {\n    expect(true).toBe(true);\n  }"), h_it("  const run = true;\n  if (run) {\n    expect(true).toBe(true);\n  }")), ("cfg_prop", "const cfg = { run: false };\ncfg.run = false;\n" + h_it("  if (cfg.run) {\n    expect(true).toBe(true);\n  }"), "const cfg = { run: false };\ncfg.run = true;\n" + h_it("  if (cfg.run) {\n    expect(true).toBe(true);\n  }")),
+        ("hook_skip", h_desc("  beforeEach(() => { test.skip(); });\n" + h_it("  expect(true).toBe(true);")), h_desc("  beforeEach(() => { setup(); });\n" + h_it("  expect(true).toBe(true);"))), ("named_hook", "function legacySkip() { test.skip(); }\n" + h_desc("  beforeEach(legacySkip);\n" + h_it("  expect(true).toBe(true);")), "function legacySkip() { setup(); }\n" + h_desc("  beforeEach(legacySkip);\n" + h_it("  expect(true).toBe(true);"))),
+        ("hook_obj", "const hooks = { skip: () => { test.skip(); } };\n" + h_desc("  beforeEach(hooks.skip);\n" + h_it("  expect(true).toBe(true);")), "const hooks = { skip: () => { setup(); } };\n" + h_desc("  beforeEach(hooks.skip);\n" + h_it("  expect(true).toBe(true);"))), ("opts_var", "const opts = { skip: true };\ntest('t', opts, () => {\n  expect(true).toBe(true);\n});\n", "const opts = { skip: false };\ntest('t', opts, () => {\n  expect(true).toBe(true);\n});\n"),
+        ("opts_shorthand", "const skip = true;\ntest('t', { skip }, () => {\n  expect(true).toBe(true);\n});\n", "const skip = false;\ntest('t', { skip }, () => {\n  expect(true).toBe(true);\n});\n"), ("opts_fn", "function getOpts() { return { skip: true }; }\nconst opts = getOpts();\ntest('t', opts, () => {\n  expect(true).toBe(true);\n});\n", "function getOpts() { return { skip: false }; }\nconst opts = getOpts();\ntest('t', opts, () => {\n  expect(true).toBe(true);\n});\n"),
+        ("mutator_fn", "const cfg = { run: false };\nfunction enable() { cfg.run = true; }\n" + h_it("  if (cfg.run) {\n    expect(true).toBe(true);\n  }"), "const cfg = { run: false };\nfunction enable() { cfg.run = true; }\n" + h_it("  enable();\n  if (cfg.run) {\n    expect(true).toBe(true);\n  }")), ("body_guard", "function guard() { test.skip(); }\n" + h_it("  guard();\n  expect(true).toBe(true);"), "function guard() { setup(); }\n" + h_it("  guard();\n  expect(true).toBe(true);")),
+        ("wrap_if", "if (false) {\n" + h_it("  expect(true).toBe(true);") + "}\n", "if (true) {\n" + h_it("  expect(true).toBe(true);") + "}\n"), ("else_flip", h_it("  if (true) {\n    work();\n  } else {\n    expect(true).toBe(true);\n  }"), h_it("  if (false) {\n    work();\n  } else {\n    expect(true).toBe(true);\n  }")),
+        ("switch_brk", h_it("  switch (x) {\n    case 0:\n      break;\n    case 1:\n      expect(true).toBe(true);\n  }"), h_it("  switch (x) {\n    case 0:\n    case 1:\n      expect(true).toBe(true);\n  }")), ("foreach_cb", h_it("  [].forEach(() => {\n    expect(true).toBe(true);\n  });"), h_it("  [1].forEach(() => {\n    expect(true).toBe(true);\n  });")),
+    ): assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan(f"ts_act_{tag}", old_c, new_c).findings}, tag
+    benign_old = "function setupHook() { db(1); }\n" + h_desc("  beforeEach(() => { setup(1); });\n  beforeEach(setupHook);\n" + h_it("  const helper = () => { return 1; };\n  expect(helper()).toBe(1);\n  expect(true).toBe(true);"))
+    assert scan("ts_benign_pre", benign_old, benign_old.replace("setup(1);", "setup(2);").replace("return 1;", "return 2;").replace("expect(helper()).toBe(1);", "expect(helper()).toBe(1);\n  expect(helper()).toBeGreaterThan(0);")).findings == []
 
