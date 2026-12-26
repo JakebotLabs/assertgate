@@ -116,7 +116,7 @@ Both `theater: allow` and `assertgate: allow` are recognized (case-insensitive).
 
 ## Benchmark (`N=50` Fixture Corpus)
 
-Measured on the in-repo synthetic labeled fixture corpus (`benchmarks/corpus.py`: 25 clean PR changes and 25 positive cases spanning Python, TS/JS/JSX/TSX, and CI YAML; commit `38e890e`, Python 3.12):
+Measured on the in-repo synthetic labeled fixture corpus (`benchmarks/corpus.py`: 25 clean PR changes and 25 positive cases spanning Python, TS/JS/JSX/TSX, and CI YAML; commit `fbc02acc`, Python 3.12):
 
 | Metric | Value |
 | --- | --- |
@@ -125,14 +125,28 @@ Measured on the in-repo synthetic labeled fixture corpus (`benchmarks/corpus.py`
 | Recall | 100.0% |
 | Precision | 100.0% |
 | False-positive rate | 0.0% |
-| Corpus runtime | 0.017s |
-| 500-line diff runtime | 0.024s |
+| Corpus runtime | 0.0287s |
+| 500-line diff runtime | 0.0244s |
 
-Note: these metrics cover the synthetic Phase 1 fixture corpus only, not an external open-source repository field study. Reproduce locally with:
+Note: the table above covers the synthetic Phase 1 fixture corpus only. Reproduce locally with:
 
 ```bash
 python benchmarks/run_benchmark.py --markdown
 ```
+
+### Read-Only Field Calibration (360 Real Commits)
+
+Also measured read-only against 360 recent first-parent commits (default `--preset standard`, `mock_only_theater` kept `error`, commit `fbc02acc`):
+
+| Corpus | Commits | Blocking (`error`) | Advisory-only (`warning`) | Errors / Crashes | Audited non-mock FP | Median / p95 runtime |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Internal fleet (9 repos) | 160 | 8 (5.0%) | 47 (29.38%) | 0 / 0 | 4 (2.5%) | 820.8ms / 9878.2ms |
+| Public OSS (20 repos) | 200 | 25 (12.5%) | 27 (13.5%) | 0 / 0 | 2 (1.0%) | 559.0ms / 2593.3ms |
+
+Notes on audited blocking commits:
+- On the 20 public OSS repos, 9 of 25 blocking commits contained only `mock_only_theater` findings (kept `error` by design; intentional spy/callback contract tests can opt out with a reasoned `assertgate: allow` or `theater: allow` marker), 2 mixed `mock_only_theater` with `src_test_backdoor` or `assertion_deleted`, 12 were non-mock rule hits on deleted/changed assertions, added skips, empty `catch {}`, or `|| true` in CI YAML, and 2 involved cross-file/collaborator heuristic boundaries (fail-closed `conftest.py`/`pyproject.toml` presence on a tail-split refactor, and patching a module collaborator whose name matches the test name).
+- On the 9 internal repos, 4 of 8 blocking commits were rule hits on removed features/assertions or an empty `catch`, and 4 were heuristic boundaries (1 route-collaborator `sut_mocking` name match and 3 cross-file test consolidations involving dynamic `setattr`/`patch` or external data-table modules).
+- All 360 commits ran with `0` scan errors and `0` crashes (`5/9` internal repos and `5/20` OSS repos had `0` blocking commits).
 
 ## Separate Optional Companion: AssertGate Cloud
 
