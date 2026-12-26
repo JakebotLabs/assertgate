@@ -185,29 +185,35 @@ def _filter_preexisting_theater(
     span_rules = frozenset({RuleId.MOCK_ONLY_THEATER, RuleId.HOLLOW_ASSERTION, RuleId.SUT_MOCKING, RuleId.UNREASONED_ALLOW})
     site_rules = frozenset({RuleId.SUT_MOCKING, RuleId.HOLLOW_ASSERTION, RuleId.UNREASONED_ALLOW})
     old_by_site: Counter[tuple[RuleId, str, str, int, int, int, object]] = Counter()
-    old_by_span: Counter[tuple[RuleId, str, str, int, int, int, object]] = Counter()
+    old_by_span: Counter[tuple[RuleId, str, str, int, int, int]] = Counter()
     old_by_line: Counter[tuple[RuleId, str, str, int]] = Counter()
     for f in old_th:
         if f.rule_id == RuleId.DESTRUCTIVE_UNSHIMMED or (not is_py and f.rule_id == RuleId.UNREASONED_ALLOW): continue
         f_ctx = old_ctxs.get(id(f))
-        if f.rule_id in site_rules and (osp := old_sites.get(id(f))) is not None:
+        has_site = (is_py or f_ctx is not None) and f.rule_id in site_rules and (osp := old_sites.get(id(f))) is not None
+        if has_site:
             old_by_site[(f.rule_id, f.symbol, f.message, osp[0], osp[1], f.line - osp[0], f_ctx)] += 1
-        elif f.rule_id in span_rules and f.symbol and f.symbol != "<module>":
-            if (osp := _span_of(old_spans, f.symbol, f.line)) is not None: old_by_span[(f.rule_id, f.symbol, f.message, osp[0], osp[1], f.line - osp[0], f_ctx)] += 1
-        elif f.rule_id in (RuleId.SUT_MOCKING, RuleId.UNREASONED_ALLOW):
+        if (not is_py or not has_site) and f.rule_id in span_rules and f.symbol and f.symbol != "<module>":
+            if (osp := _span_of(old_spans, f.symbol, f.line)) is not None: old_by_span[(f.rule_id, f.symbol, f.message, osp[0], osp[1], f.line - osp[0])] += 1
+        elif not has_site and f.rule_id in (RuleId.SUT_MOCKING, RuleId.UNREASONED_ALLOW):
             old_by_line[(f.rule_id, f.symbol, f.message, f.line)] += 1
     out: list[Finding] = []
     for f in kept:
         if f.rule_id == RuleId.DESTRUCTIVE_UNSHIMMED: out.append(f); continue
+        if not is_py and f.rule_id in span_rules and f.symbol and f.symbol != "<module>":
+            nsp = _span_of(new_spans, f.symbol, f.line)
+            if nsp is not None and (osp := _mapped_span(eq_map, nsp)) is not None:
+                key = (f.rule_id, f.symbol, f.message, osp[0], osp[1], f.line - nsp[0])
+                if old_by_span[key] > 0: old_by_span[key] -= 1; continue
         f_ctx = None if new_ctxs is None else new_ctxs.get(id(f))
-        if f.rule_id in site_rules and new_sites is not None and (nsp := new_sites.get(id(f))) is not None:
+        if (is_py or f_ctx is not None) and f.rule_id in site_rules and new_sites is not None and (nsp := new_sites.get(id(f))) is not None:
             if (osp := _mapped_span(eq_map, nsp)) is not None:
                 skey = (f.rule_id, f.symbol, f.message, osp[0], osp[1], f.line - nsp[0], f_ctx)
                 if old_by_site[skey] > 0: old_by_site[skey] -= 1; continue
-        elif f.rule_id in span_rules and f.symbol and f.symbol != "<module>":
+        elif is_py and f.rule_id in span_rules and f.symbol and f.symbol != "<module>":
             nsp = _span_of(new_spans, f.symbol, f.line)
             if nsp is not None and (osp := _mapped_span(eq_map, nsp)) is not None:
-                key = (f.rule_id, f.symbol, f.message, osp[0], osp[1], f.line - nsp[0], f_ctx)
+                key = (f.rule_id, f.symbol, f.message, osp[0], osp[1], f.line - nsp[0])
                 if old_by_span[key] > 0: old_by_span[key] -= 1; continue
         elif f.rule_id == RuleId.SUT_MOCKING and f.symbol == "<module>" and not is_py and (oln := eq_map.get(f.line)) is not None:
             if f.message.startswith("all local imports mocked "): unchanged = all_mocks_unchanged
