@@ -531,19 +531,23 @@ def _scope_locals(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: boo
     _w(s, e, True); return names
 def _syms_in(toks: list[Tok], s: int, e: int, env: dict) -> set[tuple]: return {(env.get(nm, -1), nm) for nm in _bare_ids(toks, s, e)}
 def _scan_mut_env(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool, names: set[tuple], mut_fns: set[tuple], mut_params: dict[tuple, set], fn_defs: dict[tuple, list], env: dict, owner: tuple | None = None, pmap: dict[tuple, set] | None = None) -> tuple[bool, set[tuple], set]:
-    matched, new_n, hit_p, pm = False, set(), set(), (dict(pmap) if pmap else {})
-    def _mark(sym: tuple) -> None: nonlocal matched; matched |= sym in names; hit_p.update(pm.get(sym, ()))
+    matched, new_n, hit_p, pm, ns = False, set(), set(), (dict(pmap) if pmap else {}), set(names)
+    def _mark(sym: tuple) -> None: nonlocal matched; matched |= sym in ns; hit_p.update(pm.get(sym, ()))
+    def _prop_alias(a: int, b: int, vs: int, ve: int, ev: dict) -> None:
+        lo, hi, tail = _unwrap_ts_init(toks, vs, ve, m, is_ts)
+        if not (lo < hi and toks[lo].kind == "id" and _wrap_end(toks, (ref := _dotted_end(toks, lo, hi))[1] + 1, hi, tail, m, is_ts) == ve): return
+        rt = ref[0].split(".", 1)[0]; rs = owner if rt == "this" and owner is not None else (ev.get(rt, -1), rt); [((pm.__setitem__(ls, pm.get(ls, set()) | pm[rs]) if rs in pm else None), ((new_n.add(ls), ns.add(ls)) if rs in ns else None)) for nm in _pat_names(toks, a, b, m, is_ts) for ls in ((ev.get(nm, -1), nm),)]
     def _walk(a: int, b: int, ev: dict) -> None:
         nonlocal matched; k = a
         while k < b:
             tk = toks[k]
-            if tk.val in ("{", "[") and k in m and m[k] + 1 < b and toks[m[k] + 1].val in (_ASSIGN_OPS | {"of", "in"}): [_mark((ev.get(nm, -1), nm)) for nm in _bare_ids(toks, k + 1, m[k])]; new_n.update(_syms_in(toks, m[k] + 2, _stmt_end(toks, m[k] + 2, b, m, is_ts), ev)); k = m[k] + 1; continue
+            if tk.val in ("{", "[") and k in m and m[k] + 1 < b and toks[m[k] + 1].val in (_ASSIGN_OPS | {"of", "in"}): se = _stmt_end(toks, m[k] + 2, b, m, is_ts); [_mark((ev.get(nm, -1), nm)) for nm in _bare_ids(toks, k + 1, m[k])]; new_n.update(_syms_in(toks, m[k] + 2, se, ev)); (_prop_alias(k, m[k] + 1, m[k] + 2, m[k - 1] if k > a and toks[k - 1].val == "(" and k - 1 in m and m[k - 1] < se else se, ev) if toks[m[k] + 1].val == "=" else None); k = m[k] + 1; continue
             if tk.val == "{" and k in m and m[k] < b: _walk(k + 1, m[k], {**ev, **{nm: ("b", k) for nm in _scope_locals(toks, k + 1, m[k], m, is_ts, False)}}); k = m[k] + 1; continue
             if (cb := _extract_cb(toks, k, b, m, is_ts, True)) is not None and (k == a or toks[k - 1].val not in (".", "?.", "new")): _walk(cb[0], cb[1], {**ev, **{nm: ("f", cb[0]) for nm in {nm for g in _cb_params(toks, k, b, m, is_ts)[0] for nm in g} | _scope_locals(toks, cb[0], cb[1], m, is_ts)}}); k = cb[2]; continue
             if tk.kind == "id" and _is_bare(toks, k):
                 if tk.val == "catch" and k + 1 < b and toks[k + 1].val == "(" and k + 1 in m and (ce := m[k + 1] + 1) < b and toks[ce].val == "{" and ce in m and m[ce] < b: _walk(ce + 1, m[ce], {**ev, **{nm: ("b", ce) for nm in set(_pat_names(toks, k + 2, m[k + 1], m, is_ts)) | _scope_locals(toks, ce + 1, m[ce], m, is_ts, False)}}); k = m[ce] + 1; continue
                 if tk.val == "for" and (cp := _paren_ctrl(toks, k, b, m)) >= 0 and (oi := next((j for j in range(k + 2, cp) if toks[j].kind == "id" and toks[j].val in ("of", "in")), -1)) > 0: is_lex = toks[k + 2].val in ("const", "let"); ((not is_lex) and [_mark((ev.get(nm, -1), nm)) for nm in _bare_ids(toks, k + 2, oi)]); new_n.update(_syms_in(toks, oi + 1, cp, ev)); be_f = _skip_stmt_body(toks, cp + 1, b, m, is_ts); _walk(cp + 1, be_f, {**ev, **{nm: ("b", k) for nm in _bare_ids(toks, k + 2, oi)}} if is_lex else ev); k = be_f; continue
-                if tk.val in ("const", "let", "var") and k + 1 < b: ds, nxt = _walk_decls(toks, k, b, m, is_ts); [(((pm.__setitem__(ls, pm.get(ls, set()) | pm[rs]) if rs in pm else (new_n.add(ls) if rs in names else None)) if da == db and vs >= 0 and toks[vs].kind == "id" and _dotted_end(toks, vs, ve)[1] + 1 == ve and (rs := (ev.get(rt := _dotted_end(toks, vs, ve)[0].split(".", 1)[0], -1), rt)) and (ls := (ev.get(toks[da].val, -1), toks[da].val)) else None), (_walk(vs, ve, ev) if vs >= 0 else None)) for da, db, vs, ve in ds]; k = max(k + 1, nxt); continue
+                if tk.val in ("const", "let", "var") and k + 1 < b: ds, nxt = _walk_decls(toks, k, b, m, is_ts); [((_prop_alias(da, db + 1, vs, ve, ev), _walk(vs, ve, ev)) if vs >= 0 else None) for da, db, vs, ve in ds]; k = max(k + 1, nxt); continue
                 sym, q = (owner if tk.val == "this" and owner is not None else (ev.get(tk.val, -1), tk.val)), _lhs_end(toks, k + 1, b, m, is_ts)
                 if (q < b and toks[q].val in (_ASSIGN_OPS | {"++", "--"})) or (k > a and toks[k - 1].val in ("++", "--", "delete")): _mark(sym); (new_n.update(_syms_in(toks, q + 1, _stmt_end(toks, q + 1, b, m, is_ts), ev)) if q < b and toks[q].val in _ASSIGN_OPS else None)
                 key, kp = _dotted_end(toks, k, b); fk = (sym[0], f"{sym[1]}.{key[len(tk.val) + 1:]}" if "." in key else sym[1])
