@@ -1233,6 +1233,81 @@ def _has_module_skip(tree: ast.Module, aliases: dict[str, str]) -> bool:
 def _skip_dec_sig(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str]) -> tuple[str, ...]:
     return tuple(sorted(ast.dump(d) for d in (*(cls_node.decorator_list if cls_node else ()), *fn.decorator_list) if _skip_hits(d, mod_a) > 0))
 _SPLIT_FORBIDDEN_NODES = (ast.Global, ast.Nonlocal, ast.Yield, ast.YieldFrom, ast.Return)
+_PURE_TAIL_BUILTINS = frozenset({"len", "bool", "repr", "str", "type", "isinstance", "issubclass", "id", "hash", "abs", "hasattr", "getattr"})
+_READ_TAIL_METHODS = frozenset({"get", "keys", "values", "items", "copy", "index", "count", "startswith", "endswith", "lower", "upper", "strip", "lstrip", "rstrip", "split", "rsplit", "splitlines", "join", "replace", "find", "rfind", "isdigit", "isalpha", "isalnum", "isspace", "format", "encode", "decode"})
+def _imp_roots(entries: tuple) -> set[str]:
+    out: set[str] = set()
+    for e in entries:
+        if e[0] == "imp": out.update((e[1], e[1].split(".", 1)[0]))
+        else: out.update((f"{e[2]}.{e[3]}" if e[2] else e[3], e[2].split(".", 1)[0] if e[2] else e[3], *((e[2],) if e[2] else ())))
+    return {x for x in out if x}
+def _mod_targets(nm: str, mp: dict[str, tuple], ma: dict[str, str]) -> set[str]:
+    return _imp_roots(mp[nm]) if nm in mp else ({v, v.split(".", 1)[0]} if (v := ma.get(nm)) else set())
+def _tail_observes_prefix_mut(
+    new_tree: ast.Module, nfn: ast.FunctionDef | ast.AsyncFunctionDef, xfn: ast.FunctionDef | ast.AsyncFunctionDef,
+    n_rest: list[ast.stmt], x_rest: list[ast.stmt], n_map: dict[str, tuple], x_map: dict[str, tuple],
+    x_loads0: set[str], new_a: dict[str, str],
+) -> bool:
+    mod_fns: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}; mod_cls: dict[str, list[ast.ClassDef]] = {}
+    for st in new_tree.body:
+        if isinstance(st, _FN) and st is not nfn and st is not xfn: mod_fns.setdefault(st.name, []).append(st)
+        elif isinstance(st, ast.ClassDef): mod_cls.setdefault(st.name, []).append(st)
+    x_loads, r_seen, r_q = set(x_loads0), set(), list(x_rest)
+    while r_q:
+        for nd in ast.walk(r_q.pop()):
+            if not isinstance(nd, ast.Call): continue
+            fns = mod_fns.get(nd.func.id, ()) if isinstance(nd.func, ast.Name) else ([m for c in mod_cls.get(nd.func.value.id, ()) for m in c.body if isinstance(m, _FN) and m.name == nd.func.attr] if isinstance(nd.func, ast.Attribute) and isinstance(nd.func.value, ast.Name) else ())
+            for fd in fns:
+                if id(fd) not in r_seen:
+                    r_seen.add(id(fd)); r_q.extend(fd.body)
+                    x_loads.update(_split_free_loads(fd.body) - _fn_args(fd) - ({"self", "cls"} if not isinstance(nd.func, ast.Name) else set()))
+    if not x_loads: return False
+    x_targets = set().union(*(_mod_targets(nm, x_map, new_a) for nm in x_loads))
+    seeds = set(x_loads) | {nm for nm, mp_e in n_map.items() if _imp_roots(mp_e) & x_targets} | {nm for nm, mv in new_a.items() if mv and ({mv, mv.split(".", 1)[0]} & x_targets)}
+    mod_items = tuple(st for st in new_tree.body if not isinstance(st, _FN) and st is not xfn)
+    mod_mut_vars = {nm for st in new_tree.body if isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)) for nm in _block_binds(st)}
+    cur_a = {**new_a, **{k: v[0][1] for k, v in n_map.items() if len(v) == 1 and v[0][0] == "imp"}}
+    sm_roots = {nm for nm, v in cur_a.items() if v in ("sys", "sys.modules")} | {"sys"}
+    _str_hits_x = lambda nd: bool((sv := _cstr(nd)) and any(sv == tg or sv.startswith(f"{tg}.") for tg in x_targets))
+    _is_patch = lambda call: (ch := _chain(call.func) or "") in {"patch", "patch.object", "patch.multiple", "patch.dict"} or ch.endswith((".patch", ".patch.object", ".patch.multiple", ".patch.dict")) or _resolve(call.func, cur_a) in _PATCH_ALL_CALLS
+    def _call_fns(nd: ast.Call) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+        f = nd.func
+        if isinstance(f, ast.Name): return [*mod_fns.get(f.id, ()), *(m for c in mod_cls.get(f.id, ()) for m in c.body if isinstance(m, _FN) and m.name == "__init__")]
+        if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name): return [m for c in mod_cls.get(f.value.id, ()) for m in c.body if isinstance(m, _FN) and m.name == f.attr]
+        if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Call) and isinstance(f.value.func, ast.Name): return [m for c in mod_cls.get(f.value.func.id, ()) for m in c.body if isinstance(m, _FN) and m.name in (f.attr, "__init__")]
+        return []
+    def _arg_seeds(call: ast.Call, fd: ast.FunctionDef | ast.AsyncFunctionDef, t: set[str], b: set[str], mt: set[str], mb: set[str]) -> tuple[set[str], set[str]]:
+        p_all = [a.arg for a in (*fd.args.posonlyargs, *fd.args.args)]; kw_all = p_all + [a.arg for a in fd.args.kwonlyargs]; cs: set[str] = set(); cm: set[str] = set()
+        recv = call.func.value if isinstance(call.func, ast.Attribute) else None
+        if recv is not None and p_all and not any(_chain(d) == "staticmethod" for d in fd.decorator_list) and (_expr_hits(recv, t, b) or (isinstance(recv, ast.Call) and _expr_hits(recv.func, t, b))): cs.add(p_all[0]); cm.update((p_all[0],) if _expr_hits(recv, mt, mb) else ())
+        pairs = [*zip(p_all[len(p_all) - len(fd.args.defaults):], fd.args.defaults), *((a.arg, dv) for a, dv in zip(fd.args.kwonlyargs, fd.args.kw_defaults) if dv is not None)]
+        for nm, dv in pairs: cs.update((nm,) if _expr_hits(dv, t, b) else ()); cm.update((nm,) if _expr_hits(dv, mt, mb) else ())
+        arg_pairs = [(([p_all[i]], av) if (not isinstance(av, ast.Starred) and i < len(p_all)) else (kw_all + ([fd.args.vararg.arg] if fd.args.vararg else []), av)) for i, av in enumerate(call.args)]
+        arg_pairs += [(([k.arg] if k.arg else kw_all + ([fd.args.kwarg.arg] if fd.args.kwarg else [])), k.value) for k in call.keywords]
+        for tgts, av in arg_pairs:
+            cs.update(tgts if _expr_hits(av, t, b) else ()); cm.update(tgts if _expr_hits(av, mt, mb) else ())
+        return cs, cm
+    seen: set[tuple[int, frozenset[str], frozenset[str]]] = set()
+    def _check(stmts: list[ast.stmt], c_seeds: set[str], c_mv: set[str], in_helper: bool) -> bool:
+        eff_seeds = c_seeds | (sm_roots if any(_resolve(n, cur_a) == "sys.modules" for s in stmts for n in ast.walk(s)) else set())
+        t, b = _alias_closure(eff_seeds, (*mod_items, *stmts)); mt, mb = _alias_closure(c_mv, (*mod_items, *stmts))
+        if _has_mut(stmts, t, b): return True
+        for st in stmts:
+            for nd in ast.walk(st):
+                if (isinstance(nd, ast.Global) and (set(nd.names) & t)) or (isinstance(nd, ast.Delete) and any(isinstance(tg, ast.Name) and tg.id in t for tg in nd.targets)) or (isinstance(nd, ast.AugAssign) and isinstance(nd.target, ast.Name) and nd.target.id in t) or _is_dyn_ns(nd): return True
+                if (in_helper and isinstance(nd, ast.Return) and nd.value is not None and _expr_hits(nd.value, t, b)) or (isinstance(nd, ast.Attribute) and nd.attr in _MUT_PY_METHODS and (_mut_root(nd.value) in t or _is_box_mut(nd.value, b))) or (isinstance(nd, (ast.With, ast.AsyncWith)) and any(_expr_hits(it.context_expr, mt, mb) for it in nd.items)) or (isinstance(nd, ast.Subscript) and _resolve(nd.value, cur_a) == "sys.modules" and _str_hits_x(nd.slice)): return True
+                if not isinstance(nd, ast.Call): continue
+                ch = _chain(nd.func) or ""; leaf = ch.rsplit(".", 1)[-1] if ch else ""; all_args = (*nd.args, *(k.value for k in nd.keywords))
+                if (leaf == "vars" and (not nd.args or any(_expr_hits(a, t, b) for a in nd.args))) or (isinstance(nd.func, ast.Attribute) and nd.func.attr in _MUT_PY_METHODS and (_is_box_mut(nd.func.value, b) or (nd.args and (_mut_root(nd.args[0]) in t or _is_box_mut(nd.args[0], b))))): return True
+                if (leaf in (_MUT_FN_LEAVES | _ENV_ITEM_MUT_CALLS) or _is_patch(nd) or leaf == "reload") and ((leaf in {"setenv", "delenv", "putenv", "unsetenv"} and ({"os", "environ"} & x_targets)) or (isinstance(nd.func, ast.Attribute) and _expr_hits(nd.func.value, t, b)) or any(_expr_hits(a, t, b) or _str_hits_x(a) or _resolve(a, cur_a) == "sys.modules" for a in all_args)): return True
+                if (isinstance(nd.func, ast.Attribute) and (_expr_hits(nd.func.value, mt, mb) or _is_box_mut(nd.func.value, mb)) and nd.func.attr not in _READ_TAIL_METHODS) or (isinstance(nd.func, ast.Name) and nd.func.id in mt) or (isinstance(nd.func, ast.Call) and _expr_hits(nd.func, mt, mb)): return True
+                if (fns := _call_fns(nd)):
+                    for fd in fns:
+                        cs, cm = _arg_seeds(nd, fd, t, b, mt, mb); key = (id(fd), frozenset(c_seeds | cs), frozenset(c_mv | cm))
+                        if key not in seen and (seen.add(key) is None) and _check(fd.body, c_seeds | cs, c_mv | cm, True): return True
+                elif not (isinstance(nd.func, ast.Name) and nd.func.id in _PURE_TAIL_BUILTINS) and not (isinstance(nd.func, ast.Attribute) and nd.func.attr in _READ_TAIL_METHODS) and any(_expr_hits(a, mt, mb) for a in all_args): return True
+        return False
+    return _check(n_rest, seeds, seeds & mod_mut_vars, False)
 def _split_doc_imports(stmts: list[ast.stmt]) -> tuple[list[ast.stmt], list[ast.stmt]] | None:
     i = 1 if (stmts and isinstance(stmts[0], ast.Expr) and isinstance(stmts[0].value, ast.Constant) and isinstance(stmts[0].value.value, str)) else 0
     imps: list[ast.stmt] = []
@@ -1363,7 +1438,7 @@ def _find_verbatim_split(
         if [ast.dump(s) for s in x_rest] != x_dumps or not _imp_subseq_ok(x_imps, o_imps): continue
         x_map = _imp_bind_map(x_imps)
         if any(nm in x_loads and x_map.get(nm) != o_map[nm] for nm in o_map) or any(nm not in x_map and (old_a.get(nm) != new_a.get(nm) or nm in mod_bad) for nm in x_loads): continue
-        if not _unshadowed_split_fn(new_tree, xfn): continue
+        if not _unshadowed_split_fn(new_tree, xfn) or _tail_observes_prefix_mut(new_tree, nfn, xfn, n_rest, x_rest, n_map, x_map, x_loads, new_a): continue
         x_nm = _fn_metrics(xfn, None, new_a, reasoned, mod_seqs=new_seqs, cond_mut=new_cmut)
         if x_nm[0] + x_nm[1] > 0 and x_nm[5] == 0 and x_nm[6] == 0: return xq
     return None

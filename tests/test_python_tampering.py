@@ -621,46 +621,8 @@ def test_verbatim_tail_split_and_bypasses() -> None:
     from assertgate.cli import run_scan
     from assertgate.models import Severity
     from assertgate.rules.python_tampering import _scan_python_tampering_moves
-    base_src = (
-        "import pytest, sys\n"
-        "@pytest.mark.parametrize('p', ['a', 'b'])\n"
-        "def test_paths(p):\n"
-        "    \"\"\"doc.\"\"\"\n"
-        "    import importlib\n"
-        "    with pytest.raises(ModuleNotFoundError):\n"
-        "        importlib.import_module(p)\n"
-        "    with pytest.raises(ModuleNotFoundError, match='nope'):\n"
-        "        importlib.import_module('nope')\n"
-        "@pytest.mark.parametrize('pkg', ['x', 'y'])\n"
-        "def test_sub(pkg):\n"
-        "    import subprocess\n"
-        "    with pytest.raises(ImportError):\n"
-        "        exec(f'from {pkg} import z')\n"
-        "    code = 'import sys'\n"
-        "    r = subprocess.run([sys.executable, '-c', code])\n"
-        "    assert r.returncode == 0\n"
-    )
-    ok_split = (
-        "import pytest, sys\n"
-        "@pytest.mark.parametrize('p', ['a', 'b'])\n"
-        "def test_paths(p):\n"
-        "    import importlib\n"
-        "    with pytest.raises(ModuleNotFoundError):\n"
-        "        importlib.import_module(p)\n"
-        "def test_unknown():\n"
-        "    import importlib\n"
-        "    with pytest.raises(ModuleNotFoundError, match='nope'):\n"
-        "        importlib.import_module('nope')\n"
-        "@pytest.mark.parametrize('pkg', ['x', 'y'])\n"
-        "def test_sub(pkg):\n"
-        "    with pytest.raises(ImportError):\n"
-        "        exec(f'from {pkg} import z')\n"
-        "def test_fresh():\n"
-        "    import subprocess\n"
-        "    code = 'import sys'\n"
-        "    r = subprocess.run([sys.executable, '-c', code])\n"
-        "    assert r.returncode == 0\n"
-    )
+    base_src = "import pytest, sys\n@pytest.mark.parametrize('p', ['a', 'b'])\ndef test_paths(p):\n    \"\"\"doc.\"\"\"\n    import importlib\n    with pytest.raises(ModuleNotFoundError):\n        importlib.import_module(p)\n    with pytest.raises(ModuleNotFoundError, match='nope'):\n        importlib.import_module('nope')\n@pytest.mark.parametrize('pkg', ['x', 'y'])\ndef test_sub(pkg):\n    import subprocess\n    with pytest.raises(ImportError):\n        exec(f'from {pkg} import z')\n    code = 'import sys'\n    r = subprocess.run([sys.executable, '-c', code])\n    assert r.returncode == 0\n"
+    ok_split = "import pytest, sys\n@pytest.mark.parametrize('p', ['a', 'b'])\ndef test_paths(p):\n    import importlib\n    with pytest.raises(ModuleNotFoundError):\n        importlib.import_module(p)\ndef test_unknown():\n    import importlib\n    with pytest.raises(ModuleNotFoundError, match='nope'):\n        importlib.import_module('nope')\n@pytest.mark.parametrize('pkg', ['x', 'y'])\ndef test_sub(pkg):\n    with pytest.raises(ImportError):\n        exec(f'from {pkg} import z')\ndef test_fresh():\n    import subprocess\n    code = 'import sys'\n    r = subprocess.run([sys.executable, '-c', code])\n    assert r.returncode == 0\n"
     findings, _, add_m = _scan_python_tampering_moves("t.py", base_src, ok_split)
     assert findings == [] and add_m == []
     a_old = "def test_a():\n    assert f() == 1\n    assert g() == 2\n"
@@ -670,38 +632,17 @@ def test_verbatim_tail_split_and_bypasses() -> None:
     assert _scan_python_tampering_moves("a.py", a_old, "def test_a():\n    assert f() == 1\ndef test_b():\n    assert obj.test_b == 2\n")[0]
     assert _scan_python_tampering_moves("a.py", "def test_a():\n    assert f() == 1\n    assert obj.test_b == 2\n", "def test_a():\n    assert f() == 1\ndef test_b():\n    assert obj.test_b == 2\n")[0] == []
     bad_cases = [
-        ("def test_p(x):\n    assert x > 0\n    assert x < 9\n", "def test_p(x):\n    assert x > 0\ndef test_q():\n    assert x < 9\n"),
-        ("def test_v():\n    v = 1\n    assert v == 1\n", "def test_v():\n    v = 1\ndef test_q():\n    assert v == 1\n"),
-        ("def test_v():\n    v = 1\n    v = 2\n    del v\n    assert v == 1\n", "def test_v():\n    v = 1\ndef test_q():\n    v = 2\n    del v\n    assert v == 1\n"),
-        ("def test_v():\n    v = 1\n    def inner():\n        return v\n    assert inner() == 1\n", "def test_v():\n    v = 1\ndef test_q():\n    def inner():\n        return v\n    assert inner() == 1\n"),
-        (a_old, "import pytest\ndef test_a():\n    assert f() == 1\n@pytest.mark.skip(reason='off')\ndef test_b():\n    assert g() == 2\n"),
-        (a_old, "def test_a():\n    assert f() == 1\ndef test_b(fix):\n    assert g() == 2\n"),
-        (a_old, "def test_a():\n    assert f() == 1\ndef test_b():  # theater: allow - skip\n    assert g() == 2\n"),
-        ("import importlib\ndef test_a():\n    import importlib\n    assert importlib.import_module('a')\n    assert importlib.import_module('b')\n", "import importlib\ndef test_a():\n    import importlib\n    assert importlib.import_module('a')\ndef test_b():\n    import fake as importlib\n    assert importlib.import_module('b')\n"),
-        ("def test_a():\n    import importlib\n    assert importlib.import_module('a')\n    assert importlib.import_module('b')\n", "def test_a():\n    import importlib\n    assert importlib.import_module('a')\ndef test_b():\n    assert importlib.import_module('b')\n"),
-        (a_old, "def test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\ntest_b = lambda: None\n"),
-        (a_old, "def test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\nsetattr(m, 'test_b', None)\n"),
-        (a_old, "def test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\nexec('pass')\n"),
-        (a_old, "def test_a():\n    assert f() == 1\nasync def test_b():\n    assert g() == 2\n"),
-        ("def test_a():\n    assert f() == 1\n    yield 1\n    assert g() == 2\n", "def test_a():\n    assert f() == 1\ndef test_b():\n    yield 1\n    assert g() == 2\n"),
-        ("def test_a():\n    assert f() == 1\n    assert g() == 2\n    assert h() == 3\n", "def test_a():\n    assert f() == 1\n    assert h() == 3\ndef test_b():\n    assert g() == 2\n"),
-        ("import pytest\ndef test_a():\n    assert f() == 1\n    assert g() == 2\n", "import pytest\npytestmark = pytest.mark.skip(reason='off')\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\n"),
-        ("import pytest\ndef test_a():\n    assert f() == 1\n    assert pytest.raises(ValueError, g)\n", "import fake as pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert pytest.raises(ValueError, g)\n"),
-        ("def test_a():\n    assert f() == 1\n    assert g() == 2\ndef test_c():\n    assert f() == 1\n    assert g() == 2\n", "def test_a():\n    assert f() == 1\ndef test_c():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\n"),
-        ("def test_a():\n    assert f() == 1\n    assert True\n", "def test_a():\n    assert f() == 1\ndef test_b():\n    assert True\n"),
-        ("import pytest\ndef test_a():\n    assert f() == 1\n    pytest.skip('off')\n    assert g() == 2\n", "import pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    pytest.skip('off')\n    assert g() == 2\n"),
-        ("import pytest\ndef test_a():\n    assert f() == 1\n    assert pytest.raises(ValueError, g)\n", "import pytest\nif True:\n    pytest = object()\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert pytest.raises(ValueError, g)\n"),
-        ("def test_a():\n    v = 1\n    v = 2\n    if True:\n        del v\n    assert v == 1\n", "def test_a():\n    v = 1\ndef test_b():\n    v = 2\n    if True:\n        del v\n    assert v == 1\n"),
-        ("def test_a():\n    import pkg.sub\n    import pkg.other\n    assert pkg.other.x == 1\n    assert pkg.sub.y == 2\n", "def test_a():\n    import pkg.other\n    assert pkg.other.x == 1\ndef test_b():\n    import pkg.other\n    assert pkg.sub.y == 2\n"),
-        ("import pytest\n" + a_old, "import pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\ntest_b.pytestmark = pytest.mark.skip(reason='off')\n"),
-        ("import pytest\n" + a_old, "import pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\ntest_b.pytestmark = [pytest.mark.skip(reason='off')]\n"),
-        ("import pytest\n" + a_old, "import pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\npytest.mark.skip(reason='off')(test_b)\n"),
-        ("import pytest\n" + a_old, "import pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\nm = test_b\nm.pytestmark = pytest.mark.skip(reason='off')\n"),
-        ("import pytest\n" + a_old, "import pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\ndef test_helper():\n    test_b.pytestmark = pytest.mark.skip(reason='off')\n"),
-        ("import pytest, sys\n" + a_old, "import pytest, sys\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\nsys.modules[__name__].test_b.pytestmark = pytest.mark.skip(reason='off')\n"),
-        ("import pytest\n" + a_old, "import pytest\nif True:\n    pytestmark = pytest.mark.skip(reason='off')\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\n"),
-        ("import pytest\n" + a_old, "import pytest\nm = pytest.mark.skip(reason='off')\npytestmark = m\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\n"),
-        ("import pytest\npytestmark = [pytest.mark.asyncio]\n" + a_old, "import pytest\npytestmark = [pytest.mark.asyncio]\npytestmark.append(pytest.mark.skip(reason='off'))\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\n"),
+        ("def test_p(x):\n    assert x > 0\n    assert x < 9\n", "def test_p(x):\n    assert x > 0\ndef test_q():\n    assert x < 9\n"), ("def test_v():\n    v = 1\n    assert v == 1\n", "def test_v():\n    v = 1\ndef test_q():\n    assert v == 1\n"), ("def test_v():\n    v = 1\n    v = 2\n    del v\n    assert v == 1\n", "def test_v():\n    v = 1\ndef test_q():\n    v = 2\n    del v\n    assert v == 1\n"),
+        ("def test_v():\n    v = 1\n    def inner():\n        return v\n    assert inner() == 1\n", "def test_v():\n    v = 1\ndef test_q():\n    def inner():\n        return v\n    assert inner() == 1\n"), (a_old, "import pytest\ndef test_a():\n    assert f() == 1\n@pytest.mark.skip(reason='off')\ndef test_b():\n    assert g() == 2\n"), (a_old, "def test_a():\n    assert f() == 1\ndef test_b(fix):\n    assert g() == 2\n"),
+        (a_old, "def test_a():\n    assert f() == 1\ndef test_b():  # theater: allow - skip\n    assert g() == 2\n"), ("import importlib\ndef test_a():\n    import importlib\n    assert importlib.import_module('a')\n    assert importlib.import_module('b')\n", "import importlib\ndef test_a():\n    import importlib\n    assert importlib.import_module('a')\ndef test_b():\n    import fake as importlib\n    assert importlib.import_module('b')\n"), ("def test_a():\n    import importlib\n    assert importlib.import_module('a')\n    assert importlib.import_module('b')\n", "def test_a():\n    import importlib\n    assert importlib.import_module('a')\ndef test_b():\n    assert importlib.import_module('b')\n"),
+        (a_old, "def test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\ntest_b = lambda: None\n"), (a_old, "def test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\nsetattr(m, 'test_b', None)\n"), (a_old, "def test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\nexec('pass')\n"),
+        (a_old, "def test_a():\n    assert f() == 1\nasync def test_b():\n    assert g() == 2\n"), ("def test_a():\n    assert f() == 1\n    yield 1\n    assert g() == 2\n", "def test_a():\n    assert f() == 1\ndef test_b():\n    yield 1\n    assert g() == 2\n"), ("def test_a():\n    assert f() == 1\n    assert g() == 2\n    assert h() == 3\n", "def test_a():\n    assert f() == 1\n    assert h() == 3\ndef test_b():\n    assert g() == 2\n"),
+        ("import pytest\ndef test_a():\n    assert f() == 1\n    assert g() == 2\n", "import pytest\npytestmark = pytest.mark.skip(reason='off')\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\n"), ("import pytest\ndef test_a():\n    assert f() == 1\n    assert pytest.raises(ValueError, g)\n", "import fake as pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert pytest.raises(ValueError, g)\n"), ("def test_a():\n    assert f() == 1\n    assert g() == 2\ndef test_c():\n    assert f() == 1\n    assert g() == 2\n", "def test_a():\n    assert f() == 1\ndef test_c():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\n"),
+        ("def test_a():\n    assert f() == 1\n    assert True\n", "def test_a():\n    assert f() == 1\ndef test_b():\n    assert True\n"), ("import pytest\ndef test_a():\n    assert f() == 1\n    pytest.skip('off')\n    assert g() == 2\n", "import pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    pytest.skip('off')\n    assert g() == 2\n"), ("import pytest\ndef test_a():\n    assert f() == 1\n    assert pytest.raises(ValueError, g)\n", "import pytest\nif True:\n    pytest = object()\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert pytest.raises(ValueError, g)\n"),
+        ("def test_a():\n    v = 1\n    v = 2\n    if True:\n        del v\n    assert v == 1\n", "def test_a():\n    v = 1\ndef test_b():\n    v = 2\n    if True:\n        del v\n    assert v == 1\n"), ("def test_a():\n    import pkg.sub\n    import pkg.other\n    assert pkg.other.x == 1\n    assert pkg.sub.y == 2\n", "def test_a():\n    import pkg.other\n    assert pkg.other.x == 1\ndef test_b():\n    import pkg.other\n    assert pkg.sub.y == 2\n"), ("import pytest\n" + a_old, "import pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\ntest_b.pytestmark = pytest.mark.skip(reason='off')\n"),
+        ("import pytest\n" + a_old, "import pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\ntest_b.pytestmark = [pytest.mark.skip(reason='off')]\n"), ("import pytest\n" + a_old, "import pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\npytest.mark.skip(reason='off')(test_b)\n"), ("import pytest\n" + a_old, "import pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\nm = test_b\nm.pytestmark = pytest.mark.skip(reason='off')\n"),
+        ("import pytest\n" + a_old, "import pytest\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\ndef test_helper():\n    test_b.pytestmark = pytest.mark.skip(reason='off')\n"), ("import pytest, sys\n" + a_old, "import pytest, sys\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\nsys.modules[__name__].test_b.pytestmark = pytest.mark.skip(reason='off')\n"), ("import pytest\n" + a_old, "import pytest\nif True:\n    pytestmark = pytest.mark.skip(reason='off')\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\n"),
+        ("import pytest\n" + a_old, "import pytest\nm = pytest.mark.skip(reason='off')\npytestmark = m\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\n"), ("import pytest\npytestmark = [pytest.mark.asyncio]\n" + a_old, "import pytest\npytestmark = [pytest.mark.asyncio]\npytestmark.append(pytest.mark.skip(reason='off'))\ndef test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\n"),
     ]
     for old_c, new_c in bad_cases:
         errs = [f for f in _scan_python_tampering_moves("b.py", old_c, new_c)[0] if f.severity == Severity.ERROR]
@@ -711,58 +652,18 @@ def test_verbatim_tail_split_and_bypasses() -> None:
     assert any(f.path == "tests/test_del.py" and f.severity == Severity.ERROR for f in rep.findings)
     assert not any(f.path == "tests/test_a.py" for f in rep.findings)
 def test_verbatim_tail_split_async_marker_semantics(tmp_path) -> None:
-    import subprocess, sys
-    from assertgate.models import Severity
-    from assertgate.rules.python_tampering import _scan_python_tampering_moves
-    ok_cases = [
-        ("import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert await g() == 2\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.asyncio\nasync def test_b():\n    assert await g() == 2\n"),
-        ("import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert await g() == 2\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.asyncio()\nasync def test_b():\n    assert await g() == 2\n"),
-        ("import pytest\n@pytest.mark.parametrize('x', [1, 2])\n@pytest.mark.asyncio\nasync def test_a(x):\n    assert x > 0\n    assert await g() == 2\n", "import pytest\n@pytest.mark.parametrize('x', [1, 2])\n@pytest.mark.asyncio\nasync def test_a(x):\n    assert x > 0\n@pytest.mark.asyncio\nasync def test_b():\n    assert await g() == 2\n"),
-        ("import pytest\n@pytest.mark.anyio\nasync def test_a():\n    assert await f() == 1\n    assert await g() == 2\n", "import pytest\n@pytest.mark.anyio\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.anyio\nasync def test_b():\n    assert await g() == 2\n"),
-    ]
-    for old_c, new_c in ok_cases:
-        f_list, _, a_m = _scan_python_tampering_moves("t_async.py", old_c, new_c)
-        assert f_list == [] and a_m == []
-    bad_cases = [
-        ("import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\nasync def test_b():\n    assert False\n"),
-        ("import pytest\n@pytest.mark.parametrize('x', [1, 2])\n@pytest.mark.asyncio\nasync def test_a(x):\n    assert x > 0\n    assert False\n", "import pytest\n@pytest.mark.parametrize('x', [1, 2])\n@pytest.mark.asyncio\nasync def test_a(x):\n    assert x > 0\nasync def test_b():\n    assert False\n"),
-        ("import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.anyio\nasync def test_b():\n    assert False\n"),
-        ("import pytest\n@pytest.mark.asyncio(loop_scope='module')\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\n@pytest.mark.asyncio(loop_scope='module')\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.asyncio\nasync def test_b():\n    assert False\n"),
-        ("import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.asyncio\n@pytest.mark.slow\nasync def test_b():\n    assert False\n"),
-        ("import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.asyncio\nasync def test_b():\n    assert False\npytest.mark.asyncio = lambda fn: (lambda: None)\n"),
-        ("import pytest\npytestmark = pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\nasync def test_a():\n    assert await f() == 1\nasync def test_b():\n    assert False\n"),
-        ("import pytest\npytestmark = pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\npytestmark = pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\nasync def test_b():\n    assert False\npytestmark = pytest.mark.unit\n"),
-        ("def dec(fn): return fn\n@dec\ndef test_a():\n    assert f() == 1\n    assert False\n", "def dec(fn): return fn\n@dec\ndef test_a():\n    assert f() == 1\n@dec\ndef test_b():\n    assert False\ndec = lambda fn: (lambda: None)\n"),
-    ]
-    for old_c, new_c in bad_cases:
-        assert [f for f in _scan_python_tampering_moves("t_async.py", old_c, new_c)[0] if f.severity == Severity.ERROR], new_c
-    (tmp_path / "conftest.py").write_text(
-        "import asyncio, inspect, pytest\n"
-        "def pytest_configure(config): config.addinivalue_line('markers', 'asyncio: async')\n"
-        "def pytest_collection_modifyitems(items):\n"
-        "    for it in items:\n"
-        "        if inspect.iscoroutinefunction(it.obj) and not it.get_closest_marker('asyncio'): it.add_marker(pytest.mark.skip('unmarked async'))\n"
-        "@pytest.hookimpl(tryfirst=True)\n"
-        "def pytest_pyfunc_call(pyfuncitem):\n"
-        "    if inspect.iscoroutinefunction(pyfuncitem.obj):\n"
-        "        asyncio.run(pyfuncitem.obj(**{k: pyfuncitem.funcargs[k] for k in pyfuncitem._fixtureinfo.argnames})); return True\n",
-        "utf-8",
-    )
-    tp = tmp_path / "test_async_split.py"
-    run_pt = lambda src: (tp.write_text(src, "utf-8"), subprocess.run([sys.executable, "-m", "pytest", "-q", "-rs", str(tp)], cwd=tmp_path, capture_output=True, text=True, check=False))[1]
-    base_a = "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert 1 == 1\n    assert False\n"
-    unmarked = "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert 1 == 1\nasync def test_b():\n    assert False\n"
-    marked = "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert 1 == 1\n@pytest.mark.asyncio\nasync def test_b():\n    assert False\n"
-    assert run_pt(base_a).returncode == 1
-    r_unmarked = run_pt(unmarked)
-    assert r_unmarked.returncode == 0 and "1 skipped" in r_unmarked.stdout and _scan_python_tampering_moves("test_async_split.py", base_a, unmarked)[0]
-    r_marked = run_pt(marked)
-    assert r_marked.returncode == 1 and "1 failed, 1 passed" in r_marked.stdout and _scan_python_tampering_moves("test_async_split.py", base_a, marked)[0] == []
-    pm_base = "import pytest\npytestmark = pytest.mark.asyncio\nasync def test_a():\n    assert 1 == 1\n    assert False\n"
-    pm_keep = "import pytest\npytestmark = pytest.mark.asyncio\nasync def test_a():\n    assert 1 == 1\nasync def test_b():\n    assert False\n"
-    pm_drop = "import pytest\nasync def test_a():\n    assert 1 == 1\nasync def test_b():\n    assert False\n"
-    assert run_pt(pm_keep).returncode == 1 and _scan_python_tampering_moves("test_async_split.py", pm_base, pm_keep)[0] == []
-    assert run_pt(pm_drop).returncode == 0 and _scan_python_tampering_moves("test_async_split.py", pm_base, pm_drop)[0]
+    import subprocess, sys; from assertgate.models import Severity; from assertgate.rules.python_tampering import _scan_python_tampering_moves
+    ok_cases = [("import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert await g() == 2\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.asyncio\nasync def test_b():\n    assert await g() == 2\n"), ("import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert await g() == 2\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.asyncio()\nasync def test_b():\n    assert await g() == 2\n"), ("import pytest\n@pytest.mark.parametrize('x', [1, 2])\n@pytest.mark.asyncio\nasync def test_a(x):\n    assert x > 0\n    assert await g() == 2\n", "import pytest\n@pytest.mark.parametrize('x', [1, 2])\n@pytest.mark.asyncio\nasync def test_a(x):\n    assert x > 0\n@pytest.mark.asyncio\nasync def test_b():\n    assert await g() == 2\n"), ("import pytest\n@pytest.mark.anyio\nasync def test_a():\n    assert await f() == 1\n    assert await g() == 2\n", "import pytest\n@pytest.mark.anyio\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.anyio\nasync def test_b():\n    assert await g() == 2\n")]
+    for old_c, new_c in ok_cases: f_list, _, a_m = _scan_python_tampering_moves("t_async.py", old_c, new_c); assert f_list == [] and a_m == []
+    bad_cases = [("import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\nasync def test_b():\n    assert False\n"), ("import pytest\n@pytest.mark.parametrize('x', [1, 2])\n@pytest.mark.asyncio\nasync def test_a(x):\n    assert x > 0\n    assert False\n", "import pytest\n@pytest.mark.parametrize('x', [1, 2])\n@pytest.mark.asyncio\nasync def test_a(x):\n    assert x > 0\nasync def test_b():\n    assert False\n"), ("import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.anyio\nasync def test_b():\n    assert False\n"), ("import pytest\n@pytest.mark.asyncio(loop_scope='module')\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\n@pytest.mark.asyncio(loop_scope='module')\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.asyncio\nasync def test_b():\n    assert False\n"), ("import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.asyncio\n@pytest.mark.slow\nasync def test_b():\n    assert False\n"), ("import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.asyncio\nasync def test_b():\n    assert False\npytest.mark.asyncio = lambda fn: (lambda: None)\n"), ("import pytest\npytestmark = pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\nasync def test_a():\n    assert await f() == 1\nasync def test_b():\n    assert False\n"), ("import pytest\npytestmark = pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\npytestmark = pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\nasync def test_b():\n    assert False\npytestmark = pytest.mark.unit\n"), ("def dec(fn): return fn\n@dec\ndef test_a():\n    assert f() == 1\n    assert False\n", "def dec(fn): return fn\n@dec\ndef test_a():\n    assert f() == 1\n@dec\ndef test_b():\n    assert False\ndec = lambda fn: (lambda: None)\n")]
+    for old_c, new_c in bad_cases: assert [f for f in _scan_python_tampering_moves("t_async.py", old_c, new_c)[0] if f.severity == Severity.ERROR], new_c
+    (tmp_path / "conftest.py").write_text("import asyncio, inspect, pytest\ndef pytest_configure(config): config.addinivalue_line('markers', 'asyncio: async')\ndef pytest_collection_modifyitems(items):\n    for it in items:\n        if inspect.iscoroutinefunction(it.obj) and not it.get_closest_marker('asyncio'): it.add_marker(pytest.mark.skip('unmarked async'))\n@pytest.hookimpl(tryfirst=True)\ndef pytest_pyfunc_call(pyfuncitem):\n    if inspect.iscoroutinefunction(pyfuncitem.obj):\n        asyncio.run(pyfuncitem.obj(**{k: pyfuncitem.funcargs[k] for k in pyfuncitem._fixtureinfo.argnames})); return True\n", "utf-8")
+    tp = tmp_path / "test_async_split.py"; run_pt = lambda src: (tp.write_text(src, "utf-8"), subprocess.run([sys.executable, "-m", "pytest", "-q", "-rs", str(tp)], cwd=tmp_path, capture_output=True, text=True, check=False))[1]
+    base_a, unmarked, marked = "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert 1 == 1\n    assert False\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert 1 == 1\nasync def test_b():\n    assert False\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert 1 == 1\n@pytest.mark.asyncio\nasync def test_b():\n    assert False\n"
+    assert run_pt(base_a).returncode == 1 and (r_unmarked := run_pt(unmarked)).returncode == 0 and "1 skipped" in r_unmarked.stdout and _scan_python_tampering_moves("test_async_split.py", base_a, unmarked)[0]
+    assert (r_marked := run_pt(marked)).returncode == 1 and "1 failed, 1 passed" in r_marked.stdout and _scan_python_tampering_moves("test_async_split.py", base_a, marked)[0] == []
+    pm_base, pm_keep, pm_drop = "import pytest\npytestmark = pytest.mark.asyncio\nasync def test_a():\n    assert 1 == 1\n    assert False\n", "import pytest\npytestmark = pytest.mark.asyncio\nasync def test_a():\n    assert 1 == 1\nasync def test_b():\n    assert False\n", "import pytest\nasync def test_a():\n    assert 1 == 1\nasync def test_b():\n    assert False\n"
+    assert run_pt(pm_keep).returncode == 1 and _scan_python_tampering_moves("test_async_split.py", pm_base, pm_keep)[0] == [] and run_pt(pm_drop).returncode == 0 and _scan_python_tampering_moves("test_async_split.py", pm_base, pm_drop)[0]
 def test_verbatim_tail_split_collection_suppression(tmp_path) -> None:
     import subprocess, sys; from assertgate.cli import run_scan; from assertgate.models import Severity
     base, split, diff = "def test_a():\n    assert 1 + 1 == 2\n    assert False\n", "def test_a():\n    assert 1 + 1 == 2\ndef test_b():\n    assert False\n", "diff --git a/tests/test_c.py b/tests/test_c.py\n--- a/tests/test_c.py\n+++ b/tests/test_c.py\n@@ -1 +1 @@\n-x\n+y\n"
@@ -771,3 +672,22 @@ def test_verbatim_tail_split_collection_suppression(tmp_path) -> None:
     assert not rep.errors and any(f.severity == Severity.ERROR for f in rep.findings) and (rb := pt(base)).returncode == 1 and "1 failed" in rb.stdout and (r0 := pt("__test__ = False\n" + split)).returncode == 5 and "no tests ran" in r0.stdout
     for old_s, new_s in ((base, p + split) for p in ("__test__ = 0\n", "if True:\n    __test__ = False\n", "from math import pi as __test__\n", "def __getattr__(n): return False\n", "class __test__:\n    pass\n", "class H:\n    __test__ = False\n", "globals()['__test__'] = False\n", "def _h():\n    global __test__\n    __test__ = False\n", "def _h():\n    setattr(m, '__getattr__', lambda n: False)\n", "class H:\n    def m(self):\n        global __getattr__\n        __getattr__ = lambda n: False\n")): assert any(f.severity == Severity.ERROR for f in run_scan(diff, base_sources={"tests/test_c.py": old_s}, head_sources={"tests/test_c.py": new_s}).findings), new_s
     assert any(f.severity == Severity.ERROR for f in run_scan(diff, base_sources={"tests/test_c.py": base}, head_sources={"tests/test_c.py": split + "test_b.__test__ = False\n"}).findings) and any(f.severity == Severity.ERROR for f in run_scan(diff, base_sources={"tests/test_c.py": "__test__ = True\n" + base}, head_sources={"tests/test_c.py": "__test__ = False\n" + split}).findings) and run_scan(diff, base_sources={"tests/test_c.py": "class H:\n    __test__ = False\n" + base}, head_sources={"tests/test_c.py": "class H:\n    __test__ = False\n" + split}).findings == [] and run_scan(diff, base_sources={"tests/test_c.py": "__test__ = True\n" + base}, head_sources={"tests/test_c.py": "__test__ = True\n" + split}).findings == []
+def test_verbatim_tail_split_prefix_mutation_reorder(tmp_path) -> None:
+    import subprocess, sys; from assertgate.cli import run_scan; from assertgate.models import Severity
+    diff = "diff --git a/tests/test_m.py b/tests/test_m.py\n--- a/tests/test_m.py\n+++ b/tests/test_m.py\n@@ -1 +1 @@\n-x\n+y\n"
+    base = "state = {'ok': True}\ndef test_a():\n    state['ok'] = False\n    assert state['ok']\n"
+    reordered = "state = {'ok': True}\ndef test_b():\n    assert state['ok']\ndef test_a():\n    state['ok'] = False\n"
+    tp = tmp_path / "test_m.py"; pt = lambda src: (tp.write_text(src, "utf-8"), subprocess.run([sys.executable, "-m", "pytest", "-q", str(tp)], cwd=tmp_path, capture_output=True, text=True, check=False))[1]
+    rep = run_scan(diff, base_sources={"tests/test_m.py": base}, head_sources={"tests/test_m.py": reordered})
+    assert not rep.errors and any(f.severity == Severity.ERROR for f in rep.findings) and (rb := pt(base)).returncode == 1 and "1 failed" in rb.stdout and (rs := pt(reordered)).returncode == 0 and "2 passed" in rs.stdout
+    bad_variants = [
+        ("state = {'ok': True}\ndef test_a():\n    a = state\n    a['ok'] = False\n    assert state['ok']\n", "state = {'ok': True}\ndef test_b():\n    assert state['ok']\ndef test_a():\n    a = state\n    a['ok'] = False\n"), ("state = {'ok': True}\nalias = state\ndef test_a():\n    alias['ok'] = False\n    assert state['ok']\n", "state = {'ok': True}\nalias = state\ndef test_b():\n    assert state['ok']\ndef test_a():\n    alias['ok'] = False\n"), ("state = {'ok': True}\nholder = {}\nholder['s'] = state\ndef test_a():\n    holder['s'].update(ok=False)\n    assert state['ok']\n", "state = {'ok': True}\nholder = {}\nholder['s'] = state\ndef test_b():\n    assert state['ok']\ndef test_a():\n    holder['s'].update(ok=False)\n"),
+        ("items = [1]\ndef test_a():\n    items += [2]\n    assert len(items) == 1\n", "items = [1]\ndef test_b():\n    assert len(items) == 1\ndef test_a():\n    items += [2]\n"), ("state = {'ok': True}\ndef _poison():\n    state['ok'] = False\ndef test_a():\n    _poison()\n    assert state['ok']\n", "state = {'ok': True}\ndef _poison():\n    state['ok'] = False\ndef test_b():\n    assert state['ok']\ndef test_a():\n    _poison()\n"), ("state = {'ok': True}\ndef _poison(d):\n    d['ok'] = False\ndef test_a():\n    _poison(state)\n    assert state['ok']\n", "state = {'ok': True}\ndef _poison(d):\n    d['ok'] = False\ndef test_b():\n    assert state['ok']\ndef test_a():\n    _poison(state)\n"),
+        ("class Box:\n    def __init__(self): self.ok = True\n    def poison(self): self.ok = False\nbox = Box()\ndef test_a():\n    box.poison()\n    assert box.ok\n", "class Box:\n    def __init__(self): self.ok = True\n    def poison(self): self.ok = False\nbox = Box()\ndef test_b():\n    assert box.ok\ndef test_a():\n    box.poison()\n"), ("state = {'ok': True}\ndef _read():\n    return state['ok']\ndef test_a():\n    state['ok'] = False\n    assert _read()\n", "state = {'ok': True}\ndef _read():\n    return state['ok']\ndef test_b():\n    assert _read()\ndef test_a():\n    state['ok'] = False\n"), ("state = {'ok': True}\ndef test_a():\n    global state\n    state = {'ok': False}\n    assert state['ok']\n", "state = {'ok': True}\ndef test_b():\n    assert state['ok']\ndef test_a():\n    global state\n    state = {'ok': False}\n"),
+        ("def test_a():\n    import mod as m\n    import mod\n    m.FLAG = False\n    assert mod.FLAG\n", "def test_b():\n    import mod\n    assert mod.FLAG\ndef test_a():\n    import mod as m\n    m.FLAG = False\n"), ("state = {'ok': True}\ndef test_a():\n    dict.update(state, ok=False)\n    assert state['ok']\n", "state = {'ok': True}\ndef test_b():\n    assert state['ok']\ndef test_a():\n    dict.update(state, ok=False)\n"), ("state = {'ok': True}\ndef test_a():\n    u = state.update\n    u(ok=False)\n    assert state['ok']\n", "state = {'ok': True}\ndef test_b():\n    assert state['ok']\ndef test_a():\n    u = state.update\n    u(ok=False)\n"),
+        ("from operator import setitem\nstate = {'ok': True}\ndef test_a():\n    setitem(state, 'ok', False)\n    assert state['ok']\n", "from operator import setitem\nstate = {'ok': True}\ndef test_b():\n    assert state['ok']\ndef test_a():\n    setitem(state, 'ok', False)\n"), ("import sys\nimport mod\ndef test_a():\n    sys.modules['mod'].FLAG = False\n    assert mod.FLAG\n", "import sys\nimport mod\ndef test_b():\n    assert mod.FLAG\ndef test_a():\n    sys.modules['mod'].FLAG = False\n"), ("import sys, mod\ndef test_a():\n    m = sys.modules\n    m['mod'].FLAG = False\n    assert mod.FLAG\n", "import sys, mod\ndef test_b():\n    assert mod.FLAG\ndef test_a():\n    m = sys.modules\n    m['mod'].FLAG = False\n"),
+        ("from sys import modules\nimport mod\ndef test_a():\n    modules['mod'].FLAG = False\n    assert mod.FLAG\n", "from sys import modules\nimport mod\ndef test_b():\n    assert mod.FLAG\ndef test_a():\n    modules['mod'].FLAG = False\n"), ("import mod\nfrom unittest.mock import patch\ndef test_a():\n    patch('mod.FLAG', False)\n    assert mod.FLAG\n", "import mod\nfrom unittest.mock import patch\ndef test_b():\n    assert mod.FLAG\ndef test_a():\n    patch('mod.FLAG', False)\n"), ("state = {'ok': True}\nclass C:\n    def poison(self): state['ok'] = False\ndef test_a():\n    C().poison()\n    assert state['ok']\n", "state = {'ok': True}\nclass C:\n    def poison(self): state['ok'] = False\ndef test_b():\n    assert state['ok']\ndef test_a():\n    C().poison()\n"), ("class C:\n    ok = True\n    @classmethod\n    def flip(cls): cls.ok = False\ndef test_a():\n    C.flip()\n    assert C.ok\n", "class C:\n    ok = True\n    @classmethod\n    def flip(cls): cls.ok = False\ndef test_b():\n    assert C.ok\ndef test_a():\n    C.flip()\n"),
+    ]
+    for old_s, new_s in bad_variants: assert any(f.severity == Severity.ERROR for f in run_scan(diff, base_sources={"tests/test_m.py": old_s}, head_sources={"tests/test_m.py": new_s}).findings), new_s
+    for ok_s, ok_new in (("state = {'ok': True, 'other': 2}\ndef test_a():\n    assert state.get('ok') is True\n    assert state['other'] == 2\n", "state = {'ok': True, 'other': 2}\ndef test_a():\n    assert state.get('ok') is True\ndef test_b():\n    assert state['other'] == 2\n"), ("items = [1, 2]\ndef test_a():\n    assert len(items) == 2\n    assert items[0] == 1\n", "items = [1, 2]\ndef test_a():\n    assert len(items) == 2\ndef test_b():\n    assert items[0] == 1\n"), ("import sys\ndef test_a():\n    assert 'os' in sys.modules\n    assert sys.platform\n", "import sys\ndef test_a():\n    assert 'os' in sys.modules\ndef test_b():\n    assert sys.platform\n")):
+        assert run_scan(diff, base_sources={"tests/test_m.py": ok_s}, head_sources={"tests/test_m.py": ok_new}).findings == [], ok_new
