@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import Counter
 import math
 from assertgate.models import Finding, RuleId, Severity
-from assertgate.rules.ts_js_ast import _ASSERT_EQ, _ASSERT_IDS, _CALL_MODS, _DECL_PREV, _EQ_MATCHERS, _H_TYPE, _MOCK_MATCHERS, _SINON_CALLS, _SUITE_MODS, _SUITE_ROOTS, _TEST_MODS, _TEST_ROOTS, _arg_bounds, _assert_globals_mutated, _collect_outer_helpers, _eval_helper_asserts, _extract_cb, _file_mutated_names, _is_allowed, _is_bare, _is_hollow_eq, _is_hollow_expect, _is_truthy, _lit_val, _parse_num, _skip_tpl, _step, _unwrap
+from assertgate.rules.ts_js_ast import _ASSERT_EQ, _ASSERT_IDS, _CALL_MODS, _DECL_PREV, _EQ_MATCHERS, _H_TYPE, _MOCK_MATCHERS, _SINON_CALLS, _SUITE_MODS, _SUITE_ROOTS, _TEST_MODS, _TEST_ROOTS, _arg_bounds, _assert_globals_mutated, _collect_outer_helpers, _eval_helper_asserts, _extract_cb, _file_mutated_names, _is_allowed, _is_bare, _is_hollow_eq, _is_hollow_expect, _is_truthy, _lit_val, _non_suite_end, _parse_num, _skip_tpl, _step, _unwrap
 from assertgate.rules.ts_js_lexer import Tok, is_ts_path, match_delims, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str
 _SKIP_TEST_A, _SKIP_SUITE_A, _SKIP_MODS, _OPT_KEYS = frozenset({"xit", "xtest", "fit", "ftest"}), frozenset({"xdescribe", "xsuite", "fdescribe", "fsuite"}), frozenset({"skip", "only", "fixme", "todo"}), frozenset({"skip", "only", "todo"})
 _STRONG_M = frozenset({"toBe", "toEqual", "toStrictEqual", "toMatchObject", "toHaveLength", "toHaveProperty", "toHaveText", "toHaveValue", "toBeNull", "toBeUndefined", "toBeNaN", "toBeEmpty", "toMatchSnapshot", "toMatchInlineSnapshot"})
@@ -596,8 +596,8 @@ def _collect_tests(toks: list[Tok], m: dict[int, int], is_ts: bool, reasoned: se
         while idx < e:
             if for_ctx is None and (fp := _parse_for_of(toks, idx, e, m, is_ts)) is not None:
                 fctx, fbs, fbe, idx = fp
-                _walk(fbs, fbe, prefix, inh_skip, inh_cond, inh_uncond_sk, outer_h, fctx); continue
-            if (p := _parse_tcall(toks, idx, m, is_ts)) is None: idx += 1; continue
+                _walk(fbs, fbe, prefix, inh_skip, inh_cond, inh_uncond_sk, {k: (None if k == fctx[0] else v) for k, v in outer_h.items()} if fctx[0] in outer_h else outer_h, fctx); continue
+            if (p := _parse_tcall(toks, idx, m, is_ts)) is None: ((_walk(idx + 1, ne, prefix, inh_skip, inh_cond, inh_uncond_sk, {}, for_ctx), (idx := ne)) if outer_h and (ne := _non_suite_end(toks, idx, e, m, is_ts)) is not None else (idx := idx + 1)); continue
             hdr_idx = idx; kind, name, (bs, be), idx, own_skip, hdr_ln, own_cond, own_uncond_sk, cb_meta = p
             hdr_ok = _is_allowed(hdr_ln, reasoned, only_reasoned); own_eff = 0 if hdr_ok else own_skip; eff_skip = inh_skip + own_eff
             own_u_eff = 0 if hdr_ok else own_uncond_sk; eff_u_sk = inh_uncond_sk + own_u_eff

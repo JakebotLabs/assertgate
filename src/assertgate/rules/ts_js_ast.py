@@ -11,10 +11,8 @@ _EQ_MATCHERS, _ASSERT_EQ, _MOCK_PROPS = frozenset({"toBe", "toEqual", "toStrictE
 _MOCK_ROOTS, _MOCK_METHODS, _LOCAL_PREF = frozenset({"vi", "vitest", "jest", "mock"}), frozenset({"mock", "doMock", "unstable_mockModule", "module"}), (".", "/", "@/", "~/")
 _DECL_PREV, _IMPURE, _LIT_IDS = frozenset({".", "?.", "function", "class", "const", "let", "var", "import", "export"}), frozenset({"(", "++", "--", "=", "new", "await", "yield", "=>"}), {"true": ("bool", True), "false": ("bool", False), "null": ("null", None), "undefined": ("undef", None)}
 _CONT_OPS, _CLS_MODS = frozenset({".", "?.", ",", "(", "[", "{", "=>", "+", "-", "*", "/", "&&", "||", "??", "?", ":", "=", "===", "!==", "==", "!="}), frozenset({"public", "private", "protected", "static", "async", "readonly", "override", "abstract", "declare", "get", "set"})
-_ASSERT_IDS, _EARLY_EXIT_IDS, _CTRL_KW = frozenset({"expect", "assert", "sinon"}), frozenset({"return", "yield"}), frozenset({"if", "for", "while", "do", "switch", "try", "catch", "finally", "with"})
-_STOP_AFTER_CALL, _SKIP_PROP_CALLS, _MUT_PROP_CALLS = frozenset({"&&", "||", "??", "?", ":", ",", ".", "?.", "["}), frozenset({"skip", "fixme", "todo"}), frozenset({"defineProperty", "defineProperties", "setPrototypeOf", "set"})
-_ASSIGN_OPS, _RET_TYPE_KW = frozenset({"=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??=", "&=", "|=", "^=", "<<=", ">>=", ">>>="}), frozenset({"extends", "is", "asserts", "infer", "keyof", "typeof", "readonly", "unique", "new", "abstract"})
-_H_TYPE = dict[str, tuple[int, int, bool, int, tuple[str, ...], dict, tuple] | None]
+_ASSERT_IDS, _EARLY_EXIT_IDS, _CTRL_KW, _STOP_AFTER_CALL = frozenset({"expect", "assert", "sinon"}), frozenset({"return", "yield"}), frozenset({"if", "for", "while", "do", "switch", "try", "catch", "finally", "with"}), frozenset({"&&", "||", "??", "?", ":", ",", ".", "?.", "["})
+_SKIP_PROP_CALLS, _MUT_PROP_CALLS, _ASSIGN_OPS, _RET_TYPE_KW, _H_TYPE = frozenset({"skip", "fixme", "todo"}), frozenset({"defineProperty", "defineProperties", "setPrototypeOf", "set"}), frozenset({"=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??=", "&=", "|=", "^=", "<<=", ">>=", ">>>="}), frozenset({"extends", "is", "asserts", "infer", "keyof", "typeof", "readonly", "unique", "new", "abstract"}), dict[str, tuple[int, int, bool, int, tuple[str, ...], dict, tuple] | None]
 def _is_bare(toks: list[Tok], i: int) -> bool: return i == 0 or toks[i - 1].kind not in ("punc", "op") or toks[i - 1].val not in (".", "?.")
 def _step(toks: list[Tok], k: int, m: dict[int, int], is_ts: bool) -> int: return m[k] + 1 if k in m else (g if is_ts and toks[k].val == "<" and (g := skip_generic(toks, k)) > k else k + 1)
 def _unwrap(toks: list[Tok]) -> list[Tok]:
@@ -249,7 +247,7 @@ def _walk_decls(toks: list[Tok], i: int, e: int, m: dict[int, int], is_ts: bool)
         if ve >= e or toks[ve].val != ",": return out, max(i + 1, ve + (ve < e and toks[ve].val == ";"))
     return out, max(i + 1, j)
 def _skip_stmt_body(toks: list[Tok], k: int, e: int, m: dict[int, int], is_ts: bool) -> int:
-    if k >= e or (toks[k].val == "{" and k in m and m[k] < e): return e if k >= e else m[k] + 1
+    if k >= e or toks[k].val == "{": return m[k] + 1 if k < e and k in m and m[k] < e else e
     if toks[k].kind == "id" and _is_bare(toks, k):
         if (v := toks[k].val) in ("if", "for", "while", "switch", "with") and (p := k + 1 + (v == "for" and k + 1 < e and toks[k + 1].val == "await")) < e and toks[p].val == "(" and p in m and m[p] < e: nxt = _skip_stmt_body(toks, m[p] + 1, e, m, is_ts); return _skip_stmt_body(toks, nxt + 1, e, m, is_ts) if v == "if" and nxt < e and toks[nxt].kind == "id" and toks[nxt].val == "else" else nxt
         if v == "try": nxt = _skip_stmt_body(toks, k + 1, e, m, is_ts); nxt = _skip_stmt_body(toks, m[nxt + 1] + 1 if nxt + 1 < e and toks[nxt + 1].val == "(" and nxt + 1 in m and m[nxt + 1] < e else nxt + 1, e, m, is_ts) if nxt < e and toks[nxt].kind == "id" and toks[nxt].val == "catch" else nxt; return _skip_stmt_body(toks, nxt + 1, e, m, is_ts) if nxt < e and toks[nxt].kind == "id" and toks[nxt].val == "finally" else nxt
@@ -323,6 +321,8 @@ def _collect_outer_helpers(toks: list[Tok], s: int, e: int, m: dict[int, int], i
             continue
         i = (m[i] + 1) if t.val in ("{", "(", "[") and i in m and m[i] < e else i + 1
     return out
+def _non_suite_end(toks: list[Tok], i: int, e: int, m: dict[int, int], is_ts: bool) -> int | None:
+    return _skip_stmt_body(toks, i, e, m, is_ts) if (t := toks[i]).kind == "id" and _is_bare(toks, i) and t.val in _CTRL_KW else ((m[i] + 1 if i in m and m[i] < e else e) if t.val == "{" else ((e if cb[0] < e and toks[cb[0]].val == "{" else cb[2]) if (cb := _extract_cb(toks, i, e, m, is_ts, True)) is not None and _is_bare(toks, i) else None))
 def _lhs_end(toks: list[Tok], q: int, e: int, m: dict[int, int], is_ts: bool) -> int:
     while q < e and (toks[q].val in (".", "[") or (is_ts and toks[q].val == "!")): q = q + 2 if toks[q].val == "." and q + 1 < e and toks[q + 1].kind == "id" else (m[q] + 1 if toks[q].val == "[" and q in m and m[q] < e else (q + 1 if is_ts and toks[q].val == "!" else e))
     return q
@@ -440,10 +440,8 @@ def scan_ts_theater(path: str, source: str) -> list[Finding]:
     def _walk(s: int, e: int, prefix: tuple[str, ...], allowed: bool, outer_h: _H_TYPE) -> None:
         idx = s
         while idx < e:
-            if (parsed := _parse_test_call(toks, idx, m, is_ts)) is None: idx += 1; continue
+            if (parsed := _parse_test_call(toks, idx, m, is_ts)) is None: ((_walk(idx + 1, ne, prefix, allowed, {}), (idx := ne)) if outer_h and (ne := _non_suite_end(toks, idx, e, m, is_ts)) is not None else (idx := idx + 1)); continue
             hdr_idx, (kind, name, (bs, be), nxt, (ia, ps)) = idx, parsed; hdr_ln, hdr_ok, idx = toks[idx].line, allowed or _is_allowed(toks[idx].line, reasoned, only_reasoned), nxt
             if kind == "suite": _walk(bs, be, (*prefix, name), hdr_ok, _collect_outer_helpers(toks, bs, be, m, is_ts, outer_h, fmut, blk_h, ps)); continue
-            if not hdr_ok:
-                qname, (mock_n, real_n, hollow) = " > ".join((*prefix, name)), _analyze_body(toks, bs, be, m, is_ts); er, em, eth, _ = _eval_helper_asserts(toks, bs, be, m, is_ts, outer_h, hdr_idx, True, ia, ps); mock_n += em; real_n += er + eth
-                (findings.append(Finding(RuleId.MOCK_ONLY_THEATER, Severity.ERROR, path, hdr_ln, f"mock_asserts={mock_n} real_asserts=0", qname)) if mock_n > 0 and real_n == 0 else None); findings.extend(Finding(RuleId.HOLLOW_ASSERTION, Severity.ERROR, path, hln, "hollow constant or tautological assertion", qname) for hln in hollow if not _is_allowed(hln, reasoned, only_reasoned))
+            if not hdr_ok: qname, (mock_n, real_n, hollow) = " > ".join((*prefix, name)), _analyze_body(toks, bs, be, m, is_ts); er, em, eth, _ = _eval_helper_asserts(toks, bs, be, m, is_ts, outer_h, hdr_idx, True, ia, ps); mock_n += em; real_n += er + eth; (findings.append(Finding(RuleId.MOCK_ONLY_THEATER, Severity.ERROR, path, hdr_ln, f"mock_asserts={mock_n} real_asserts=0", qname)) if mock_n > 0 and real_n == 0 else None); findings.extend(Finding(RuleId.HOLLOW_ASSERTION, Severity.ERROR, path, hln, "hollow constant or tautological assertion", qname) for hln in hollow if not _is_allowed(hln, reasoned, only_reasoned))
     _walk(0, len(toks), (), False, top_h); return findings
