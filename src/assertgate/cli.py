@@ -1,6 +1,6 @@
 """Deterministic AssertGate CLI, scan orchestrator, and output formatters."""
 from __future__ import annotations
-import argparse, hashlib, json, os, posixpath, re, subprocess, sys
+import argparse, hashlib, json, os, posixpath, re, subprocess, sys, tomllib
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -34,6 +34,39 @@ _TEST_BAD_RULES = frozenset({RuleId.MOCK_ONLY_THEATER, RuleId.HOLLOW_ASSERTION, 
 _MOD_BAD_RULES = frozenset({RuleId.SUT_MOCKING, RuleId.EXIT_ZERO_IN_TEST})
 _DUP_SYM_RE = re.compile(r"#\d+$")
 _PRESETS = frozenset({"standard", "strict"})
+_PYTEST_BAD_FILES = frozenset({"conftest.py", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg"})
+_PYTEST_SAFE_INI_KEYS = frozenset({"pythonpath", "testpaths", "minversion", "norecursedirs"})
+def _safe_pytest_cfg(name: str, text: str) -> bool:
+    if "pytest11" in f"{name}\n{text}".lower(): return False
+    if name.lower() == "setup.py": return True
+    try: data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError: return False
+    tool = data.get("tool")
+    if "pytest11" in json.dumps(data, default=str).lower() or (tool is not None and not isinstance(tool, dict)): return False
+    pt = tool.get("pytest") if isinstance(tool, dict) else None
+    ini = None if pt is None else (pt.get("ini_options") if isinstance(pt, dict) and set(pt).issubset({"ini_options"}) else False)
+    return pt is None or ini is None or (isinstance(ini, dict) and set(ini).issubset(_PYTEST_SAFE_INI_KEYS))
+def _pytest_autouse_ruled_out(paths: Sequence[str], base_ref: str | None, head_ref: str | None, root: Path, base_sources: Mapping[str, str] | None, head_sources: Mapping[str, str] | None, cache: dict[tuple[str, str], list[str] | None]) -> bool:
+    if not base_ref or not head_ref: return False
+    dirs = {""}
+    for raw in paths:
+        d = posixpath.dirname(_norm_rel(raw))
+        while d not in ("", "."): dirs.add(d); d = posixpath.dirname(d)
+    for k, v in (it for m in (base_sources or {}, head_sources or {}) for it in m.items()):
+        nk = _norm_rel(k); nd, nm = posixpath.dirname(nk), posixpath.basename(nk).lower()
+        if ("" if nd == "." else nd) in dirs and (nm in _PYTEST_BAD_FILES or (nm in ("pyproject.toml", "setup.py") and not _safe_pytest_cfg(nm, v))): return False
+    for ref, d in ((r, d) for r in (base_ref, head_ref) for d in sorted(dirs)):
+        if (key := (ref, d)) not in cache:
+            try: cache[key] = [e for e in _git_bytes(root, ["ls-tree", "-z", "--name-only", f"{_safe_git_ref(ref)}:{_safe_repo_path(d)}" if d else _safe_git_ref(ref)]).decode("utf-8", "surrogateescape").split("\x00") if e]
+            except (RuntimeError, ValueError): cache[key] = None
+        if (entries := cache[key]) is None: return False
+        for nm in entries:
+            if (low := nm.lower()) in _PYTEST_BAD_FILES: return False
+            if low in ("pyproject.toml", "setup.py"):
+                try: text, note = _read_git_file(root, ref, f"{d}/{nm}" if d else nm)
+                except (RuntimeError, ValueError): return False
+                if note is not None or text is None or not _safe_pytest_cfg(nm, text): return False
+    return True
 
 def _norm_rel(path: str) -> str: return posixpath.normpath(path.replace("\\", "/")).lstrip("./")
 def _safe_git_ref(ref: str) -> str:
@@ -235,7 +268,7 @@ def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: l
     if suppressed or demote_ids:
         report.findings = [Finding(f.rule_id, Severity.WARNING, f.path, f.line, f.message, f.symbol) if id(f) in demote_ids else f for f in report.findings if id(f) not in suppressed]
 
-def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: ScanReport, moves: tuple[list, list, list, list] | None = None) -> None:
+def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: ScanReport, moves: tuple[list, list, list, list] | None = None, *, autouse_ruled_out: bool = False) -> None:
     old_p, new_p = df.old_path or "", df.new_path or ""
     old_ci, new_ci = bool(old_p) and _is_ci_workflow(old_p), bool(new_p) and _is_ci_workflow(new_p)
     old_py, new_py = bool(old_p) and _is_py_file(old_p), bool(new_p) and _is_py_file(new_p)
@@ -256,7 +289,7 @@ def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: S
             theater_fn, move_fn = (scan_python_theater, _scan_python_tampering_moves) if new_py else (scan_ts_theater, _scan_ts_tampering_moves)
             same_lang = old_test and ((old_py and new_py) or (old_ts and new_ts))
             report.findings.extend(_filter_preexisting_theater(df, old_p, old_t, new_p, new_t, new_py, same_lang, theater_fn(new_p, new_t)))
-            found, d_m, a_m = move_fn(new_p, old_t if same_lang else "", new_t)
+            found, d_m, a_m = _scan_python_tampering_moves(new_p, old_t if same_lang else "", new_t, autouse_ruled_out=autouse_ruled_out) if new_py else move_fn(new_p, old_t if same_lang else "", new_t)
             report.findings.extend(found)
             if moves is not None: (moves[0].extend(d_m), moves[1].extend(a_m)) if new_py else (moves[2].extend(d_m), moves[3].extend(a_m))
         elif df.status != "deleted" and (new_py or new_ts) and not _is_src_excluded(new_p):
@@ -279,13 +312,14 @@ def _run_scan_with_context(
     root, files, report = repo_dir or Path.cwd(), parse_unified_diff(diff_text), ScanReport()
     policy_sources: dict[str, str] = dict(head_sources or {})
     moves: tuple[list, list, list, list] = ([], [], [], [])
+    tree_cache: dict[tuple[str, str], list[str] | None] = {}
     for df in files:
         report.files_scanned += 1
         if df.is_binary or not _needs_source(df, policy): continue
         old_src, new_src, errs, skipped = _resolve_sources(df, base_ref, head_ref, root, base_sources, head_sources)
         report.errors.extend(errs)
         if df.new_path and df.status != "deleted" and new_src is not None: policy_sources[df.new_path] = new_src
-        if not errs and not skipped: _scan_file(df, old_src, new_src, report, moves)
+        if not errs and not skipped: _scan_file(df, old_src, new_src, report, moves, autouse_ruled_out=df.status != "deleted" and bool(df.old_path and df.new_path) and _is_py_file(df.old_path) and _is_py_file(df.new_path) and _is_test_file(df.old_path) and _is_test_file(df.new_path) and _pytest_autouse_ruled_out([df.old_path, df.new_path], base_ref, head_ref, root, base_sources, head_sources, tree_cache))
     _resolve_cross_file_moves(report, moves[0], moves[1], preset=preset)
     _resolve_cross_file_moves(report, moves[2], moves[3], preset=preset)
     if policy is not None:
