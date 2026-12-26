@@ -17,7 +17,7 @@ from assertgate.rules import (
 )
 from assertgate.rules.python_ast import _scan_python_theater_with_sites as _py_theater_sites, _test_line_spans as _py_test_spans
 from assertgate.rules.python_tampering import _scan_python_tampering_moves
-from assertgate.rules.ts_js_ast import _test_line_spans as _ts_test_spans, _ts_mock_context as _ts_mock_ctx
+from assertgate.rules.ts_js_ast import _scan_ts_theater_with_sites as _ts_theater_sites, _test_line_spans as _ts_test_spans, _ts_mock_context as _ts_mock_ctx
 from assertgate.rules.ts_js_lexer import _SRC_EXT_RE, _TEST_EXT_RE
 from assertgate.rules.ts_js_tampering import _scan_ts_tampering_moves
 
@@ -173,7 +173,7 @@ def _filter_preexisting_theater(
     if not same_lang or not old_t or not kept: return kept
     if (eq_map := _equal_line_map(df, old_t, new_t)) is None: return kept
     try:
-        old_th, old_sites = _py_theater_sites(old_p, old_t) if is_py else (scan_ts_theater(old_p, old_t), {})
+        old_th, old_sites = _py_theater_sites(old_p, old_t) if is_py else _ts_theater_sites(old_p, old_t)
         old_spans = _py_test_spans(old_t, old_p) if is_py else _ts_test_spans(old_p, old_t)
         new_spans = _py_test_spans(new_t, new_p) if is_py else _ts_test_spans(new_p, new_t)
         if is_py: old_det_lines, old_mock_spans, new_det_lines, new_mock_spans = set(), {}, set(), {}
@@ -188,7 +188,7 @@ def _filter_preexisting_theater(
     old_by_line: Counter[tuple[RuleId, str, str, int]] = Counter()
     for f in old_th:
         if f.rule_id == RuleId.DESTRUCTIVE_UNSHIMMED or (not is_py and f.rule_id == RuleId.UNREASONED_ALLOW): continue
-        if is_py and f.rule_id in site_rules and (osp := old_sites.get(id(f))) is not None:
+        if f.rule_id in site_rules and (osp := old_sites.get(id(f))) is not None:
             old_by_site[(f.rule_id, f.symbol, f.message, osp[0], osp[1], f.line - osp[0])] += 1
         elif f.rule_id in span_rules and f.symbol and f.symbol != "<module>":
             if (osp := _span_of(old_spans, f.symbol, f.line)) is not None: old_by_span[(f.rule_id, f.symbol, f.message, osp[0], osp[1], f.line - osp[0])] += 1
@@ -197,7 +197,7 @@ def _filter_preexisting_theater(
     out: list[Finding] = []
     for f in kept:
         if f.rule_id == RuleId.DESTRUCTIVE_UNSHIMMED: out.append(f); continue
-        if is_py and f.rule_id in site_rules and new_sites is not None and (nsp := new_sites.get(id(f))) is not None:
+        if f.rule_id in site_rules and new_sites is not None and (nsp := new_sites.get(id(f))) is not None:
             if (osp := _mapped_span(eq_map, nsp)) is not None:
                 skey = (f.rule_id, f.symbol, f.message, osp[0], osp[1], f.line - nsp[0])
                 if old_by_site[skey] > 0: old_by_site[skey] -= 1; continue
@@ -297,7 +297,7 @@ def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: S
         if df.status != "deleted" and new_test:
             theater_fn, move_fn = (scan_python_theater, _scan_python_tampering_moves) if new_py else (scan_ts_theater, _scan_ts_tampering_moves)
             same_lang = old_test and ((old_py and new_py) or (old_ts and new_ts))
-            new_th, new_sites = _py_theater_sites(new_p, new_t) if (new_py and same_lang) else (theater_fn(new_p, new_t), None)
+            new_th, new_sites = (_py_theater_sites if new_py else _ts_theater_sites)(new_p, new_t) if same_lang else (theater_fn(new_p, new_t), None)
             report.findings.extend(_filter_preexisting_theater(df, old_p, old_t, new_p, new_t, new_py, same_lang, new_th, new_sites))
             found, d_m, a_m = _scan_python_tampering_moves(new_p, old_t if same_lang else "", new_t, autouse_ruled_out=autouse_ruled_out) if new_py else move_fn(new_p, old_t if same_lang else "", new_t)
             report.findings.extend(found)

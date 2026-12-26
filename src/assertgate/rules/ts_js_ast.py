@@ -157,7 +157,7 @@ def _recv_at(toks: list[Tok], r: int, s: int, rm: dict[int, int], is_ts: bool, s
         while p >= s and gd > 0: gd += (len(toks[p].val) if toks[p].kind == "op" and toks[p].val in (">", ">>", ">>>") else (-1 if toks[p].kind == "op" and toks[p].val == "<" else 0)); p -= 1
     if p > s and toks[p].kind == "id" and toks[p - 1].kind == "id" and toks[p - 1].val == "new": return [(cl, False, cl)] if (cl := _lookup(sc, toks[p].val, "c")) else []
     return [] if toks[r].kind != "id" or not _is_bare(toks, r) else (([(tc, sc["st"], tc)] if tc else []) if (nm := toks[r].val) == "this" else (([(par, sc["st"], tc)] if sc["o"] and sc["o"]["par"] and (par := _lookup(sc["o"]["s"], sc["o"]["par"], "c")) else []) if nm == "super" else ([(cl, False, cl) for cl in vs.values()] if (vs := _lookup(sc, nm, "v")) is not None else ([(cl, True, cl)] if (cl := _lookup(sc, nm, "c")) else []))))
-def _analyze_body(toks: list[Tok], start: int, end: int, m: dict[int, int], is_ts: bool) -> tuple[int, int, list[int]]:
+def _analyze_body(toks: list[Tok], start: int, end: int, m: dict[int, int], is_ts: bool, *, hollow_spans: list[tuple[int, int] | None] | None = None) -> tuple[int, int, list[int]]:
     rm, sid = {v: k for k, v in m.items()}, [0]
     def _build(bs: int, be: int, par: dict | None, own: dict | None = None, st: bool = False, ct: bool = False, ar: bool = False, ps: tuple[str, ...] = ()) -> dict:
         sid[0] += 1; sc, i = {"id": sid[0], "bs": bs, "be": be, "p": par, "o": own, "st": st, "ct": ct, "ar": ar, "h": {}, "c": {}, "v": {pn: {} for pn in ps}, "vn": [], "sk": []}, bs
@@ -206,11 +206,11 @@ def _analyze_body(toks: list[Tok], start: int, end: int, m: dict[int, int], is_t
                 actual, k, neg, matched = toks[j + 1 : m[j]], m[j] + 1, False, False
                 while k + 1 < e and toks[k].val == "." and toks[k + 1].kind == "id":
                     if (prop := toks[k + 1].val) in ("not", "resolves", "rejects"): neg ^= (prop == "not"); k += 2; continue
-                    if k + 2 < e and toks[k + 2].val == "(" and k + 2 in m and m[k + 2] < e: margs, i, matched = split_args(toks, k + 2, m[k + 2], m, is_ts=is_ts), m[k + 2] + 1, True; mock_n += (is_m := prop in _MOCK_MATCHERS or _is_mock_expr(actual)); (hollow.append(t.line) if (is_h := (not is_m) and _is_hollow_expect(actual, prop, margs, neg)) else None); real_n += (not is_m and not is_h); break
+                    if k + 2 < e and toks[k + 2].val == "(" and k + 2 in m and m[k + 2] < e: margs, end_ln, i, matched = split_args(toks, k + 2, m[k + 2], m, is_ts=is_ts), toks[m[k + 2]].line, m[k + 2] + 1, True; mock_n += (is_m := prop in _MOCK_MATCHERS or _is_mock_expr(actual)); is_h = (not is_m) and _is_hollow_expect(actual, prop, margs, neg); (hollow.append(t.line), hollow_spans.append((t.line, end_ln) if sc["p"] is None else None) if hollow_spans is not None else None) if is_h else None; real_n += (not is_m and not is_h); break
                     k += 2
                 if matched: continue
-            if t.kind == "id" and t.val == "assert" and (_is_bare(toks, i) or (i >= 2 and toks[i - 1].val == "." and toks[i - 2].val in ("t", "ctx"))) and i + 1 < e and toks[i + 1].val == "(" and i + 1 in m and m[i + 1] < e: args, i = split_args(toks, i + 1, m[i + 1], m, is_ts=is_ts), m[i + 1] + 1; mock_n += bool(args and _is_mock_expr(args[0])); real_n += bool(args and not _is_mock_expr(args[0]) and not ((la := _lit_val(args[0])) and _is_truthy(la))); (hollow.append(t.line) if args and not _is_mock_expr(args[0]) and (la := _lit_val(args[0])) and _is_truthy(la) else None); continue
-            if t.kind == "id" and t.val == "assert" and (_is_bare(toks, i) or (i >= 2 and toks[i - 1].val == "." and toks[i - 2].val in ("t", "ctx"))) and i + 3 < e and toks[i + 1].val == "." and toks[i + 2].kind == "id" and toks[i + 3].val == "(" and i + 3 in m and m[i + 3] < e: meth, args, i = toks[i + 2].val, split_args(toks, i + 3, m[i + 3], m, is_ts=is_ts), m[i + 3] + 1; is_m = any(_is_mock_expr(a) for a in args[:2]); is_h = (not is_m) and ((meth == "ok" and bool(args) and bool(la := _lit_val(args[0])) and _is_truthy(la)) or (meth in _ASSERT_EQ and len(args) >= 2 and _is_hollow_eq(args[0], args[1]))); mock_n += is_m; real_n += (not is_m and not is_h); (hollow.append(t.line) if is_h else None); continue
+            if t.kind == "id" and t.val == "assert" and (_is_bare(toks, i) or (i >= 2 and toks[i - 1].val == "." and toks[i - 2].val in ("t", "ctx"))) and i + 1 < e and toks[i + 1].val == "(" and i + 1 in m and m[i + 1] < e: st_ln, end_ln = (t.line if _is_bare(toks, i) else toks[i - 2].line), toks[m[i + 1]].line; args, i = split_args(toks, i + 1, m[i + 1], m, is_ts=is_ts), m[i + 1] + 1; is_m = bool(args and _is_mock_expr(args[0])); is_h = bool(args and not is_m and (la := _lit_val(args[0])) and _is_truthy(la)); mock_n += is_m; real_n += bool(args and not is_m and not is_h); (hollow.append(t.line), hollow_spans.append((st_ln, end_ln) if sc["p"] is None else None) if hollow_spans is not None else None) if is_h else None; continue
+            if t.kind == "id" and t.val == "assert" and (_is_bare(toks, i) or (i >= 2 and toks[i - 1].val == "." and toks[i - 2].val in ("t", "ctx"))) and i + 3 < e and toks[i + 1].val == "." and toks[i + 2].kind == "id" and toks[i + 3].val == "(" and i + 3 in m and m[i + 3] < e: st_ln, end_ln = (t.line if _is_bare(toks, i) else toks[i - 2].line), toks[m[i + 3]].line; meth, args, i = toks[i + 2].val, split_args(toks, i + 3, m[i + 3], m, is_ts=is_ts), m[i + 3] + 1; is_m = any(_is_mock_expr(a) for a in args[:2]); is_h = (not is_m) and ((meth == "ok" and bool(args) and bool(la := _lit_val(args[0])) and _is_truthy(la)) or (meth in _ASSERT_EQ and len(args) >= 2 and _is_hollow_eq(args[0], args[1]))); mock_n += is_m; real_n += (not is_m and not is_h); (hollow.append(t.line), hollow_spans.append((st_ln, end_ln) if sc["p"] is None else None) if hollow_spans is not None else None) if is_h else None; continue
             if t.kind == "id" and t.val == "sinon" and _is_bare(toks, i) and i + 4 < e and toks[i + 1].val == "." and toks[i + 2].val == "assert" and toks[i + 3].val == "." and toks[i + 4].val in _SINON_CALLS: mock_n += 1; i += 5; continue
             i += 1
     return mock_n, real_n, hollow
@@ -428,11 +428,10 @@ def _eval_helper_asserts(toks: list[Tok], s: int, e: int, m: dict[int, int], is_
         if is_ret: break
         se = _stmt_end(toks, i, e, m, is_ts); i = e if _has_early_exit(toks, i, se, m, is_ts) else max(i + 1, se + (se < e and toks[se].val == ";"))
     seen_s: set[int] = set(); [(_add_h(sl[1], False, sl[3]) if sl[0] == "h" else None) for sl in pend.values() if not sl[2] and id(sl) not in seen_s and seen_s.add(id(sl)) is None]; return (real_n, mock_n, throws_n, taut_n)
-def scan_ts_theater(path: str, source: str) -> list[Finding]:
-    """Flag mock-only theater, hollow assertions, SUT mocks, and unreasoned allows in TS/JS tests."""
+def _scan_ts_theater_with_sites(path: str, source: str) -> tuple[list[Finding], dict[int, tuple[int, int]]]:
     toks, comments = tokenize_ts(source); m, is_ts, sut_stem = match_delims(toks), is_ts_path(path), norm_mod_stem(path)
     findings, reasoned, only_reasoned = scan_ts_allows(path, comments); local_imports, mocked, _, _ = _collect_imports_and_mocks(toks, m, is_ts, posixpath.dirname(path.replace("\\", "/")))
-    mocked_local, emitted_sut = {key for _, spec, key, _ in mocked if spec.startswith(_LOCAL_PREF) and key}, set()
+    mocked_local, emitted_sut, site_spans = {key for _, spec, key, _ in mocked if spec.startswith(_LOCAL_PREF) and key}, set(), {}
     for ln, spec, key, stem in mocked:
         if spec.startswith(_LOCAL_PREF) and len(sut_stem) >= 3 and stem == sut_stem: emitted_sut.add(key); (None if _is_allowed(ln, reasoned, only_reasoned) else findings.append(Finding(RuleId.SUT_MOCKING, Severity.ERROR, path, ln, f"mocks test target '{spec}'", "<module>")))
     if local_imports and local_imports <= mocked_local and local_imports != emitted_sut and not _is_allowed((last_ln := max(ln for ln, spec, key, _ in mocked if spec.startswith(_LOCAL_PREF) and key in local_imports)), reasoned, only_reasoned): findings.append(Finding(RuleId.SUT_MOCKING, Severity.ERROR, path, last_ln, f"all local imports mocked ({len(local_imports)}/{len(local_imports)})", "<module>"))
@@ -443,5 +442,17 @@ def scan_ts_theater(path: str, source: str) -> list[Finding]:
             if (parsed := _parse_test_call(toks, idx, m, is_ts)) is None: ((_walk(idx + 1, ne, prefix, allowed, {}), (idx := ne)) if outer_h and (ne := _non_suite_end(toks, idx, e, m, is_ts)) is not None else (idx := idx + 1)); continue
             hdr_idx, (kind, name, (bs, be), nxt, (ia, ps)) = idx, parsed; hdr_ln, hdr_ok, idx = toks[idx].line, allowed or _is_allowed(toks[idx].line, reasoned, only_reasoned), nxt
             if kind == "suite": _walk(bs, be, (*prefix, name), hdr_ok, _collect_outer_helpers(toks, bs, be, m, is_ts, outer_h, fmut, blk_h, ps)); continue
-            if not hdr_ok: qname, (mock_n, real_n, hollow) = " > ".join((*prefix, name)), _analyze_body(toks, bs, be, m, is_ts); er, em, eth, _ = _eval_helper_asserts(toks, bs, be, m, is_ts, outer_h, hdr_idx, True, ia, ps); mock_n += em; real_n += er + eth; (findings.append(Finding(RuleId.MOCK_ONLY_THEATER, Severity.ERROR, path, hdr_ln, f"mock_asserts={mock_n} real_asserts=0", qname)) if mock_n > 0 and real_n == 0 else None); findings.extend(Finding(RuleId.HOLLOW_ASSERTION, Severity.ERROR, path, hln, "hollow constant or tautological assertion", qname) for hln in hollow if not _is_allowed(hln, reasoned, only_reasoned))
-    _walk(0, len(toks), (), False, top_h); return findings
+            if not hdr_ok:
+                qname, hollow_spans = " > ".join((*prefix, name)), []
+                mock_n, real_n, hollow = _analyze_body(toks, bs, be, m, is_ts, hollow_spans=hollow_spans)
+                er, em, eth, _ = _eval_helper_asserts(toks, bs, be, m, is_ts, outer_h, hdr_idx, True, ia, ps); mock_n += em; real_n += er + eth
+                if mock_n > 0 and real_n == 0: findings.append(Finding(RuleId.MOCK_ONLY_THEATER, Severity.ERROR, path, hdr_ln, f"mock_asserts={mock_n} real_asserts=0", qname))
+                for hln, hsp in zip(hollow, hollow_spans):
+                    if not _is_allowed(hln, reasoned, only_reasoned):
+                        hf = Finding(RuleId.HOLLOW_ASSERTION, Severity.ERROR, path, hln, "hollow constant or tautological assertion", qname)
+                        findings.append(hf)
+                        if hsp is not None: site_spans[id(hf)] = hsp
+    _walk(0, len(toks), (), False, top_h); return findings, site_spans
+def scan_ts_theater(path: str, source: str) -> list[Finding]:
+    """Flag mock-only theater, hollow assertions, SUT mocks, and unreasoned allows in TS/JS tests."""
+    return _scan_ts_theater_with_sites(path, source)[0]

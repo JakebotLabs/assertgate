@@ -577,3 +577,63 @@ def test_diff_aware_py_site_spans_keep_modifications_and_bypasses(tmp_path: Path
     ind_old = "def test_i(flag):\n    assert True\n    assert compute(1) == 2\n"
     ind_new = "def test_i(flag):\n    if flag:\n        assert True\n    assert compute(1) == 2\n"
     assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ind_hol", ind_old, ind_new).findings}
+
+def test_diff_aware_ts_hollow_site_spans_keep_modifications_and_bypasses(tmp_path: Path) -> None:
+    def scan(name: str, old_s: str, new_s: str, rel: str = "tests/s.test.ts", ctx: int = 3):
+        return run_scan(_git_diff_pair(tmp_path / name, rel, old_s, new_s, ctx=ctx), base_sources={rel: old_s}, head_sources={rel: new_s})
+    # Unchanged direct expect, multiline expect, expect.soft, assert(), t.assert(), and assert.ok() stay suppressed on unrelated edits.
+    hol_old = (
+        "it('h', () => {\n"
+        "  expect(\n"
+        "    true\n"
+        "  ).toBe(\n"
+        "    true\n"
+        "  );\n"
+        "  expect.soft(1).toBe(1);\n"
+        "  assert(true);\n"
+        "  t.assert(\n"
+        "    true\n"
+        "  );\n"
+        "  assert.ok(true);\n"
+        "  assert.equal(\n"
+        "    1,\n"
+        "    1\n"
+        "  );\n"
+        "  expect(compute(1)).toBe(2);\n"
+        "});\n"
+    )
+    hol_new = hol_old.replace("expect(compute(1)).toBe(2);", "expect(compute(1)).toBe(2);\n  expect(compute(2)).toBe(4);")
+    r = scan("ts_unrel", hol_old, hol_new); assert r.errors == [] and r.findings == []
+    # Anti-bypass: modified multiline expect/assert.equal, receiver swap on t.assert, removed reasoned allow, renamed test, duplicated site, mock-only regression, activated nested helper, edited nested helper, and re-indented hollow all stay flagged.
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_ml_mod", hol_old, hol_old.replace("    true\n  ).toBe(\n    true", "    1\n  ).toBe(\n    1")).findings}
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_eq_mod", hol_old, hol_old.replace("    1,\n    1", "    2,\n    2")).findings}
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_recv", hol_old, hol_old.replace("t.assert(", "ctx.assert(")).findings}
+    rm_allow_old = "it('a', () => {\n  // assertgate: allow - legacy check\n  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);\n});\n"
+    rm_allow_new = rm_allow_old.replace("  // assertgate: allow - legacy check\n", "")
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_rm_allow", rm_allow_old, rm_allow_new).findings}
+    rn_old = "it('old', () => {\n  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);\n});\n"
+    rn_new = rn_old.replace("it('old'", "it('renamed'")
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_rn", rn_old, rn_new).findings}
+    dup_old = "it('d', () => {\n  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);\n});\n"
+    dup_new = "it('d', () => {\n  expect(true).toBe(true);\n  expect(true).toBe(true);\n  expect(compute(2)).toBe(4);\n});\n"
+    assert [f.rule_id for f in scan("ts_dup", dup_old, dup_new).findings if f.rule_id == RuleId.HOLLOW_ASSERTION] == [RuleId.HOLLOW_ASSERTION]
+    mock_old = "it('m', () => {\n  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);\n  expect(spy).toHaveBeenCalled();\n});\n"
+    mock_new = "it('m', () => {\n  expect(true).toBe(true);\n  expect(spy).toHaveBeenCalled();\n});\n"
+    assert RuleId.MOCK_ONLY_THEATER in {f.rule_id for f in scan("ts_mock_reg", mock_old, mock_new).findings}
+    nest_old = "it('n', () => {\n  function inner() {\n    expect(true).toBe(true);\n  }\n  expect(compute(1)).toBe(2);\n});\n"
+    nest_new = "it('n', () => {\n  function inner() {\n    expect(true).toBe(true);\n  }\n  inner();\n  expect(compute(1)).toBe(2);\n});\n"
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_nest_act", nest_old, nest_new).findings}
+    nest_edit_old = "it('ne', () => {\n  function inner() {\n    expect(true).toBe(true);\n  }\n  inner();\n  expect(compute(1)).toBe(2);\n});\n"
+    nest_edit_new = nest_edit_old.replace("expect(compute(1)).toBe(2);", "expect(compute(2)).toBe(4);")
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_nest_edit", nest_edit_old, nest_edit_new).findings}
+    ind_old = "it('i', () => {\n  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);\n});\n"
+    ind_new = "it('i', () => {\n  if (flag) {\n    expect(true).toBe(true);\n  }\n  expect(compute(1)).toBe(2);\n});\n"
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_ind", ind_old, ind_new).findings}
+    # Assert header comment allow removal and nested suite move both fail closed.
+    hdr_old = "// assertgate: allow - legacy suite\nit('h', () => {\n  expect(true).toBe(true);\n});\n"
+    hdr_new = hdr_old.replace("// assertgate: allow - legacy suite\n", "")
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_hdr_allow", hdr_old, hdr_new).findings}
+    suite_old = "describe('a', () => {\n  it('x', () => {\n    expect(true).toBe(true);\n  });\n});\n"
+    suite_new = suite_old.replace("describe('a'", "describe('b'")
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_suite_mv", suite_old, suite_new).findings}
+
