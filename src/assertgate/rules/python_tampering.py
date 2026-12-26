@@ -1406,15 +1406,15 @@ def _find_verbatim_split(old_tree: ast.Module, new_tree: ast.Module, ofn: ast.Fu
     if not _loads_ok(_split_free_loads(n_rest), n_map) or any(isinstance(n, _SPLIT_FORBIDDEN_NODES) for s in o_rest[k:] for n in ast.walk(s)): return None
     x_dumps, x_loads = [ast.dump(s) for s in o_rest[k:]], _split_free_loads(o_rest[k:])
     if x_loads & (_fn_args(ofn) | set().union(*(_block_binds(s) for s in o_rest[:k]))): return None
-    for xq, (xfn, xcls) in new_t.items():
-        if xq in matched_new or xq in used_split_new or xcls is not None or type(xfn) is not type(ofn) or [_dec_key(d, new_a) for d in xfn.decorator_list] != req_dec_keys or not _dec_loads_ok(xfn.decorator_list, old_tree, new_tree, old_a, new_a, mod_bad, mut_roots) or xfn.returns is not None or any((xfn.args.posonlyargs, xfn.args.args, xfn.args.kwonlyargs, xfn.args.vararg, xfn.args.kwarg)) or _fn_allows(xfn, reasoned): continue
-        if (xspl := _split_doc_imports(xfn.body)) is None: continue
-        x_imps, x_rest = xspl
-        if [ast.dump(s) for s in x_rest] != x_dumps or not _imp_subseq_ok(x_imps, o_imps) or not _loads_ok(x_loads, _imp_bind_map(x_imps)): continue
-        if not _unshadowed_split_fn(new_tree, xfn) or _prefix_impure(new_tree, nfn, n_imps, n_rest, n_map, new_a, mod_bad, mut_roots): continue
-        x_nm = _fn_metrics(xfn, None, new_a, reasoned, mod_seqs=new_seqs, cond_mut=new_cmut)
-        if x_nm[0] + x_nm[1] > 0 and x_nm[5] == 0 and x_nm[6] == 0: return xq
-    return None
+    o_idx, n_idx = next((i for i, s in enumerate(old_tree.body) if s is ofn), -1), next((i for i, s in enumerate(new_tree.body) if s is nfn), -1)
+    if o_idx < 0 or n_idx < 0 or n_idx + 1 >= len(new_tree.body) or [s.name for s in old_tree.body[:o_idx] if isinstance(s, (*_FN, ast.ClassDef))] != [s.name for s in new_tree.body[:n_idx] if isinstance(s, (*_FN, ast.ClassDef)) and not (isinstance(s, _FN) and s.name in used_split_new)]: return None
+    cand = new_tree.body[n_idx + 1]
+    if not isinstance(cand, _FN) or (xq := cand.name) not in new_t or xq in matched_new or xq in used_split_new or (xfn := new_t[xq][0]) is not cand or new_t[xq][1] is not None: return None
+    if type(xfn) is not type(ofn) or [_dec_key(d, new_a) for d in xfn.decorator_list] != req_dec_keys or not _dec_loads_ok(xfn.decorator_list, old_tree, new_tree, old_a, new_a, mod_bad, mut_roots) or xfn.returns is not None or any((xfn.args.posonlyargs, xfn.args.args, xfn.args.kwonlyargs, xfn.args.vararg, xfn.args.kwarg)) or _fn_allows(xfn, reasoned): return None
+    if (xspl := _split_doc_imports(xfn.body)) is None or [ast.dump(s) for s in xspl[1]] != x_dumps or not _imp_subseq_ok(xspl[0], o_imps) or not _loads_ok(x_loads, _imp_bind_map(xspl[0])): return None
+    if not _unshadowed_split_fn(new_tree, xfn) or _prefix_impure(new_tree, nfn, n_imps, n_rest, n_map, new_a, mod_bad, mut_roots): return None
+    x_nm = _fn_metrics(xfn, None, new_a, reasoned, mod_seqs=new_seqs, cond_mut=new_cmut)
+    return xq if x_nm[0] + x_nm[1] > 0 and x_nm[5] == 0 and x_nm[6] == 0 else None
 def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autouse_ruled_out: bool = False) -> tuple[list[Finding], list[tuple], list[tuple]]:
     """Scan Python test tampering and return (findings, deleted_moves, added_moves)."""
     old_tree, new_tree = _parse(old_src, path), _parse(new_src, path); old_a: dict[str, str] = {}; new_a: dict[str, str] = {}
