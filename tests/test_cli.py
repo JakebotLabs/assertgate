@@ -623,6 +623,9 @@ def test_diff_aware_ts_hollow_site_spans_fail_closed(tmp_path: Path) -> None:
         ("eval_pre", h_it("  eval('if (0) return');\n  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);"), h_it("  eval('if (0) return');\n  expect(true).toBe(true);\n  expect(compute(2)).toBe(4);"), RuleId.HOLLOW_ASSERTION),
         ("asi_brk", h_it("  expect(true).toBe(true)\n  expect(compute(1)).toBe(2);"), h_it("  expect(true).toBe(true)\n  [0].toString();"), RuleId.HOLLOW_ASSERTION),
         ("shadow_fc", "const cfg = { run: false };\nconst controls = { enable() { cfg.run = true; } };\n" + h_it("  const cfg = { run: false };\n  if (cfg.run) {\n    expect(true).toBe(true);\n  }"), "const cfg = { run: false };\nconst controls = { enable() { cfg.run = true; } };\n" + h_it("  const cfg = { run: false };\n  controls.enable();\n  if (cfg.run) {\n    expect(true).toBe(true);\n  }"), RuleId.HOLLOW_ASSERTION),
+        ("enum_rm", "const x = 1;\n" + h_it("  expect(x).toBe(x);\n  enum x { A }"), "const x = 1;\n" + h_it("  expect(x).toBe(x);"), RuleId.HOLLOW_ASSERTION),
+        ("const_enum_rm", "const x = 1;\n" + h_it("  expect(x).toBe(x);\n  const enum x { A }"), "const x = 1;\n" + h_it("  expect(x).toBe(x);"), RuleId.HOLLOW_ASSERTION),
+        ("using_rm", "const x = 1;\n" + h_it("  expect(x).toBe(x);\n  using x = makeRes();"), "const x = 1;\n" + h_it("  expect(x).toBe(x);"), RuleId.HOLLOW_ASSERTION),
     ):
         assert exp in {f.rule_id for f in scan(f"ts_{tag}", o, n).findings}, tag
     dup_old = h_it("  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);")

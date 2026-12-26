@@ -514,7 +514,15 @@ def _tail_decl_sig(toks: list[Tok], start: int, be: int, m: dict[int, int], is_t
             if (cb := _extract_cb(toks, k, b, m, is_ts, True)) is not None and (k == a or toks[k - 1].val not in (".", "?.", "new")):
                 k = cb[2]
                 continue
-            if bare and t.val in ("var", "let", "const") and k + 1 < b:
+            if is_ts and bare and (t.val == "enum" or (t.val == "const" and k + 1 < b and toks[k + 1].kind == "id" and toks[k + 1].val == "enum")):
+                ek = k + (2 if t.val == "const" else 1)
+                if ek < b and toks[ek].kind == "id":
+                    if depth == 0 and toks[ek].val in pre_ids:
+                        bound.add(("lex", toks[ek].val))
+                    k = m[ek + 1] + 1 if ek + 1 < b and toks[ek + 1].val == "{" and (ek + 1) in m and m[ek + 1] < b else ek + 1
+                    continue
+            is_using = bare and t.val == "using" and k + 1 < b and toks[k + 1].kind == "id" and toks[k + 1].line == t.line and toks[k + 1].val not in ("in", "of", "instanceof", "as", "satisfies")
+            if (bare and t.val in ("var", "let", "const") and k + 1 < b) or is_using:
                 ds, nxt = _walk_decls(toks, k, b, m, is_ts)
                 if t.val == "var" or depth == 0:
                     tag = "var" if t.val == "var" else "lex"
