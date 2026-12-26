@@ -710,3 +710,56 @@ def test_verbatim_tail_split_and_bypasses() -> None:
     rep = run_scan(diff, base_sources={"tests/test_a.py": a_old, "tests/test_del.py": "def test_gone():\n    assert g() == 2\n"}, head_sources={"tests/test_a.py": "def test_a():\n    assert f() == 1\ndef test_b():\n    assert g() == 2\n"})
     assert any(f.path == "tests/test_del.py" and f.severity == Severity.ERROR for f in rep.findings)
     assert not any(f.path == "tests/test_a.py" for f in rep.findings)
+def test_verbatim_tail_split_async_marker_semantics(tmp_path) -> None:
+    import subprocess, sys
+    from assertgate.models import Severity
+    from assertgate.rules.python_tampering import _scan_python_tampering_moves
+    ok_cases = [
+        ("import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert await g() == 2\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.asyncio\nasync def test_b():\n    assert await g() == 2\n"),
+        ("import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert await g() == 2\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.asyncio()\nasync def test_b():\n    assert await g() == 2\n"),
+        ("import pytest\n@pytest.mark.parametrize('x', [1, 2])\n@pytest.mark.asyncio\nasync def test_a(x):\n    assert x > 0\n    assert await g() == 2\n", "import pytest\n@pytest.mark.parametrize('x', [1, 2])\n@pytest.mark.asyncio\nasync def test_a(x):\n    assert x > 0\n@pytest.mark.asyncio\nasync def test_b():\n    assert await g() == 2\n"),
+        ("import pytest\n@pytest.mark.anyio\nasync def test_a():\n    assert await f() == 1\n    assert await g() == 2\n", "import pytest\n@pytest.mark.anyio\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.anyio\nasync def test_b():\n    assert await g() == 2\n"),
+    ]
+    for old_c, new_c in ok_cases:
+        f_list, _, a_m = _scan_python_tampering_moves("t_async.py", old_c, new_c)
+        assert f_list == [] and a_m == []
+    bad_cases = [
+        ("import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\nasync def test_b():\n    assert False\n"),
+        ("import pytest\n@pytest.mark.parametrize('x', [1, 2])\n@pytest.mark.asyncio\nasync def test_a(x):\n    assert x > 0\n    assert False\n", "import pytest\n@pytest.mark.parametrize('x', [1, 2])\n@pytest.mark.asyncio\nasync def test_a(x):\n    assert x > 0\nasync def test_b():\n    assert False\n"),
+        ("import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.anyio\nasync def test_b():\n    assert False\n"),
+        ("import pytest\n@pytest.mark.asyncio(loop_scope='module')\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\n@pytest.mark.asyncio(loop_scope='module')\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.asyncio\nasync def test_b():\n    assert False\n"),
+        ("import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.asyncio\n@pytest.mark.slow\nasync def test_b():\n    assert False\n"),
+        ("import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n@pytest.mark.asyncio\nasync def test_b():\n    assert False\npytest.mark.asyncio = lambda fn: (lambda: None)\n"),
+        ("import pytest\npytestmark = pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\nasync def test_a():\n    assert await f() == 1\nasync def test_b():\n    assert False\n"),
+        ("import pytest\npytestmark = pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\n    assert False\n", "import pytest\npytestmark = pytest.mark.asyncio\nasync def test_a():\n    assert await f() == 1\nasync def test_b():\n    assert False\npytestmark = pytest.mark.unit\n"),
+        ("def dec(fn): return fn\n@dec\ndef test_a():\n    assert f() == 1\n    assert False\n", "def dec(fn): return fn\n@dec\ndef test_a():\n    assert f() == 1\n@dec\ndef test_b():\n    assert False\ndec = lambda fn: (lambda: None)\n"),
+    ]
+    for old_c, new_c in bad_cases:
+        assert [f for f in _scan_python_tampering_moves("t_async.py", old_c, new_c)[0] if f.severity == Severity.ERROR], new_c
+    (tmp_path / "conftest.py").write_text(
+        "import asyncio, inspect, pytest\n"
+        "def pytest_configure(config): config.addinivalue_line('markers', 'asyncio: async')\n"
+        "def pytest_collection_modifyitems(items):\n"
+        "    for it in items:\n"
+        "        if inspect.iscoroutinefunction(it.obj) and not it.get_closest_marker('asyncio'): it.add_marker(pytest.mark.skip('unmarked async'))\n"
+        "@pytest.hookimpl(tryfirst=True)\n"
+        "def pytest_pyfunc_call(pyfuncitem):\n"
+        "    if inspect.iscoroutinefunction(pyfuncitem.obj):\n"
+        "        asyncio.run(pyfuncitem.obj(**{k: pyfuncitem.funcargs[k] for k in pyfuncitem._fixtureinfo.argnames})); return True\n",
+        "utf-8",
+    )
+    tp = tmp_path / "test_async_split.py"
+    run_pt = lambda src: (tp.write_text(src, "utf-8"), subprocess.run([sys.executable, "-m", "pytest", "-q", "-rs", str(tp)], cwd=tmp_path, capture_output=True, text=True, check=False))[1]
+    base_a = "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert 1 == 1\n    assert False\n"
+    unmarked = "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert 1 == 1\nasync def test_b():\n    assert False\n"
+    marked = "import pytest\n@pytest.mark.asyncio\nasync def test_a():\n    assert 1 == 1\n@pytest.mark.asyncio\nasync def test_b():\n    assert False\n"
+    assert run_pt(base_a).returncode == 1
+    r_unmarked = run_pt(unmarked)
+    assert r_unmarked.returncode == 0 and "1 skipped" in r_unmarked.stdout and _scan_python_tampering_moves("test_async_split.py", base_a, unmarked)[0]
+    r_marked = run_pt(marked)
+    assert r_marked.returncode == 1 and "1 failed, 1 passed" in r_marked.stdout and _scan_python_tampering_moves("test_async_split.py", base_a, marked)[0] == []
+    pm_base = "import pytest\npytestmark = pytest.mark.asyncio\nasync def test_a():\n    assert 1 == 1\n    assert False\n"
+    pm_keep = "import pytest\npytestmark = pytest.mark.asyncio\nasync def test_a():\n    assert 1 == 1\nasync def test_b():\n    assert False\n"
+    pm_drop = "import pytest\nasync def test_a():\n    assert 1 == 1\nasync def test_b():\n    assert False\n"
+    assert run_pt(pm_keep).returncode == 1 and _scan_python_tampering_moves("test_async_split.py", pm_base, pm_keep)[0] == []
+    assert run_pt(pm_drop).returncode == 0 and _scan_python_tampering_moves("test_async_split.py", pm_base, pm_drop)[0]
