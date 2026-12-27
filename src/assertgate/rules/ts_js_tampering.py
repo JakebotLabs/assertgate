@@ -537,7 +537,7 @@ def _const_entries(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: 
         if (t := toks[i]).kind == "id" and t.val == "const" and depth == 0 and _is_bare(toks, i) and i + 1 < be and toks[i + 1].kind == "id" and (q := _skip_type(toks, i + 2, be, m, is_ts, ("=", ";", ","))) + 1 < be and toks[q].val == "=" and (nm := toks[i + 1].val) not in mut and (rhs := toks[q + 1 : (re_ := _stmt_rhs_end(toks, q + 1, be, m, is_ts))]) and (re_ >= be or toks[re_].val != ",") and _extract_cb(toks, q + 1, re_, m, is_ts, True) is None and not any(x.val == nm or x.val in _ASSERT_IDS for x in rhs if x.kind == "id"): out.append((i, nm, rhs))
         depth += (1 if t.val == "{" else -1) if t.kind == "punc" and t.val in ("{", "}") else 0; i += 1
     return out
-def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool, extra_env: dict[str, list[Tok]] | None = None, only_set: set[int] | None = None, call_env: dict[str, list[Tok]] | None = None, st_roots: frozenset[str] = frozenset()):
+def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool, extra_env: dict[str, list[Tok]] | None = None, only_set: set[int] | None = None, call_env: dict[str, list[Tok]] | None = None, st_roots: dict[str, int] | None = None):
     asserts = raises = skips = taut = 0; strong: Counter[_Sig] = Counter(); slines: dict[_Sig, int] = {}; weak: Counter[str] = Counter(); equiv_res: Counter[_Sig] = Counter(); res_alt_of: dict[_Sig, _Sig] = {}; obj_meta: dict[_Sig, list[_ObjMeta]] = {}; non_obj: Counter[_Sig] = Counter(); dead, i, rm = _dead_spans(toks, bs, be, m, is_ts), bs, ({v: k for k, v in m.items()} if st_roots else {})
     add_s = lambda sig, ln: (strong.__setitem__(sig, strong[sig] + 1), slines.setdefault(sig, ln))
     mutated = _collect_mutated_ids(toks, bs, be, m, is_ts); c_env = {k: v for k, v in (call_env or {}).items() if k not in mutated}; local_env: dict[str, list[Tok]] = dict(extra_env or {}); c_map = {di: (nm, rhs) for di, nm, rhs in _const_entries(toks, bs, be, m, is_ts, dead, mutated)}
@@ -575,7 +575,7 @@ def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: b
                     break
                 k += 2
             if matched: continue
-        if _is_chained_expect(toks, i, bs, be, m, rm, st_roots):
+        if _is_chained_expect(toks, i, bs, be, m, rm, st_roots, is_ts):
             bounds = _arg_bounds(toks, i + 1, m[i + 1], m, is_ts)
             if not bounds or any(_extract_cb(toks, a, b, m, is_ts) is not None for a, b in bounds): i += 1; continue
             ci, args, i = i, split_args(toks, i + 1, m[i + 1], m, is_ts=is_ts), m[i + 1] + 1
@@ -688,7 +688,7 @@ def _scan_ts_tampering_moves(path: str, old_src: str, new_src: str) -> tuple[lis
     old_un, old_r, old_or = scan_ts_allows(path, ocms); new_un, new_r, new_or = scan_ts_allows(path, ncms)
     (old_t, old_cs, old_meta, old_th), (new_t, _, new_meta, new_th) = _collect_tests(otoks, om, is_ts, old_r, old_or), _collect_tests(ntoks, nm, is_ts, new_r, new_or)
     old_st, new_st = _supertest_roots(otoks, om, is_ts), _supertest_roots(ntoks, nm, is_ts)
-    def _h_add(tk: list[Tok], dm: dict[int, int], bs: int, be: int, th_m: dict, qn: str, base_m, extra_env: dict[str, list[Tok]] | None = None, st_roots: frozenset[str] = frozenset()):
+    def _h_add(tk: list[Tok], dm: dict[int, int], bs: int, be: int, th_m: dict, qn: str, base_m, extra_env: dict[str, list[Tok]] | None = None, st_roots: dict[str, int] | None = None):
         oh, hi, (ia, ps) = th_m.get(qn, ({}, 0, (False, ()))); spans: list = []; er, em, eth, _ = _eval_helper_asserts(tk, bs, be, dm, is_ts, oh, hi, True, ia, ps, spans=spans); lcache: dict = {}; grp: dict = {}; emap: dict = {}
         def _res_fr(fr_t: tuple) -> dict[str, list[Tok]]:
             env: dict[str, list[Tok]] = dict(extra_env or {})

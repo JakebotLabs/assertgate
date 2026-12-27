@@ -708,8 +708,16 @@ def test_scientific_assert_helpers_and_anti_bypass() -> None:
         "import torch\ndef test_t(m):\n    torch.testing.assert_close(out, msg='ok')\n    m.assert_called_once()\n",
         "import torch\ndef test_t(m):\n    torch = fake\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
         "import torch\ndef test_t(m):\n    torch.testing.assert_close(m.call_count, 1)\n",
+        "import torch\ndef test_t(m):\n    if True: torch = fake\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+        "import torch\ndef test_t(m):\n    for torch in [fake]: pass\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+        "import torch\ndef test_t(m):\n    if True: torch.testing = fake\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+        "import torch\ndef test_t(m):\n    if True: import fake as torch\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+        "import torch\nif True: torch = fake\ndef test_t(m):\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
     ):
         assert any(f.rule_id == RuleId.MOCK_ONLY_THEATER for f in scan_python_theater("test_sci.py", bad)), bad
+        if "assert_close(out, expected)" in bad:
+            assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_python_tampering("test_sci.py", old_eq, bad)), bad
+    assert scan_python_theater("test_sci.py", "import torch\ndef test_other():\n    torch = fake\ndef test_t(m):\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n") == []
 def test_large_test_file_scans_in_linear_time() -> None:
     import time
     helpers = "\n".join(f"def helper_{i}(v):\n    return v + {i}\n" for i in range(10))

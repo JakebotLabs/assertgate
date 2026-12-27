@@ -17,55 +17,112 @@ _ASSERT_IDS, _EARLY_EXIT_IDS, _CTRL_KW, _STOP_AFTER_CALL = frozenset({"expect", 
 _SKIP_PROP_CALLS, _MUT_PROP_CALLS, _ASSIGN_OPS, _RET_TYPE_KW, _H_TYPE = frozenset({"skip", "fixme", "todo"}), frozenset({"defineProperty", "defineProperties", "setPrototypeOf", "set"}), frozenset({"=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??=", "&=", "|=", "^=", "<<=", ">>=", ">>>="}), frozenset({"extends", "is", "asserts", "infer", "keyof", "typeof", "readonly", "unique", "new", "abstract"}), dict[str, tuple[int, int, bool, int, tuple[str, ...], dict, tuple] | None]
 def _is_bare(toks: list[Tok], i: int) -> bool: return i == 0 or toks[i - 1].kind not in ("punc", "op") or toks[i - 1].val not in (".", "?.")
 def _is_st_spec(spec: str | None) -> bool: return bool(spec) and (spec == "supertest" or spec.startswith("supertest/"))
-def _supertest_roots(toks: list[Tok], m: dict[int, int], is_ts: bool, mocked: list[tuple[int, str, str, str]] | None = None) -> frozenset[str]:
+def _skip_ts_ret_back(toks: list[Tok], k: int, rm: dict[int, int], is_ts: bool) -> int:
+    if not is_ts: return k
+    j = k
+    while j >= 0 and toks[j].val not in (";", "{", "}", "=>", ","):
+        if toks[j].val == ":": return j - 1
+        j = (rm[j] - 1) if toks[j].val in (")", "]", "}") and j in rm else (j - 1)
+    return k
+def _arrow_or_fn_params(toks: list[Tok], end_idx: int, m: dict[int, int], rm: dict[int, int], is_ts: bool) -> list[str]:
+    if end_idx < 0: return []
+    t = toks[end_idx]
+    if t.val == "=>":
+        p = _skip_ts_ret_back(toks, end_idx - 1, rm, is_ts)
+        return _pparams(toks, rm[p], p, m, is_ts) if p >= 0 and toks[p].val == ")" and p in rm else ([toks[p].val] if p >= 0 and toks[p].kind == "id" else [])
+    p = end_idx if t.val == ")" and end_idx in rm else _skip_ts_ret_back(toks, end_idx, rm, is_ts)
+    if p < 0 or toks[p].val != ")" or p not in rm: return []
+    lp, pv = rm[p], (toks[rm[p] - 1].val if rm[p] > 0 else "")
+    if pv == "catch": return [x.val for x in toks[lp + 1 : p] if x.kind == "id"]
+    if pv == "for": return [toks[a].val if a == b else x.val for a, b, _, _ in _walk_decls(toks, lp + 1, p, m, is_ts)[0] for x in (toks[a : a + 1] if a == b else toks[a + 1 : b]) if x.kind == "id"] if lp + 1 < p and toks[lp + 1].val in ("const", "let", "var") else []
+    if pv in ("if", "while", "switch"): return []
+    if pv == "with": return ["*"]
+    return _pparams(toks, lp, p, m, is_ts)
+def _is_fn_hdr(toks: list[Tok], end_idx: int, rm: dict[int, int], is_ts: bool) -> bool:
+    if end_idx < 0: return False
+    if toks[end_idx].val == "=>": return True
+    p = end_idx if toks[end_idx].val == ")" and end_idx in rm else _skip_ts_ret_back(toks, end_idx, rm, is_ts)
+    return p >= 0 and toks[p].val == ")" and p in rm and (rm[p] == 0 or toks[rm[p] - 1].val not in ("if", "while", "switch", "with", "for", "catch"))
+def _supertest_roots(toks: list[Tok], m: dict[int, int], is_ts: bool, mocked: list[tuple[int, str, str, str]] | None = None) -> dict[str, int]:
     if mocked is None: mocked = _collect_imports_and_mocks(toks, m, is_ts, "")[1]
-    if any(_is_st_spec(spec) for _, spec, _, _ in mocked): return frozenset()
-    n, cands, i = len(toks), [], 0
+    if any(_is_st_spec(spec) for _, spec, _, _ in mocked): return {}
+    n, cands, i = len(toks), {}, 0
     while i < n:
         t = toks[i]
+        if t.val in ("{", "(", "[") and i in m: i = m[i] + 1; continue
         if t.kind == "id" and t.val == "import" and _is_bare(toks, i) and not (i + 1 < n and toks[i + 1].kind == "id" and toks[i + 1].val == "type" and i + 2 < n and toks[i + 2].val not in ("from", ",")):
-            if i + 3 < n and toks[i + 1].kind == "id" and toks[i + 2].kind == "id" and toks[i + 2].val == "from" and toks[i + 3].kind == "str" and _is_st_spec(unquote_str(toks[i + 3])): cands.append((toks[i + 1].val, i + 1)); i += 4; continue
-            if i + 5 < n and toks[i + 1].val == "*" and toks[i + 2].kind == "id" and toks[i + 2].val == "as" and toks[i + 3].kind == "id" and toks[i + 4].kind == "id" and toks[i + 4].val == "from" and toks[i + 5].kind == "str" and _is_st_spec(unquote_str(toks[i + 5])): cands.append((toks[i + 3].val, i + 3)); i += 6; continue
-        elif t.kind == "id" and t.val in ("const", "let", "var") and _is_bare(toks, i) and i + 4 < n and toks[i + 1].kind == "id" and toks[i + 2].val == "=" and toks[i + 3].kind == "id" and toks[i + 3].val == "require" and toks[i + 4].val == "(" and i + 4 in m:
+            if i + 3 < n and toks[i + 1].kind == "id" and toks[i + 2].val == "from" and toks[i + 3].kind == "str" and _is_st_spec(unquote_str(toks[i + 3])): cands[toks[i + 1].val] = (i + 1, False); i += 4; continue
+            if i + 5 < n and toks[i + 1].val == "*" and toks[i + 2].val == "as" and toks[i + 3].kind == "id" and toks[i + 4].val == "from" and toks[i + 5].kind == "str" and _is_st_spec(unquote_str(toks[i + 5])): cands[toks[i + 3].val] = (i + 3, False); i += 6; continue
+        elif t.kind == "id" and t.val in ("const", "let", "var") and _is_bare(toks, i) and i + 4 < n and toks[i + 1].kind == "id" and toks[i + 2].val == "=" and toks[i + 3].val == "require" and toks[i + 4].val == "(" and i + 4 in m:
             args = split_args(toks, i + 4, m[i + 4], m, is_ts=is_ts)
             if len(args) == 1 and len(args[0]) == 1 and _is_st_spec(unquote_str(args[0][0])):
-                nxt = m[i + 4] + 1
-                if nxt + 1 < n and toks[nxt].val == "." and toks[nxt + 1].kind == "id" and toks[nxt + 1].val == "default": nxt += 2
-                if nxt >= n or toks[nxt].val in (";", ",", "}") or toks[nxt].line > toks[nxt - 1].line: cands.append((toks[i + 1].val, i + 1)); i = nxt; continue
+                nxt = m[i + 4] + 1 + (2 if m[i + 4] + 2 < n and toks[m[i + 4] + 1].val == "." and toks[m[i + 4] + 2].val == "default" else 0)
+                if nxt >= n or toks[nxt].val in (";", ",", "}") or toks[nxt].line > toks[nxt - 1].line: cands[toks[i + 1].val] = (i + 1, t.val != "const"); i = nxt; continue
         i += 1
-    if not cands: return frozenset()
-    bind_idxs, names, rm, i = {idx for _, idx in cands}, {nm for nm, _ in cands}, {v: k for k, v in m.items()}, 0
-    while i < n and names:
+    if not cands: return {}
+    out, bind_idxs, i = {nm: idx for nm, (idx, _) in cands.items()}, {idx for idx, _ in cands.values()}, 0
+    while i < n and out:
         t = toks[i]
-        if t.val in ("{", "[") and i in m and m[i] + 1 < n and toks[m[i] + 1].val in _ASSIGN_OPS: names.difference_update(x.val for x in toks[i + 1 : m[i]] if x.kind == "id")
+        if t.val in ("{", "(", "[") and i in m: i = m[i] + 1; continue
         if t.kind == "id" and _is_bare(toks, i):
             prev, nxt_v = (toks[i - 1].val if i > 0 else ""), (toks[i + 1].val if i + 1 < n else "")
-            if prev in ("delete", "++", "--") or (nxt_v in (_ASSIGN_OPS | {"++", "--"}) and not (i in bind_idxs and nxt_v == "=")): names.discard(t.val)
+            if prev in ("delete", "++", "--") or (nxt_v in (_ASSIGN_OPS | {"++", "--"}) and not (i in bind_idxs and nxt_v == "=")): out.pop(t.val, None)
             if t.val in ("const", "let", "var"):
                 for a, b, _, _ in _walk_decls(toks, i, n, m, is_ts)[0]:
-                    if a == b and a not in bind_idxs: names.discard(toks[a].val)
-                    elif a != b: names.difference_update(x.val for x in toks[a + 1 : b] if x.kind == "id")
+                    if a == b and a not in bind_idxs: out.pop(toks[a].val, None)
+                    elif a != b: [out.pop(x.val, None) for x in toks[a + 1 : b] if x.kind == "id"]
             elif t.val in ("function", "class"):
                 ni = i + 1 + (t.val == "function" and i + 1 < n and toks[i + 1].val == "*")
-                if ni < n and toks[ni].kind == "id": names.discard(toks[ni].val)
-                if t.val == "function":
-                    j = ni + (ni < n and toks[ni].kind == "id"); j = skip_generic(toks, j) if is_ts and j < n and toks[j].val == "<" else j
-                    if j < n and toks[j].val == "(" and j in m: names.difference_update(_pparams(toks, j, m[j], m, is_ts))
-            elif t.val == "catch" and i + 1 < n and toks[i + 1].val == "(" and i + 1 in m: names.difference_update(x.val for x in toks[i + 2 : m[i + 1]] if x.kind == "id")
+                if ni < n and toks[ni].kind == "id": out.pop(toks[ni].val, None)
             elif t.val == "import" and i + 1 < n and toks[i + 1].val != "(":
                 j = i + 1
-                while j < n and toks[j].val != ";" and not (toks[j].kind == "id" and toks[j].val == "from"):
-                    if toks[j].kind == "id" and j not in bind_idxs and toks[j].val not in ("type", "as"): names.discard(toks[j].val)
+                while j < n and toks[j].val != ";" and toks[j].val != "from":
+                    if toks[j].kind == "id" and j not in bind_idxs and toks[j].val not in ("type", "as"): out.pop(toks[j].val, None)
                     j += 1
-        elif t.val == "=>" and i > 0:
-            if toks[i - 1].val == ")" and i - 1 in rm: names.difference_update(_pparams(toks, rm[i - 1], i - 1, m, is_ts))
-            elif toks[i - 1].kind == "id": names.discard(toks[i - 1].val)
         i += 1
-    return frozenset(names)
-def _is_chained_expect(toks: list[Tok], i: int, s: int, e: int, m: dict[int, int], rm: dict[int, int], st_roots: frozenset[str]) -> bool:
+    mut_cands = {nm for nm, (_, is_m) in cands.items() if is_m and nm in out}
+    for i, t in enumerate(toks):
+        if not mut_cands: break
+        if t.val in ("{", "[") and i in m and m[i] + 1 < n and toks[m[i] + 1].val in _ASSIGN_OPS: [out.pop(x.val, None) or mut_cands.discard(x.val) for x in toks[i + 1 : m[i]] if x.kind == "id"]
+        elif t.kind == "id" and t.val in mut_cands and _is_bare(toks, i) and ((i > 0 and toks[i - 1].val in ("delete", "++", "--")) or (i + 1 < n and toks[i + 1].val in (_ASSIGN_OPS | {"++", "--"}) and not (i in bind_idxs and toks[i + 1].val == "="))): out.pop(t.val, None); mut_cands.discard(t.val)
+    return out
+def _is_st_shadowed(toks: list[Tok], root_idx: int, m: dict[int, int], rm: dict[int, int], is_ts: bool, nm: str, bind_idx: int) -> bool:
+    blocks = [(k, m[k]) for k in range(root_idx) if toks[k].val == "{" and k in m and m[k] > root_idx]
+    for ob, cb in blocks:
+        ps = _arrow_or_fn_params(toks, ob - 1, m, rm, is_ts)
+        if nm in ps or "*" in ps: return True
+        j = ob + 1
+        while j < cb:
+            t = toks[j]
+            if t.val == "{" and j in m: j = m[j] + 1; continue
+            if t.kind == "id" and _is_bare(toks, j):
+                if t.val in ("const", "let", "var") and any((a == b and a != bind_idx and toks[a].val == nm) or (a != b and any(x.kind == "id" and x.val == nm for x in toks[a + 1 : b])) for a, b, _, _ in _walk_decls(toks, j, cb, m, is_ts)[0]): return True
+                if t.val in ("function", "class") and (ni := j + 1 + (t.val == "function" and j + 1 < cb and toks[j + 1].val == "*")) < cb and toks[ni].kind == "id" and toks[ni].val == nm: return True
+            j += 1
+    k = root_idx - 1
+    while k >= 0 and toks[k].val not in (";", "{", "}"):
+        if toks[k].val == "=>":
+            if nm in _arrow_or_fn_params(toks, k, m, rm, is_ts): return True
+            k -= 1; continue
+        if toks[k].val == ",":
+            k -= 1
+            while k >= 0 and toks[k].val not in ("(", "[", ";", "{", "}"):
+                k = (rm[k] - 1) if toks[k].val in (")", "]", "}") and k in rm else (k - 1)
+            if k < 0 or toks[k].val in (";", "{", "}"): break
+            k -= 1; continue
+        k = (rm[k] - 1) if toks[k].val in (")", "]", "}") and k in rm else (k - 1)
+    f_lo, f_hi = next(((ob + 1, cb) for ob, cb in reversed(blocks) if _is_fn_hdr(toks, ob - 1, rm, is_ts)), (0, len(toks)))
+    j = f_lo
+    while j < f_hi:
+        t = toks[j]
+        if t.val == "{" and j in m and _is_fn_hdr(toks, j - 1, rm, is_ts): j = m[j] + 1; continue
+        if t.kind == "id" and _is_bare(toks, j) and t.val in ("function", "class") and (cb := (_extract_cb(toks, j, f_hi, m, is_ts) if t.val == "function" else _parse_class(toks, j, f_hi, m, is_ts))) is not None: j = cb[2] if t.val == "function" else cb[4]; continue
+        if t.kind == "id" and _is_bare(toks, j) and t.val == "var" and any((a == b and a != bind_idx and toks[a].val == nm) or (a != b and any(x.kind == "id" and x.val == nm for x in toks[a + 1 : b])) for a, b, _, _ in _walk_decls(toks, j, f_hi, m, is_ts)[0]): return True
+        j += 1
+    return False
+def _is_chained_expect(toks: list[Tok], i: int, s: int, e: int, m: dict[int, int], rm: dict[int, int], st_roots: dict[str, int] | None, is_ts: bool = False) -> bool:
     if not st_roots or i < s + 2 or toks[i].kind != "id" or toks[i].val != "expect": return False
-    if toks[i - 1].val != "." or toks[i - 2].val != ")": return False
-    if i + 1 >= e or toks[i + 1].val != "(" or i + 1 not in m or m[i + 1] >= e: return False
+    if toks[i - 1].val != "." or toks[i - 2].val != ")" or i + 1 >= e or toks[i + 1].val != "(" or i + 1 not in m or m[i + 1] >= e: return False
     k = m[i + 1] + 1
     while k + 1 < e and toks[k].val == "." and toks[k + 1].kind == "id":
         prop = toks[k + 1].val
@@ -80,9 +137,13 @@ def _is_chained_expect(toks: list[Tok], i: int, s: int, e: int, m: dict[int, int
             if meth in _SUPERTEST_VERBS: saw_verb = True
             elif meth not in _SUPERTEST_CHAIN_METHODS: return False
             if op - 3 >= s and toks[op - 3].val == ")" and op - 3 in rm and rm[op - 3] >= s: cur = op - 1; continue
-            if meth == "agent" and op - 3 >= s and toks[op - 3].kind == "id" and _is_bare(toks, op - 3) and not (op - 4 >= s and toks[op - 4].val == "new"): return saw_verb and toks[op - 3].val in st_roots
+            if meth == "agent" and op - 3 >= s and toks[op - 3].kind == "id" and _is_bare(toks, op - 3) and not (op - 4 >= s and toks[op - 4].val == "new"):
+                nm = toks[op - 3].val
+                return saw_verb and nm in st_roots and not _is_st_shadowed(toks, op - 3, m, rm, is_ts, nm, st_roots[nm])
             return False
-        if op >= s + 1 and toks[op - 1].kind == "id" and _is_bare(toks, op - 1) and not (op - 2 >= s and toks[op - 2].val == "new"): return saw_verb and toks[op - 1].val in st_roots
+        if op >= s + 1 and toks[op - 1].kind == "id" and _is_bare(toks, op - 1) and not (op - 2 >= s and toks[op - 2].val == "new"):
+            nm = toks[op - 1].val
+            return saw_verb and nm in st_roots and not _is_st_shadowed(toks, op - 1, m, rm, is_ts, nm, st_roots[nm])
         return False
     return False
 def _step(toks: list[Tok], k: int, m: dict[int, int], is_ts: bool) -> int: return m[k] + 1 if k in m else (g if is_ts and toks[k].val == "<" and (g := skip_generic(toks, k)) > k else k + 1)
@@ -228,7 +289,7 @@ def _recv_at(toks: list[Tok], r: int, s: int, rm: dict[int, int], is_ts: bool, s
         while p >= s and gd > 0: gd += (len(toks[p].val) if toks[p].kind == "op" and toks[p].val in (">", ">>", ">>>") else (-1 if toks[p].kind == "op" and toks[p].val == "<" else 0)); p -= 1
     if p > s and toks[p].kind == "id" and toks[p - 1].kind == "id" and toks[p - 1].val == "new": return [(cl, False, cl)] if (cl := _lookup(sc, toks[p].val, "c")) else []
     return [] if toks[r].kind != "id" or not _is_bare(toks, r) else (([(tc, sc["st"], tc)] if tc else []) if (nm := toks[r].val) == "this" else (([(par, sc["st"], tc)] if sc["o"] and sc["o"]["par"] and (par := _lookup(sc["o"]["s"], sc["o"]["par"], "c")) else []) if nm == "super" else ([(cl, False, cl) for cl in vs.values()] if (vs := _lookup(sc, nm, "v")) is not None else ([(cl, True, cl)] if (cl := _lookup(sc, nm, "c")) else []))))
-def _analyze_body(toks: list[Tok], start: int, end: int, m: dict[int, int], is_ts: bool, st_roots: frozenset[str] = frozenset()) -> tuple[int, int, list[int]]:
+def _analyze_body(toks: list[Tok], start: int, end: int, m: dict[int, int], is_ts: bool, st_roots: dict[str, int] | None = None) -> tuple[int, int, list[int]]:
     rm, sid = {v: k for k, v in m.items()}, [0]
     def _build(bs: int, be: int, par: dict | None, own: dict | None = None, st: bool = False, ct: bool = False, ar: bool = False, ps: tuple[str, ...] = ()) -> dict:
         sid[0] += 1; sc, i = {"id": sid[0], "bs": bs, "be": be, "p": par, "o": own, "st": st, "ct": ct, "ar": ar, "h": {}, "c": {}, "v": {pn: {} for pn in ps}, "vn": [], "sk": []}, bs
@@ -280,7 +341,7 @@ def _analyze_body(toks: list[Tok], start: int, end: int, m: dict[int, int], is_t
                     if k + 2 < e and toks[k + 2].val == "(" and k + 2 in m and m[k + 2] < e: margs, i, matched = split_args(toks, k + 2, m[k + 2], m, is_ts=is_ts), m[k + 2] + 1, True; mock_n += (is_m := prop in _MOCK_MATCHERS or _is_mock_expr(actual)); (hollow.append(t.line) if (is_h := (not is_m) and _is_hollow_expect(actual, prop, margs, neg)) else None); real_n += (not is_m and not is_h); break
                     k += 2
                 if matched: continue
-            if _is_chained_expect(toks, i, s, e, m, rm, st_roots):
+            if _is_chained_expect(toks, i, s, e, m, rm, st_roots, is_ts):
                 bounds = _arg_bounds(toks, i + 1, m[i + 1], m, is_ts)
                 if not bounds or any(_extract_cb(toks, a, b, m, is_ts) is not None for a, b in bounds): i += 1; continue
                 args, i = split_args(toks, i + 1, m[i + 1], m, is_ts=is_ts), m[i + 1] + 1

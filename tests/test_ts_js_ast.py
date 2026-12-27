@@ -101,12 +101,26 @@ def test_supertest_chained_expect_and_anti_bypass() -> None:
     assert scan_ts_theater("app.e2e-spec.js", cjs_ok) == []
     imp = "import request from 'supertest';\n"
     for tag, src in (
+        ("unrelated_fn_param", imp + "function handler(request, response) {}\nit('ok', () => { request(app).get('/r').expect(200); expect(s).toHaveBeenCalled(); });\n"),
+        ("unrelated_cb_param", imp + "it('ok', () => { app.get('/', (request, response) => response.send('ok')); request(app).get('/').expect(200); expect(s).toHaveBeenCalled(); });\n"),
+        ("sibling_block_const", imp + "it('ok', () => { if (true) { const request = m; } request(app).get('/r').expect(200); expect(s).toHaveBeenCalled(); });\n"),
+        ("sibling_arg_arrow", imp + "it('ok', () => { doBoth((request) => foo(), request(app).get('/r').expect(200)); expect(s).toHaveBeenCalled(); });\n"),
+    ):
+        assert scan_ts_theater("app.e2e-spec.ts", src) == [], tag
+    for tag, src in (
         ("callable_mock", "it('m', () => { m().expect(200); expect(m).toHaveBeenCalled(); });\n"),
         ("callable_mock_verb", "it('mv', () => { m().get('/r').expect(200); expect(m).toHaveBeenCalled(); });\n"),
         ("no_import", "it('ni', () => { request(app).get('/r').expect(200); expect(s).toHaveBeenCalled(); });\n"),
         ("mocked_supertest", imp + "vi.mock('supertest');\nit('ms', () => { request(app).get('/r').expect(200); expect(s).toHaveBeenCalled(); });\n"),
         ("const_shadow", imp + "it('cs', () => { const request = m; request(app).get('/r').expect(200); expect(s).toHaveBeenCalled(); });\n"),
         ("param_shadow", imp + "it('ps', (request) => { request(app).get('/r').expect(200); expect(s).toHaveBeenCalled(); });\n"),
+        ("concise_param", imp + "it('cp', (request) => (request(app).get('/r').expect(200), expect(s).toHaveBeenCalled()));\n"),
+        ("typed_concise", imp + "it('tc', (request: Req): void => (request(app).get('/r').expect(200), expect(s).toHaveBeenCalled()));\n"),
+        ("suite_param", imp + "describe('s', (request) => { it('t', () => { request(app).get('/r').expect(200); expect(s).toHaveBeenCalled(); }); });\n"),
+        ("suite_const", imp + "describe('s', () => { const request = m; it('t', () => { request(app).get('/r').expect(200); expect(s).toHaveBeenCalled(); }); });\n"),
+        ("encl_if_const", imp + "it('ic', () => { if (true) { const request = m; request(app).get('/r').expect(200); expect(s).toHaveBeenCalled(); } });\n"),
+        ("var_hoist", imp + "it('vh', () => { if (true) { var request = m; } request(app).get('/r').expect(200); expect(s).toHaveBeenCalled(); });\n"),
+        ("reassigned_let", "let request = require('supertest');\nbeforeEach(() => { request = m; });\nit('rl', () => { request(app).get('/r').expect(200); expect(s).toHaveBeenCalled(); });\n"),
         ("no_verb", imp + "it('nv', () => { request(app).expect(200); expect(s).toHaveBeenCalled(); });\n"),
         ("unknown_meth", imp + "it('um', () => { request(app).get('/r').custom().expect(200); expect(s).toHaveBeenCalled(); });\n"),
         ("bare_prop", imp + "it('m', () => { mock.expect(200); expect(s).toHaveBeenCalled(); });\n"),

@@ -510,9 +510,13 @@ def test_supertest_chained_expect_tampering() -> None:
     assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("a.e2e-spec.ts", old, dropped))
     assert any(f.rule_id == RuleId.ASSERTION_WEAKENED and f.severity == Severity.ERROR for f in scan_ts_tampering("a.e2e-spec.ts", old, hollow))
     base_val = imp + "it('r', () => { expect(compute()).toBe(200); });\n"
+    hdl_old = imp + "function handler(request, response) {}\nit('r', () => { expect(compute()).toBe(200); });\n"
+    hdl_new = imp + "function handler(request, response) {}\nit('r', () => { request(app).get('/r').expect(200); });\n"
+    assert not any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("a.e2e-spec.ts", hdl_old, hdl_new))
     for tag, bad in (
         ("callable_mock", imp + "it('r', () => { m().expect(200); });\n"),
         ("callable_mock_verb", imp + "it('r', () => { m().get('/r').expect(200); });\n"),
         ("mocked_supertest", imp + "vi.mock('supertest');\nit('r', () => { request(app).get('/r').expect(200); });\n"),
+        ("var_hoist", imp + "it('r', () => { if (true) { var request = m; } request(app).get('/r').expect(200); });\n"),
     ):
         assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("a.e2e-spec.ts", base_val, bad)), tag
