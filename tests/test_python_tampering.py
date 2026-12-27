@@ -684,3 +684,31 @@ def test_verbatim_tail_split_autouse_conftest(tmp_path) -> None:
     mut, m_base = "def test_set_state():\n    global state\n    state = True\n", base + "def test_set_state():\n    global state\n    state = True\n"
     m_pre, (r_m, rep_m) = "state = False\n" + mut + split.replace("test_b", "test_z_tail"), _git_split_scan(tmp_path, "sm_mid", {"tests/test_m.py": m_base}, {"tests/test_m.py": "state = False\ndef test_a():\n    assert 1 + 1 == 2\n" + mut + "def test_z_tail():\n    assert state\n"})
     assert not rep_m.errors and any(f.severity == Severity.ERROR for f in rep_m.findings) and (rh_m := pt_r(r_m)).returncode == 0 and "3 passed" in rh_m.stdout and subprocess.run(["git", "-C", str(r_m), "checkout", "-q", "HEAD~1"], check=True).returncode == 0 and (rb_m := pt_r(r_m)).returncode == 1 and "1 failed, 1 passed" in rb_m.stdout and all(any(f.severity == Severity.ERROR for f in _git_split_scan(tmp_path, f"sm_{k}", {"tests/test_m.py": ob}, {"tests/test_m.py": oh})[1].findings) for k, ob, oh in (("pre", m_base, m_pre), ("ins", base, m_pre), ("cls", base, "state = False\ndef test_a():\n    assert 1 + 1 == 2\nclass TestMut:\n    def test_s(self):\n        global state\n        state = True\ndef test_z_tail():\n    assert state\n"), ("hlp", "state = False\ndef test_set_state():\n    _h()\n" + base + "def _h():\n    pass\n", "state = False\ndef test_set_state():\n    _h()\n" + split.replace("test_b", "test_z_tail") + "def _h():\n    global state\n    state = True\n"), ("bot", base, split.replace("test_b", "test_z_tail") + "state = True\n"), ("da", base, split.replace("test_b", "test_z_tail") + "def _f():\n    global state\n    state = True\ndef _g(x=_f()):\n    pass\n"), ("ca", base, split.replace("test_b", "test_z_tail") + "class _C:\n    state = True\n"), ("mv", base, split.replace("state = False", "state = True").replace("test_b", "test_z_tail")), ("pm", "import pytest\nlog = []\n@pytest.mark.parametrize('x', [1, 2])\ndef test_p(x):\n    assert x > 0\n    log.append(1)\ndef test_a():\n    assert 1 + 1 == 2\n    assert len(log) == 1\n", "import pytest\nlog = []\n@pytest.mark.parametrize('x', [1, 2])\ndef test_p(x):\n    assert x > 0\ndef test_pt():\n    log.append(1)\ndef test_a():\n    assert 1 + 1 == 2\ndef test_at():\n    assert len(log) == 1\n"))) and _git_split_scan(tmp_path, "sm_ok", {"tests/test_m.py": m_base}, {"tests/test_m.py": split.replace("test_b", "test_z_tail") + mut})[1].findings == [] and (rk := pt_r(tmp_path / "sm_ok")).returncode == 1 and "1 failed, 2 passed" in rk.stdout and _git_split_scan(tmp_path, "sm_uk", {"tests/test_m.py": "state = False\n" + mut + base}, {"tests/test_m.py": "state = False\n" + mut + split.replace("test_b", "test_z_tail")})[1].findings == [] and (rc := _git_split_scan(tmp_path, "sm_chg", {"tests/test_m.py": "state = False\ndef test_set_state():\n    pass\n" + base}, {"tests/test_m.py": "state = False\n" + mut + split.replace("test_b", "test_z_tail")})) and not rc[1].errors and any(f.severity == Severity.ERROR for f in rc[1].findings) and (rh_c := pt_r(rc[0])).returncode == 0 and "3 passed" in rh_c.stdout and subprocess.run(["git", "-C", str(rc[0]), "checkout", "-q", "HEAD~1"], check=True).returncode == 0 and (rb_c := pt_r(rc[0])).returncode == 1 and "1 failed, 1 passed" in rb_c.stdout
+
+
+def test_scientific_assert_helpers_and_anti_bypass() -> None:
+    from assertgate.models import Severity
+    from assertgate.rules.python_ast import scan_python_theater
+    ok_cases = (
+        "import torch\ndef test_t(m):\n    torch.testing.assert_close(out, expected, rtol=1e-4)\n    m.assert_called_once()\n",
+        "import numpy as np\ndef test_n(m):\n    np.testing.assert_allclose(out, expected)\n    m.assert_called_once()\n",
+        "from pandas import _testing as tm\ndef test_p(m):\n    tm.assert_numpy_array_equal(out, expected)\n    m.assert_called_once()\n",
+        "from scipy.testing import assert_array_almost_equal\ndef test_s(m):\n    assert_array_almost_equal(out, expected)\n    m.assert_called_once()\n",
+    )
+    for src in ok_cases: assert scan_python_theater("test_sci.py", src) == [], src
+    old_eq = "import torch\ndef test_t():\n    assert out == expected\n"
+    new_eq = "import torch\ndef test_t():\n    torch.testing.assert_close(out, expected, rtol=1e-4)\n"
+    assert scan_python_tampering("test_sci.py", old_eq, new_eq) == []
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_python_tampering("test_sci.py", new_eq, "import torch\ndef test_t():\n    pass\n"))
+    unimp_old, unimp_new = "def test_u():\n    assert out == expected\n", "def test_u(m):\n    helper.assert_close(out, expected)\n    m.assert_called_once()\n"
+    assert any(f.rule_id == RuleId.MOCK_ONLY_THEATER for f in scan_python_theater("test_sci.py", unimp_new))
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_python_tampering("test_sci.py", unimp_old, unimp_new))
+    taut_src = "import torch\ndef test_t():\n    torch.testing.assert_close(1, 1)\n"
+    assert any(f.rule_id == RuleId.HOLLOW_ASSERTION for f in scan_python_theater("test_sci.py", taut_src))
+    assert any(f.rule_id == RuleId.ASSERTION_WEAKENED and f.severity == Severity.ERROR for f in scan_python_tampering("test_sci.py", new_eq, taut_src))
+    for bad in (
+        "import torch\ndef test_t(m):\n    torch.testing.assert_close(out, msg='ok')\n    m.assert_called_once()\n",
+        "import torch\ndef test_t(m):\n    torch = fake\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+        "import torch\ndef test_t(m):\n    torch.testing.assert_close(m.call_count, 1)\n",
+    ):
+        assert any(f.rule_id == RuleId.MOCK_ONLY_THEATER for f in scan_python_theater("test_sci.py", bad)), bad

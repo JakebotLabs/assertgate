@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import Counter
 import math
 from assertgate.models import Finding, RuleId, Severity
-from assertgate.rules.ts_js_ast import _ASSERT_EQ, _ASSERT_IDS, _CALL_MODS, _DECL_PREV, _EQ_MATCHERS, _H_TYPE, _MOCK_MATCHERS, _SINON_CALLS, _SUITE_MODS, _SUITE_ROOTS, _TEST_MODS, _TEST_ROOTS, _arg_bounds, _assert_globals_mutated, _collect_outer_helpers, _eval_helper_asserts, _extract_cb, _file_mutated_names, _is_allowed, _is_bare, _is_hollow_eq, _is_hollow_expect, _is_truthy, _lit_val, _non_suite_end, _parse_num, _skip_tpl, _step, _unwrap
+from assertgate.rules.ts_js_ast import _ASSERT_EQ, _ASSERT_IDS, _CALL_MODS, _DECL_PREV, _EQ_MATCHERS, _H_TYPE, _MOCK_MATCHERS, _SINON_CALLS, _SUITE_MODS, _SUITE_ROOTS, _TEST_MODS, _TEST_ROOTS, _arg_bounds, _assert_globals_mutated, _collect_outer_helpers, _eval_helper_asserts, _extract_cb, _file_mutated_names, _is_allowed, _is_bare, _is_chained_expect, _is_hollow_eq, _is_hollow_expect, _is_mock_expr, _is_truthy, _lit_val, _non_suite_end, _parse_num, _skip_tpl, _step, _unwrap
 from assertgate.rules.ts_js_lexer import Tok, is_ts_path, match_delims, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str
 _SKIP_TEST_A, _SKIP_SUITE_A, _SKIP_MODS, _OPT_KEYS = frozenset({"xit", "xtest", "fit", "ftest"}), frozenset({"xdescribe", "xsuite", "fdescribe", "fsuite"}), frozenset({"skip", "only", "fixme", "todo"}), frozenset({"skip", "only", "todo"})
 _STRONG_M = frozenset({"toBe", "toEqual", "toStrictEqual", "toMatchObject", "toHaveLength", "toHaveProperty", "toHaveText", "toHaveValue", "toBeNull", "toBeUndefined", "toBeNaN", "toBeEmpty", "toMatchSnapshot", "toMatchInlineSnapshot"})
@@ -575,6 +575,17 @@ def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: b
                     break
                 k += 2
             if matched: continue
+        if _is_chained_expect(toks, i, be, m):
+            bounds = _arg_bounds(toks, i + 1, m[i + 1], m, is_ts)
+            if not bounds or any(_extract_cb(toks, a, b, m, is_ts) is not None for a, b in bounds): i += 1; continue
+            ci, args, i = i, split_args(toks, i + 1, m[i + 1], m, is_ts=is_ts), m[i + 1] + 1
+            if only_set is not None and ci not in only_set: continue
+            eff_m = [_eff(a) for a in args]; ta = eff_m if only_set is not None else args
+            is_h = len(ta) == 1 and _lit_val(ta[0]) == ("bool", True)
+            asserts += 1; taut += int(is_h)
+            if not is_h and not any(_is_mock_expr(a) for a in args):
+                sig = ("expect", tuple(_tok_sig(a) for a in eff_m)); add_s(sig, t.line); non_obj[sig] += 1
+            continue
         if t.kind == "id" and t.val == "assert" and (_is_bare(toks, i) or (i >= 2 and toks[i - 1].val == "." and toks[i - 2].val in ("t", "ctx", "context"))):
             if i + 1 < be and toks[i + 1].val == "(" and i + 1 in m and m[i + 1] < be:
                 ci, args, i = i, split_args(toks, i + 1, m[i + 1], m, is_ts=is_ts), m[i + 1] + 1; (None if only_set is not None and ci not in only_set else (ea0 := _eff(args[0]), asserts := asserts + 1, taut := taut + int(bool((lv := _lit_val(ea0 if only_set is not None else args[0])) and _is_truthy(lv))), weak.update(_expr_ops(ea0))) if args else None); continue

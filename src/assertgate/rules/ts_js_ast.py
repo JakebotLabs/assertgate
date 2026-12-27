@@ -14,6 +14,17 @@ _CONT_OPS, _CLS_MODS = frozenset({".", "?.", ",", "(", "[", "{", "=>", "+", "-",
 _ASSERT_IDS, _EARLY_EXIT_IDS, _CTRL_KW, _STOP_AFTER_CALL = frozenset({"expect", "assert", "sinon"}), frozenset({"return", "yield"}), frozenset({"if", "for", "while", "do", "switch", "try", "catch", "finally", "with"}), frozenset({"&&", "||", "??", "?", ":", ",", ".", "?.", "["})
 _SKIP_PROP_CALLS, _MUT_PROP_CALLS, _ASSIGN_OPS, _RET_TYPE_KW, _H_TYPE = frozenset({"skip", "fixme", "todo"}), frozenset({"defineProperty", "defineProperties", "setPrototypeOf", "set"}), frozenset({"=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??=", "&=", "|=", "^=", "<<=", ">>=", ">>>="}), frozenset({"extends", "is", "asserts", "infer", "keyof", "typeof", "readonly", "unique", "new", "abstract"}), dict[str, tuple[int, int, bool, int, tuple[str, ...], dict, tuple] | None]
 def _is_bare(toks: list[Tok], i: int) -> bool: return i == 0 or toks[i - 1].kind not in ("punc", "op") or toks[i - 1].val not in (".", "?.")
+def _is_chained_expect(toks: list[Tok], i: int, e: int, m: dict[int, int]) -> bool:
+    if i < 2 or toks[i].kind != "id" or toks[i].val != "expect": return False
+    if toks[i - 1].val != "." or toks[i - 2].val != ")": return False
+    if i + 1 >= e or toks[i + 1].val != "(" or i + 1 not in m or m[i + 1] >= e: return False
+    k = m[i + 1] + 1
+    while k + 1 < e and toks[k].val == "." and toks[k + 1].kind == "id":
+        prop = toks[k + 1].val
+        if prop in ("not", "resolves", "rejects"): k += 2; continue
+        if prop in _MOCK_MATCHERS and k + 2 < e and toks[k + 2].val == "(": return False
+        break
+    return True
 def _step(toks: list[Tok], k: int, m: dict[int, int], is_ts: bool) -> int: return m[k] + 1 if k in m else (g if is_ts and toks[k].val == "<" and (g := skip_generic(toks, k)) > k else k + 1)
 def _unwrap(toks: list[Tok]) -> list[Tok]:
     while len(toks) >= 2 and toks[0].val == "(" and toks[-1].val == ")":
@@ -209,6 +220,15 @@ def _analyze_body(toks: list[Tok], start: int, end: int, m: dict[int, int], is_t
                     if k + 2 < e and toks[k + 2].val == "(" and k + 2 in m and m[k + 2] < e: margs, i, matched = split_args(toks, k + 2, m[k + 2], m, is_ts=is_ts), m[k + 2] + 1, True; mock_n += (is_m := prop in _MOCK_MATCHERS or _is_mock_expr(actual)); (hollow.append(t.line) if (is_h := (not is_m) and _is_hollow_expect(actual, prop, margs, neg)) else None); real_n += (not is_m and not is_h); break
                     k += 2
                 if matched: continue
+            if _is_chained_expect(toks, i, e, m):
+                bounds = _arg_bounds(toks, i + 1, m[i + 1], m, is_ts)
+                if not bounds or any(_extract_cb(toks, a, b, m, is_ts) is not None for a, b in bounds): i += 1; continue
+                args, i = split_args(toks, i + 1, m[i + 1], m, is_ts=is_ts), m[i + 1] + 1
+                is_m = any(_is_mock_expr(a) for a in args)
+                is_h = (not is_m) and len(args) == 1 and _lit_val(args[0]) == ("bool", True)
+                mock_n += is_m; real_n += (not is_m and not is_h)
+                if is_h: hollow.append(t.line)
+                continue
             if t.kind == "id" and t.val == "assert" and (_is_bare(toks, i) or (i >= 2 and toks[i - 1].val == "." and toks[i - 2].val in ("t", "ctx"))) and i + 1 < e and toks[i + 1].val == "(" and i + 1 in m and m[i + 1] < e: args, i = split_args(toks, i + 1, m[i + 1], m, is_ts=is_ts), m[i + 1] + 1; mock_n += bool(args and _is_mock_expr(args[0])); real_n += bool(args and not _is_mock_expr(args[0]) and not ((la := _lit_val(args[0])) and _is_truthy(la))); (hollow.append(t.line) if args and not _is_mock_expr(args[0]) and (la := _lit_val(args[0])) and _is_truthy(la) else None); continue
             if t.kind == "id" and t.val == "assert" and (_is_bare(toks, i) or (i >= 2 and toks[i - 1].val == "." and toks[i - 2].val in ("t", "ctx"))) and i + 3 < e and toks[i + 1].val == "." and toks[i + 2].kind == "id" and toks[i + 3].val == "(" and i + 3 in m and m[i + 3] < e: meth, args, i = toks[i + 2].val, split_args(toks, i + 3, m[i + 3], m, is_ts=is_ts), m[i + 3] + 1; is_m = any(_is_mock_expr(a) for a in args[:2]); is_h = (not is_m) and ((meth == "ok" and bool(args) and bool(la := _lit_val(args[0])) and _is_truthy(la)) or (meth in _ASSERT_EQ and len(args) >= 2 and _is_hollow_eq(args[0], args[1]))); mock_n += is_m; real_n += (not is_m and not is_h); (hollow.append(t.line) if is_h else None); continue
             if t.kind == "id" and t.val == "sinon" and _is_bare(toks, i) and i + 4 < e and toks[i + 1].val == "." and toks[i + 2].val == "assert" and toks[i + 3].val == "." and toks[i + 4].val in _SINON_CALLS: mock_n += 1; i += 5; continue

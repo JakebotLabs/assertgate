@@ -27,7 +27,10 @@ _SARIF_LEVEL = {Severity.INFO: "note", Severity.WARNING: "warning", Severity.ERR
 _CHECK_CMD = {Severity.INFO: "notice", Severity.WARNING: "warning", Severity.ERROR: "error"}
 _BAD_REF_RE = re.compile(r"[\s:\x00-\x1f\x7f]")
 _TEST_DIRS = frozenset({"__tests__", "tests", "test"})
-_EXCLUDED_SRC_DIRS = frozenset({"__mocks__", "__fixtures__", "fixtures", "benchmarks"})
+_FIXTURE_DIRS = frozenset({"__fixtures__", "fixtures"})
+_TEST_HELPER_SUBDIRS = frozenset({"utils", "helpers", "support"})
+_EXCLUDED_SRC_DIRS = frozenset({"__mocks__", "__fixtures__", "fixtures", "benchmarks", "evals", "codemods", "upgrade-instructions"})
+_EXCLUDED_SRC_FILE_RE = re.compile(r"^(?:(?:vite|vitest|jest|webpack|rollup|next|nuxt|astro|playwright|tsup|esbuild|babel)\.config\.[cm]?[jt]s|(?:vitest|jest)\.[^/]*setup\.[cm]?[jt]s|setuptests\.[cm]?[jt]sx?|test[-_]setup\.[cm]?[jt]sx?)$", re.I)
 _DTS_EXT_RE = re.compile(r"\.d\.[cm]?ts$", re.I)
 _GENERATED_FILE_RE = re.compile(r"(?:\.generated\.[^/]+|\.pb\.(?:ts|py)|_pb2\.py|\.g\.py)$", re.I)
 _TEST_BAD_RULES = frozenset({RuleId.MOCK_ONLY_THEATER, RuleId.HOLLOW_ASSERTION, RuleId.DESTRUCTIVE_UNSHIMMED, RuleId.SKIP_ADDED})
@@ -82,12 +85,17 @@ def _is_py_file(path: str) -> bool: return path.lower().endswith((".py", ".pyi")
 def _is_ts_file(path: str) -> bool: return bool(_SRC_EXT_RE.search(path.lower())) and not _DTS_EXT_RE.search(path.lower())
 def _is_test_file(path: str) -> bool:
     parts = path.lower().split("/")
-    base = parts[-1]
+    dirs, base = parts[:-1], parts[-1]
+    if set(dirs) & _FIXTURE_DIRS: return False
     if _is_py_file(path): return base.startswith("test_") or base.endswith(("_test.py", "_test.pyi")) or base == "tests.py"
-    return _is_ts_file(path) and (bool(_TEST_EXT_RE.search(base)) or "__tests__" in parts[:-1])
+    if not _is_ts_file(path): return False
+    if _TEST_EXT_RE.search(base): return True
+    if "__tests__" not in dirs: return False
+    idx = len(dirs) - 1 - dirs[::-1].index("__tests__")
+    return not bool(set(dirs[idx + 1 :]) & _TEST_HELPER_SUBDIRS)
 def _is_src_excluded(path: str) -> bool:
     parts = path.lower().split("/")
-    return parts[-1] == "conftest.py" or bool(set(parts[:-1]) & (_TEST_DIRS | _EXCLUDED_SRC_DIRS))
+    return parts[-1] == "conftest.py" or bool(_EXCLUDED_SRC_FILE_RE.search(parts[-1])) or bool(set(parts[:-1]) & (_TEST_DIRS | _EXCLUDED_SRC_DIRS))
 def _is_generated_file(path: str) -> bool:
     return bool(_GENERATED_FILE_RE.search(posixpath.basename(path)))
 def _needs_source(df: DiffFile, policy: CloudPolicyBundle | None) -> bool:

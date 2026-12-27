@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast, copy, operator
 from collections import Counter
 from assertgate.models import Finding, RuleId, Severity
-from assertgate.rules.python_ast import _PURE_TAUTOLOGY, _RAISES_SUFFIXES, _chain, _fn_allows, _parse, _scan_allows
+from assertgate.rules.python_ast import _PURE_TAUTOLOGY, _RAISES_SUFFIXES, _chain, _fn_allows, _is_std_assert_res, _parse, _scan_allows, _std_assert_operands
 
 _SKIP_DECORATORS = frozenset({"pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail", "unittest.skip", "unittest.skipIf", "unittest.skipUnless", "unittest.expectedFailure"})
 _COND_SKIP_DECORATORS = frozenset({"pytest.mark.skipif", "unittest.skipIf", "unittest.skipUnless"})
@@ -1132,6 +1132,14 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                                 pair = (_subst_expr(a0, env), _subst_expr(a1, env)); full_eq.append(pair)  # type: ignore[arg-type]
                                 if leaf in {"assertEqual", "assertEquals"}: eq_pairs.setdefault(sig, []).append(pair)  # type: ignore[arg-type]
                     elif leaf in _WEAK_UNITTEST: [weak.update(o for a in (*call.args[:2], *(k.value for k in call.keywords if k.arg and k.arg not in {"msg", "places", "delta"})) for o in _expr_ops(a, env)) for env in _row_envs(call, cur_env, param_envs)]
+                elif _is_std_assert_res(res):
+                    vals = _std_assert_operands(call)
+                    if len(vals) >= 2:
+                        rm = rmult(call, taint); asserts += 1; eff_checks += rm; eff_strong += rm
+                        a0, a1 = vals[0], vals[1]; taut += int(_cmp_taut(ast.Eq(), a0, a1))
+                        for env in _row_envs(call, cur_env, param_envs):
+                            sig = _pair_sig("eq", a0, a1, env); add_s(sig, s.lineno)
+                            pair = (_subst_expr(a0, env), _subst_expr(a1, env)); full_eq.append(pair); eq_pairs.setdefault(sig, []).append(pair)  # type: ignore[arg-type]
                 elif isinstance(call.func, ast.Attribute) and call.func.attr in _MUT_PY_METHODS and _loads_tainted(call, taint) and (rn := _root_name(call.func.value)) is not None: taint.add(rn)
                 if top_level: _blank_local(_namedexpr_binds(s), aliases, fns)
             elif isinstance(s, (ast.Assign, ast.AnnAssign)):
