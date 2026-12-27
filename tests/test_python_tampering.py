@@ -713,11 +713,25 @@ def test_scientific_assert_helpers_and_anti_bypass() -> None:
         "import torch\ndef test_t(m):\n    if True: torch.testing = fake\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
         "import torch\ndef test_t(m):\n    if True: import fake as torch\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
         "import torch\nif True: torch = fake\ndef test_t(m):\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+        "def test_t(m):\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+        "def test_t(m):\n    numpy.testing.assert_allclose(out, expected)\n    m.assert_called_once()\n",
+        "import torch\ndef test_t(m):\n    torch.testing.assert_close = fake\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+        "import torch\ndef test_t(m):\n    setattr(torch.testing, 'assert_close', fake)\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+        "if TYPE_CHECKING:\n    import torch\ndef test_t(m):\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+        "if False:\n    import torch\ndef test_t(m):\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
     ):
         assert any(f.rule_id == RuleId.MOCK_ONLY_THEATER for f in scan_python_theater("test_sci.py", bad)), bad
-        if "assert_close(out, expected)" in bad:
+        if "assert_close(out, expected)" in bad or "assert_allclose(out, expected)" in bad:
             assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_python_tampering("test_sci.py", old_eq, bad)), bad
-    assert scan_python_theater("test_sci.py", "import torch\ndef test_other():\n    torch = fake\ndef test_t(m):\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n") == []
+    for ok in (
+        "import torch\ndef test_other():\n    torch = fake\ndef test_t(m):\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+        "import torch\ndef test_t(m):\n    torch.backends.cudnn.deterministic = True\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+        "import torch\ndef test_t(m):\n    setattr(torch.backends.cudnn, 'deterministic', True)\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+        "if is_torch_available():\n    import torch\ndef test_t(m):\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+    ):
+        assert scan_python_theater("test_sci.py", ok) == [], ok
+    assert scan_python_tampering("test_sci.py", old_eq, "import torch\ndef test_t():\n    torch.backends.cudnn.deterministic = True\n    torch.testing.assert_close(out, expected)\n") == []
+    assert scan_python_tampering("test_sci.py", old_eq, "if is_torch_available():\n    import torch\ndef test_t():\n    torch.testing.assert_close(out, expected)\n") == []
 def test_large_test_file_scans_in_linear_time() -> None:
     import time
     helpers = "\n".join(f"def helper_{i}(v):\n    return v + {i}\n" for i in range(10))
