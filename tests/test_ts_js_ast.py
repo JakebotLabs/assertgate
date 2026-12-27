@@ -82,22 +82,41 @@ def test_outer_helpers_and_anti_bypass() -> None:
     assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.js", "function h() { return expect(p).resolves.toBe(1); }\nit('t', async () => { const pending = h() as Promise<void>; await pending; expect(m).toHaveBeenCalled(); });\n"))
 
 def test_supertest_chained_expect_and_anti_bypass() -> None:
-    ok = (
+    esm_ok = (
+        "import request from 'supertest';\n"
         "it('returns report', async () => {\n"
         "  const spy = vi.fn();\n"
         "  await request(app.getHttpServer()).get('/r').expect('X-Report', 'yes').expect(200, 'report');\n"
         "  expect(spy).toHaveBeenCalled();\n"
         "});\n"
     )
-    assert scan_ts_theater("app.e2e-spec.ts", ok) == []
-    # Anti-bypass: non-chained mock.expect(200), hollow .expect(true), empty .expect(), mock arg, and matcher tail.
-    assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", "it('m', () => { mock.expect(200); expect(s).toHaveBeenCalled(); });\n"))
-    tr = scan_ts_theater("a.test.ts", "it('t', () => { req().get('/').expect(true); expect(s).toHaveBeenCalled(); });\n")
+    cjs_ok = (
+        "const request = require('supertest');\n"
+        "it('agent posts', async () => {\n"
+        "  await request.agent(app).post('/r').send({a: 1}).expect(201);\n"
+        "  expect(spy).toHaveBeenCalled();\n"
+        "});\n"
+    )
+    assert scan_ts_theater("app.e2e-spec.ts", esm_ok) == []
+    assert scan_ts_theater("app.e2e-spec.js", cjs_ok) == []
+    imp = "import request from 'supertest';\n"
+    for tag, src in (
+        ("callable_mock", "it('m', () => { m().expect(200); expect(m).toHaveBeenCalled(); });\n"),
+        ("callable_mock_verb", "it('mv', () => { m().get('/r').expect(200); expect(m).toHaveBeenCalled(); });\n"),
+        ("no_import", "it('ni', () => { request(app).get('/r').expect(200); expect(s).toHaveBeenCalled(); });\n"),
+        ("mocked_supertest", imp + "vi.mock('supertest');\nit('ms', () => { request(app).get('/r').expect(200); expect(s).toHaveBeenCalled(); });\n"),
+        ("const_shadow", imp + "it('cs', () => { const request = m; request(app).get('/r').expect(200); expect(s).toHaveBeenCalled(); });\n"),
+        ("param_shadow", imp + "it('ps', (request) => { request(app).get('/r').expect(200); expect(s).toHaveBeenCalled(); });\n"),
+        ("no_verb", imp + "it('nv', () => { request(app).expect(200); expect(s).toHaveBeenCalled(); });\n"),
+        ("unknown_meth", imp + "it('um', () => { request(app).get('/r').custom().expect(200); expect(s).toHaveBeenCalled(); });\n"),
+        ("bare_prop", imp + "it('m', () => { mock.expect(200); expect(s).toHaveBeenCalled(); });\n"),
+        ("empty", imp + "it('e', () => { request(app).get('/').expect(); expect(s).toHaveBeenCalled(); });\n"),
+        ("mock_arg", imp + "it('mk', () => { request(app).get('/').expect(s.mock.calls[0]); expect(s).toHaveBeenCalled(); });\n"),
+        ("matcher_tail", imp + "it('mt', () => { request(app).get('/').expect(200).toHaveBeenCalled(); expect(s).toHaveBeenCalled(); });\n"),
+        ("empty_cb", imp + "it('cbe', () => { request(app).get('/').expect(() => {}); expect(s).toHaveBeenCalled(); });\n"),
+    ):
+        assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", src)), tag
+    tr = scan_ts_theater("a.test.ts", imp + "it('t', () => { request(app).get('/').expect(true); expect(s).toHaveBeenCalled(); });\n")
     assert {RuleId.MOCK_ONLY_THEATER, RuleId.HOLLOW_ASSERTION} <= _rules(tr)
-    assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", "it('e', () => { req().get('/').expect(); expect(s).toHaveBeenCalled(); });\n"))
-    assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", "it('mk', () => { req().get('/').expect(s.mock.calls[0]); expect(s).toHaveBeenCalled(); });\n"))
-    assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", "it('mt', () => { req().get('/').expect(200).toHaveBeenCalled(); expect(s).toHaveBeenCalled(); });\n"))
-    cb_bad = scan_ts_theater("a.test.ts", "it('cb', () => { req().get('/').expect((res) => { expect(true).toBe(true); }); expect(s).toHaveBeenCalled(); });\n")
+    cb_bad = scan_ts_theater("a.test.ts", imp + "it('cb', () => { request(app).get('/').expect((res) => { expect(true).toBe(true); }); expect(s).toHaveBeenCalled(); });\n")
     assert {RuleId.MOCK_ONLY_THEATER, RuleId.HOLLOW_ASSERTION} <= _rules(cb_bad)
-    cb_empty = scan_ts_theater("a.test.ts", "it('cbe', () => { req().get('/').expect(() => {}); expect(s).toHaveBeenCalled(); });\n")
-    assert RuleId.MOCK_ONLY_THEATER in _rules(cb_empty)
