@@ -577,3 +577,27 @@ def test_diff_aware_py_site_spans_keep_modifications_and_bypasses(tmp_path: Path
     ind_old = "def test_i(flag):\n    assert True\n    assert compute(1) == 2\n"
     ind_new = "def test_i(flag):\n    if flag:\n        assert True\n    assert compute(1) == 2\n"
     assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ind_hol", ind_old, ind_new).findings}
+
+def test_non_src_path_and_fixture_exclusions_with_anti_bypass(tmp_path: Path) -> None:
+    from assertgate.cli import _is_src_excluded, _is_test_file
+    for p in ("frontend/app/vite.config.ts", "pkg/vitest.config.mts", "pkg/jest.config.js", "extensions/cli/vitest.global-dir-setup.ts", "pkg/jest.setup.ts", "pkg/setupTests.tsx", "pkg/test-setup.ts", ".agents/evals/lib/grade.ts", "tools/codemods/migrate.ts", "upgrade-instructions/v6.ts"):
+        assert _is_src_excluded(p), p
+    for p in ("test/coverage-test/fixtures/basic.test.ts", "test/browser/fixtures/mocking/mocked-assets.test.ts", "pkg/__fixtures__/sample.test.ts", "packages/react-router-dev/__tests__/utils/typegen-lock-worker.mjs", "pkg/__tests__/helpers/builder.ts", "pkg/__tests__/support/env.ts"):
+        assert not _is_test_file(p), p
+    for p in ("src/app.ts", "src/utils/config.ts", "packages/app/server.py"):
+        assert not _is_src_excluded(p), p
+    for p in ("tests/test_app.py", "tests/fixtures/test_result.py", "tests/__fixtures__/test_result.py", "packages/dev/__tests__/app.test.ts", "packages/dev/__tests__/app.ts", "packages/dev/__tests__/utils/app.test.ts"):
+        assert _is_test_file(p), p
+    # Anti-bypass: moving a real test into tests/fixtures/ still flags assertion_deleted.
+    repo = tmp_path / "mv_fix"; repo.mkdir()
+    _git(repo, "init"); _git(repo, "config", "user.email", "t@e.com"); _git(repo, "config", "user.name", "T")
+    (repo / "tests/fixtures").mkdir(parents=True)
+    (repo / "tests/app.test.ts").write_text("test('ok', () => {\n  expect(compute(1)).toBe(2);\n});\n", "utf-8")
+    (repo / "tests/fixtures/test_result.py").write_text("def test_r():\n    assert compute(1) == 2\n", "utf-8")
+    _git(repo, "add", "."); _git(repo, "commit", "-m", "base"); base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "mv", "tests/app.test.ts", "tests/fixtures/app.test.ts")
+    (repo / "tests/fixtures/test_result.py").write_text("def test_r(m):\n    m.assert_called_once()\n", "utf-8")
+    _git(repo, "add", "."); _git(repo, "commit", "-m", "hide")
+    head = _git(repo, "rev-parse", "HEAD")
+    rep = run_scan(_git(repo, "diff", base, head), base_ref=base, head_ref=head, repo_dir=repo)
+    assert rep.errors == [] and {RuleId.ASSERTION_DELETED, RuleId.MOCK_ONLY_THEATER} <= {f.rule_id for f in rep.findings}
