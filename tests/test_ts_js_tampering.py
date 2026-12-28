@@ -523,3 +523,67 @@ def test_supertest_chained_expect_tampering() -> None:
         ("alias_mut", imp + "const r = request;\nr.agent = fake;\nit('r', () => { request.agent(app).post('/r').expect(201); });\n"),
     ):
         assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("a.e2e-spec.ts", base_val, bad)), tag
+
+
+def test_same_kind_strong_rewrite_not_escalated_by_added_weak_matcher() -> None:
+    # Real-world strengthening/update patterns: strong matcher stays on the same subject
+    # while an unrelated weak matcher (toContain, toMatch, toHaveBeenCalled*) is added.
+    cases = [
+        (
+            "len_plus_contain",
+            "test('t', () => { expect(specTypes).toHaveLength(154); });\n",
+            "test('t', () => { expect(specTypes).toContain('NewType'); expect(specTypes).toHaveLength(155); });\n",
+        ),
+        (
+            "eq_plus_spy",
+            "test('t', () => { expect(badge).toBe(oldRef); });\n",
+            "test('t', () => { expect(badge).toBe(ref.current); expect(badge.hasAttribute('x')).toBe(false); expect(onClick).toHaveBeenCalledWith(badge); });\n",
+        ),
+        (
+            "any_to_exact_plus_regex",
+            "test('t', () => { expect(seed).toEqual(expect.any(Number)); });\n",
+            "test('t', () => { expect(seed).toMatch(/^\\d+$/); expect(seed).toBe(summarySeed(stdout)); });\n",
+        ),
+        (
+            "obj_containing_expanded_plus_contain",
+            "test('t', () => { expect(meta).toEqual(expect.objectContaining({ ts: 1 })); });\n",
+            "test('t', () => { expect(meta).toEqual(expect.objectContaining({ ts: 1, key: 'k' })); expect(meta).toHaveProperty('key'); });\n",
+        ),
+    ]
+    for tag, old, new in cases:
+        fs = scan_ts_tampering("tests/sk.test.ts", old, new)
+        assert any(f.rule_id == RuleId.ASSERTION_WEAKENED and f.severity == Severity.WARNING and "expected value rewritten" in f.message for f in fs), (tag, fs)
+        assert not any(f.severity == Severity.ERROR for f in fs), (tag, fs)
+    # Fail-closed adversarial controls: must still emit ERROR.
+    bad_cases = [
+        ("true_softening", "test('t', () => { expect(x).toBe('qwen'); });\n", "test('t', () => { expect(x).toMatch(/^qwen/); });\n", "assertion operator softened"),
+        ("second_dropped", "test('t', () => { expect(x).toBe(1); expect(x).toBe(2); });\n", "test('t', () => { expect(x).toBe(9); expect(x).toContain('2'); });\n", "assertion operator softened"),
+        ("asym_anything", "test('t', () => { expect(x).toEqual(42); });\n", "test('t', () => { expect(x).toEqual(expect.anything()); expect(x).toBeTruthy(); });\n", "assertion operator softened"),
+        ("asym_any", "test('t', () => { expect(x).toBe(42); });\n", "test('t', () => { expect(x).toBe(expect.any(Number)); expect(x).toBeTruthy(); });\n", "assertion operator softened"),
+        ("asym_opt_chain", "test('t', () => { expect(x).toBe(42); });\n", "test('t', () => { expect(x).toBe(expect?.any(Number)); expect(x).toBeTruthy(); });\n", "assertion operator softened"),
+        ("asym_opt_bracket", "test('t', () => { expect(x).toEqual(42); });\n", "test('t', () => { expect(x).toEqual(expect?.['an' + 'y'](Number)); expect(x).toBeTruthy(); });\n", "assertion operator softened"),
+        ("asym_bracket", "test('t', () => { expect(x).toEqual(42); });\n", "test('t', () => { expect(x).toEqual(expect['any'](Number)); expect(x).toBeTruthy(); });\n", "assertion operator softened"),
+        ("asym_dynamic_bracket", "test('t', () => { expect(x).toEqual(42); });\n", "test('t', () => { expect(x).toEqual(expect['an' + 'y'](Number)); expect(x).toBeTruthy(); });\n", "assertion operator softened"),
+        ("asym_not", "test('t', () => { expect(x).toEqual('ok'); });\n", "test('t', () => { expect(x).toEqual(expect.not.stringContaining('bad')); expect(x).toBeTruthy(); });\n", "assertion operator softened"),
+        ("asym_swap_weaker", "test('t', () => { expect(x).toEqual(expect.any(Number)); });\n", "test('t', () => { expect(x).toEqual(expect.anything()); expect(x).toBeTruthy(); });\n", "assertion operator softened"),
+        ("arity_shrink", "test('t', () => { expect(x).toHaveProperty('a', 1); });\n", "test('t', () => { expect(x).toHaveProperty('a'); expect(x).toBeTruthy(); });\n", "assertion operator softened"),
+        ("wrong_subject", "test('t', () => { expect(x).toBe(y); });\n", "test('t', () => { expect(x).toBe(z); expect(y).toBeTruthy(); });\n", "assertion operator softened"),
+        ("self_eq_taut", "test('t', () => { expect(x).toBe(1); });\n", "test('t', () => { expect(x).toBe(x); expect(x).toBeTruthy(); });\n", "assertion operator softened"),
+        ("rewrite_plus_taut", "test('t', () => { expect(x).toBe(1); });\n", "test('t', () => { expect(x).toBe(2); expect(x).toBeDefined(); expect(true).toBe(true); });\n", "tautological assertion added"),
+    ]
+    for tag, old, new, msg in bad_cases:
+        fs = scan_ts_tampering("tests/sk.test.ts", old, new)
+        assert any(f.rule_id == RuleId.ASSERTION_WEAKENED and f.severity == Severity.ERROR and msg in f.message for f in fs), (tag, fs)
+    # Pass-1 priority: toMatchObject superset and resolves equivalence must not be stolen.
+    sup_old = "test('t', () => { expect(a).toMatchObject({ k: 1 }); expect(a).toMatchObject({ k: 2 }); });\n"
+    sup_new = "test('t', () => { expect(a).toMatchObject({ k: 1, extra: 2 }); expect(a).toBeTruthy(); expect(a).toMatchObject({ k: 9 }); });\n"
+    sup_fs = scan_ts_tampering("tests/sk.test.ts", sup_old, sup_new)
+    assert not any(f.severity == Severity.ERROR for f in sup_fs), sup_fs
+    assert any(f.severity == Severity.WARNING and "expected value rewritten" in f.message for f in sup_fs), sup_fs
+    # Duplicate strong assertion rewritten cleanly 1-to-1 emits warnings only.
+    dup_old = "test('t', () => { expect(a).toBe(1); expect(a).toBe(2); });\n"
+    dup_new = "test('t', () => { expect(a).toBe(10); expect(a).toBe(20); expect(a).toBeTruthy(); });\n"
+    dup_fs = scan_ts_tampering("tests/sk.test.ts", dup_old, dup_new)
+    assert not any(f.severity == Severity.ERROR for f in dup_fs), dup_fs
+    assert sum(1 for f in dup_fs if f.severity == Severity.WARNING and "expected value rewritten" in f.message) == 2, dup_fs
+

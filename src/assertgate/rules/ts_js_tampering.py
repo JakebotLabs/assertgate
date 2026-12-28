@@ -1,7 +1,7 @@
 """Deterministic TS/JS/JSX/TSX rules for test tampering and process.exit(0)."""
 from __future__ import annotations
 from collections import Counter
-import math
+import math, re
 from assertgate.models import Finding, RuleId, Severity
 from assertgate.rules.ts_js_ast import _ASSERT_EQ, _ASSERT_IDS, _CALL_MODS, _DECL_PREV, _EQ_MATCHERS, _H_TYPE, _MOCK_MATCHERS, _SINON_CALLS, _SUITE_MODS, _SUITE_ROOTS, _TEST_MODS, _TEST_ROOTS, _arg_bounds, _assert_globals_mutated, _collect_outer_helpers, _eval_helper_asserts, _extract_cb, _file_mutated_names, _is_allowed, _is_bare, _is_chained_expect, _is_hollow_eq, _is_hollow_expect, _is_mock_expr, _is_truthy, _lit_val, _non_suite_end, _parse_num, _skip_tpl, _step, _supertest_roots, _unwrap
 from assertgate.rules.ts_js_lexer import Tok, is_ts_path, match_delims, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str
@@ -21,6 +21,15 @@ _UNARY_KILL = frozenset({"void", "!", "~", "+", "-", "typeof", "delete"})
 _FOR_LOOP_CTRL = frozenset({"if", "else", "switch", "try", "catch", "finally", "while", "do", "for", "return", "break", "continue", "throw", "&&", "||", "??", "?"})
 _FOR_GUARD_BAN = frozenset({"expect", "assert", "sinon", "return", "throw", "skip", "fixme", "todo", "only", "fail"})
 _FOR_VAL_BAN = _INC_ASSIGN_OPS | (_FOR_GUARD_BAN - {"expect", "assert", "sinon"}) | frozenset({"&&", "||", "??", "?", "=>", "if", "else", "while", "for", "switch", "case", "catch", "const", "let", "var", "function", "class", "in", "instanceof"})
+_ASYM_RE = re.compile(r"\bid:expect (?:op:\?\. )?punc:\[|(?:(?:punc:\.|op:\?\.) id:|punc:\[ str:['\"])(any|anything|stringContaining|stringMatching|arrayContaining|objectContaining|closeTo|not)(?=$|[^A-Za-z0-9_$])")
+_asym_cnt = lambda sig: Counter(m.group(1) or "<bracket>" for op in sig[1] for m in _ASYM_RE.finditer(op))
+def _match_same_kind_rewrite(ms: _Sig, hit_w: set[str], avail_add: Counter[_Sig]) -> _Sig | None:
+    if not hit_w: return None
+    old_asym = _asym_cnt(ms)
+    for cand, cnt in avail_add.items():
+        if cnt > 0 and cand[0] == ms[0] and len(cand[1]) >= len(ms[1]) and len(set(cand[1])) == len(cand[1]) and hit_w <= set(cand[1]):
+            if all(v <= old_asym[k] for k, v in _asym_cnt(cand).items()): return cand
+    return None
 _Sig, _ExitKey = tuple[str, tuple[str, ...]], tuple[str, tuple[str, ...], str]
 _CondSig = tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
 _ForCtx = tuple[str, tuple[tuple[tuple[str, object], list[Tok]], ...]]
@@ -743,12 +752,19 @@ def _scan_ts_tampering_moves(path: str, old_src: str, new_src: str) -> tuple[lis
             if sig in n_avail:
                 rem = n_avail[sig]
                 [rem.remove(om) for om in o_metas if om in rem]
+        unmatched_ms: list[_Sig] = []
         for ms in (os_ - ns).elements():
             if avail_eq[ms] > 0: avail_eq[ms] -= 1; continue
             if (alt_s := o_alt.get(ms)) is not None and avail_add[alt_s] > 0: avail_add[alt_s] -= 1; continue
             if (hit_s := _match_obj_superset(ms, o_obj, o_non_obj, n_avail, avail_add)) is not None: avail_add[hit_s] -= 1; continue
+            unmatched_ms.append(ms)
+        for ms in unmatched_ms:
             ops = {o for o in ms[1] if o.startswith("E:")} or set(ms[1])
-            if ops & added_w.keys(): weak_hit = True; out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nhln, "assertion operator softened", nq))
+            if hit_w := (ops & added_w.keys()):
+                if (rw_s := _match_same_kind_rewrite(ms, hit_w, avail_add)) is not None:
+                    avail_add[rw_s] -= 1; out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.WARNING, path, nsl.get(rw_s, nhln), "expected value rewritten in assertion", nq))
+                else:
+                    weak_hit = True; out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nhln, "assertion operator softened", nq))
             elif (hit := next((o for o in ops if o in added_nl), None)) is not None: out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.WARNING, path, added_nl[hit], "expected value rewritten in assertion", nq))
             elif added_taut and not weak_hit: weak_hit = True; out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nhln, "tautological assertion added", nq))
             elif na >= oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.WARNING, path, nhln, "strong assertion removed or replaced", nq))
