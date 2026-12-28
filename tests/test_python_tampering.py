@@ -854,3 +854,49 @@ def test_safe_cls_param_seqs_skips_rebound_and_reuses_mr(monkeypatch) -> None:
     assert rebound_calls == 1
     assert res_mr.keys() == res_plain.keys() == {"CASES"}
     assert res_mr["CASES"][:3] == res_plain["CASES"][:3] == ("seq", 3, 0)
+
+def test_bb_cache_avoids_recomputing_block_binds(monkeypatch) -> None:
+    import ast
+    from assertgate.rules import python_tampering as pt
+    calls = 0
+    orig = pt._block_binds
+    def counting(st):
+        nonlocal calls
+        calls += 1
+        return orig(st)
+    monkeypatch.setattr(pt, "_block_binds", counting)
+    tree = ast.parse(
+        "def test_fn(flag, xs):\n"
+        "    if flag:\n"
+        "        a = 1\n"
+        "    for x in xs:\n"
+        "        b = x\n"
+        "    assert 1 == 1\n"
+    )
+    fn = tree.body[0]
+    bb_cache: dict[int, set[str]] = {}
+    first = pt._fn_metrics(fn, None, {}, set(), bb_cache=bb_cache)
+    first_calls = calls
+    assert first_calls > 0
+    second = pt._fn_metrics(fn, None, {}, set(), bb_cache=bb_cache)
+    assert calls == first_calls
+    assert first[0] == second[0] == 1
+
+def test_cls_param_seqs_cached_per_class_per_tree(monkeypatch) -> None:
+    from assertgate.rules import python_tampering as pt
+    calls = 0
+    orig = pt._safe_cls_param_seqs
+    def counting(tr, cls_node, mod_a, *, mr=None):
+        nonlocal calls
+        calls += 1
+        return orig(tr, cls_node, mod_a, mr=mr)
+    monkeypatch.setattr(pt, "_safe_cls_param_seqs", counting)
+    methods = "\n".join(
+        f"    @pytest.mark.parametrize('x', CASES)\n    def test_{i}(self, x):\n        assert x > 0\n"
+        for i in range(6)
+    )
+    src = f"import pytest\nclass TestParamSuite:\n    CASES = [1, 2]\n{methods}"
+    new_src = src.replace("        assert x > 0\n", "        pass\n", 1)
+    findings = scan_python_tampering("tests/test_cls_cache.py", src, new_src)
+    assert calls == 2
+    assert [(f.rule_id, f.symbol) for f in findings] == [(RuleId.ASSERTION_DELETED, "TestParamSuite.test_0")]

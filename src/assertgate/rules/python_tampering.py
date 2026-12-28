@@ -1075,7 +1075,10 @@ def _assign_taint(tainted: set[str], target: ast.AST, value: ast.AST | None) -> 
     rhs_hit = _loads_tainted(value, tainted); return _taint_targets(tainted, target, rhs_hit, overwrite=True) or rhs_hit
 def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str], reasoned: set[int], skip_env: set[str] | None = None, mod_seqs: dict[str, tuple[str, int, int, list[ast.expr]]] | None = None, cond_mut: tuple[bool, frozenset[str]] = (True, frozenset()), *, sa_cache: dict[tuple[int, int], tuple[Counter[str], set[str]]] | None = None, sc_cache: dict[int, tuple[set[str], set[str], set[str]]] | None = None, bb_cache: dict[int, set[str]] | None = None, cb_cache: dict[int, set[str]] | None = None, std_blocked: frozenset[str] = frozenset(), std_blocked_fn=None, std_aliases: dict[str, str] | None = None):
     fn_a = dict(mod_a); _pop_fn_args(fn_a, fn); asserts = raises = taut = eff_checks = eff_raises = eff_strong = 0; strong: Counter[_Sig] = Counter(); strong_lines: dict[_Sig, int] = {}; weak: Counter[str] = Counter(); eq_pairs: dict[_Sig, list[tuple[ast.expr, ast.expr]]] = {}; full_eq: list[tuple[ast.expr, ast.expr]] = []
-    _bb = (lambda st: bb_cache.setdefault(id(st), _block_binds(st))) if bb_cache is not None else _block_binds
+    def _bb(st: ast.stmt) -> set[str]:
+        if bb_cache is None: return _block_binds(st)
+        if (hit := bb_cache.get(id(st))) is None: hit = _block_binds(st); bb_cache[id(st)] = hit
+        return hit
     if cls_node is None: cls_binds: set[str] = set()
     elif cb_cache is not None:
         if (cb_hit := cb_cache.get(id(cls_node))) is None:
@@ -1518,7 +1521,10 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
     old_hlp_cache: dict[int, dict[str, tuple[int, int, bool]]] = {}; new_hlp_cache: dict[int, dict[str, tuple[int, int, bool]]] = {}
     old_mal, new_mal = _mod_may_aliases(old_tree), _mod_may_aliases(new_tree)
     old_cmut, new_cmut = _cond_mut_roots(old_tree, old_mal), _cond_mut_roots(new_tree, new_mal)
-    _seqs = lambda tr, ma, ms, cache, cls, mr: ms if cls is None else {**ms, **cache.setdefault(id(cls), _safe_cls_param_seqs(tr, cls, ma, mr=mr))}
+    def _seqs(tr: ast.Module, ma: dict[str, str], ms: dict[str, tuple[str, int, int, list[ast.expr]]], cache: dict[int, dict[str, tuple[str, int, int, list[ast.expr]]]], cls: ast.ClassDef | None, mr: tuple[bool, set[str]]) -> dict[str, tuple[str, int, int, list[ast.expr]]]:
+        if cls is None: return ms
+        if (hit := cache.get(id(cls))) is None: hit = _safe_cls_param_seqs(tr, cls, ma, mr=mr); cache[id(cls)] = hit
+        return {**ms, **hit}
     _hlp_eff = lambda tr, ma, mal, r, cache, cls, fn: (0, 0) if cls is None else _cls_helper_eff(fn, cache.setdefault(id(cls), _safe_cls_helpers(tr, cls, ma, r, mal)), ma, mal)
     mod_skip = _has_module_skip(new_tree, new_a); mod_star = old_mr0[0] or new_mr0[0]
     old_helpers, new_helpers = _module_helpers(old_tree, mr=old_mr0), _module_helpers(new_tree, mr=new_mr0)
