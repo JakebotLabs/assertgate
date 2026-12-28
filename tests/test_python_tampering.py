@@ -726,6 +726,10 @@ def test_scientific_assert_helpers_and_anti_bypass() -> None:
         "import torch\ndef test_t(mocker, m):\n    mocker.patch.object(torch.testing, 'assert_close', m)\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
         "import torch\nfrom unittest.mock import patch\ndef test_t(m):\n    with patch.multiple(torch.testing, assert_close=m):\n        torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
         "import sys, torch\ndef test_t(monkeypatch, m):\n    monkeypatch.setitem(sys.modules, 'torch.testing', m)\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+        "import sys, torch\ndef test_t(m):\n    sys.modules['torch'] = m\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+        "import sys, torch\ndef test_t(m):\n    sys.modules['torch.testing'] = m\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+        "import sys\nsys.modules['torch'] = fake\nimport torch\ndef test_t(m):\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+        "import sys, torch\ndef test_t(m):\n    del sys.modules['torch']\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
     ):
         assert any(f.rule_id == RuleId.MOCK_ONLY_THEATER for f in scan_python_theater("test_sci.py", bad)), bad
         if "assert_close(out, expected)" in bad or "assert_allclose(out, expected)" in bad:
@@ -738,6 +742,7 @@ def test_scientific_assert_helpers_and_anti_bypass() -> None:
         "import torch\nfrom unittest.mock import patch\ndef test_t(m):\n    with patch('pkg.other_fn', m):\n        torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
         "import torch\ndef test_t(monkeypatch, m):\n    monkeypatch.setattr(torch.backends.cudnn, 'deterministic', True)\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
         "import torch\nfrom unittest.mock import patch\n@patch('torch.testing.assert_close')\ndef test_other(m):\n    assert 1 + 1 == 2\ndef test_t(m):\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
+        "import sys, torch\ndef test_t(m):\n    sys.modules['other_pkg'] = m\n    torch.testing.assert_close(out, expected)\n    m.assert_called_once()\n",
     ):
         assert scan_python_theater("test_sci.py", ok) == [], ok
     assert scan_python_tampering("test_sci.py", old_eq, "import torch\ndef test_t():\n    torch.backends.cudnn.deterministic = True\n    torch.testing.assert_close(out, expected)\n") == []

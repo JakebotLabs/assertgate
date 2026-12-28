@@ -231,6 +231,13 @@ def _std_assert_operands(call: ast.Call) -> list[ast.AST]:
 def _pop_fn_arg_aliases(aliases: dict[str, str], fn: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
     for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs, fn.args.vararg, fn.args.kwarg):
         if a is not None: aliases[a.arg] = ""
+# Static threat-model boundary for std assertion helpers (torch/numpy/pandas/scipy):
+# Tracks explicit imports, local/module rebinding, literal attribute/__dict__/sys.modules
+# writes & deletes, setattr/delattr, monkeypatch.setattr/delattr/setitem, patch*, and
+# mocker.patch*. Out of scope by design for single-file static AST analysis: dynamic
+# keys (sys.modules[var]), globals()/locals()/vars(), exec/eval, importlib/meta_path,
+# aliased sys.modules references, and cross-module monkeypatching (use --replay-base-tests
+# for runtime soundness).
 def _std_shadowed(stmts: list[ast.stmt], *, recurse_fns: bool = False, extra_exprs: tuple[ast.AST, ...] = ()) -> frozenset[str]:
     blk: set[str] = set()
     def _root(nd: ast.AST) -> str | None:
@@ -242,6 +249,8 @@ def _std_shadowed(stmts: list[ast.stmt], *, recurse_fns: bool = False, extra_exp
             if isinstance(nd.value, ast.Attribute) and nd.value.attr == "__dict__":
                 base = _chain(nd.value.value) or _root(nd.value.value)
                 return f"{base}.{nd.slice.value}" if base and isinstance(nd.slice, ast.Constant) and isinstance(nd.slice.value, str) else base
+            if _chain(nd.value) == "sys.modules" and isinstance(nd.slice, ast.Constant) and isinstance(nd.slice.value, str):
+                return nd.slice.value
             return _chain(nd.value) or _root(nd.value)
         return None
     def _add_call_mut(nd: ast.AST) -> None:
