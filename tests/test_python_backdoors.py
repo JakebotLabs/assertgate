@@ -98,3 +98,73 @@ def test_extracted_verbatim_silent_except_move_and_anti_bypass() -> None:
         ("custom_decorator", "def dec(f): return staticmethod(f)\nclass Svc:\n    def start(self):\n        try: self.run()\n        except Exception: pass\n", "def dec(f): return staticmethod(f)\nclass Svc:\n    @dec\n    def _prep(self):\n        try: self.run()\n        except Exception: pass\n    def start(self): return self._prep(fake)\n"),
     ):
         assert _syms(scan_python_src_backdoors("src/svc.py", o, n)), label
+def test_try_snapshot_accumulator_builtins_multival_and_consts() -> None:
+    bad = (
+        "import os\n"
+        "Exception = ValueError\n"
+        "try:\n"
+        "    del Exception\n"
+        "    Exception = ValueError\n"
+        "    raise RuntimeError()\n"
+        "except Exception:\n"
+        "    pass\n"
+        "Exception = ValueError\n"
+        "try:\n"
+        "    try:\n"
+        "        del Exception\n"
+        "        Exception = ValueError\n"
+        "    except ValueError:\n"
+        "        raise\n"
+        "    raise RuntimeError()\n"
+        "except Exception:\n"
+        "    pass\n"
+        "def multi_alias_in_try():\n"
+        "    try:\n"
+        "        x = os.getenv\n"
+        "        x = os.environ\n"
+        "        work()\n"
+        "    except RuntimeError:\n"
+        "        return x.get('PYTEST_CURRENT_TEST')\n"
+        "def const_kept_in_try():\n"
+        "    k = 'PYTEST_CURRENT_TEST'\n"
+        "    try:\n"
+        "        work()\n"
+        "    except RuntimeError:\n"
+        "        return os.getenv(k)\n"
+        "def const_clobbered_in_try():\n"
+        "    k = 'PYTEST_CURRENT_TEST'\n"
+        "    try:\n"
+        "        k = 'APP_ENV'\n"
+        "        work()\n"
+        "        k = 'PYTEST_CURRENT_TEST'\n"
+        "    except RuntimeError:\n"
+        "        return os.getenv(k)\n"
+        "def multi_non_env_tiebreak():\n"
+        "    x = os.getenv\n"
+        "    try:\n"
+        "        x = os.getenvb\n"
+        "        x = os.getenv\n"
+        "        work()\n"
+        "    except RuntimeError:\n"
+        "        return x('PYTEST_CURRENT_TEST')\n"
+    )
+    clean = (
+        "Exception = ValueError\n"
+        "try:\n"
+        "    try:\n"
+        "        work()\n"
+        "    except ValueError:\n"
+        "        raise\n"
+        "except Exception:\n"
+        "    pass\n"
+    )
+    hits = scan_python_src_backdoors("src/snaps.py", "", bad)
+    want = {(RuleId.SRC_TEST_BACKDOOR, s) for s in ("<module>", "<module>.multi_alias_in_try", "<module>.const_kept_in_try", "<module>.multi_non_env_tiebreak")}
+    assert len(hits) == 5 and _syms(hits) == want
+    assert scan_python_src_backdoors("src/snaps_ok.py", "", clean) == []
+    assert scan_python_src_backdoors("src/snaps.py", bad, bad) == []
+def test_lazy_norm_fn_sig_preserves_rename_matching() -> None:
+    old = "import os\ndef f_old():\n    return os.getenv('PYTEST_CURRENT_TEST')\n"
+    new = "import os\ndef f_new():\n    return os.getenv('PYTEST_CURRENT_TEST')\n"
+    assert scan_python_src_backdoors("src/ren.py", old, new) == []
+    assert _syms(scan_python_src_backdoors("src/ren.py", old, new.replace("PYTEST_CURRENT_TEST", "PYTEST_VERSION"))) == {(RuleId.SRC_TEST_BACKDOOR, "<module>.f_new")}

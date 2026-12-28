@@ -163,17 +163,95 @@ def _del_name(nm: str, a: _Map, c: _Map, in_fn: bool, globs: frozenset[str], ce:
     if nm not in globs and in_fn: a[nm] = ""; return
     if ce is not None and nm not in globs and nm in ce[1]: a[nm] = ce[1][nm]; return
     a.pop(nm, None) if nm in _BUILTINS else a.__setitem__(nm, "")
+def _add_ne(ne: dict[str, str | frozenset[str]], k: str, v: str) -> None:
+    if (prev := ne.get(k)) is None or prev == "": ne[k] = v
+    elif isinstance(prev, frozenset):
+        if v not in prev: ne[k] = prev | {v}
+    elif prev != v: ne[k] = frozenset((prev, v))
+def _merge_ne(ne: dict[str, str | frozenset[str]], k: str, src: str | frozenset[str]) -> None:
+    if not src: ne.setdefault(k, "")
+    elif isinstance(src, str): _add_ne(ne, k, src)
+    else:
+        for v in src: _add_ne(ne, k, v)
+def _resolve_import_key(base: _Map, k: str, ne: set[str] | frozenset[str] | str, has_none: bool) -> str | None:
+    if not ne: return None if (has_none and k in _BUILTINS) else ""
+    if isinstance(ne, str): return ne
+    if len(ne) == 1: return next(iter(ne))
+    if "os.environ" in ne: return "os.environ"
+    bv = base.get(k)
+    return bv if bv in ne else ""
+def _diff_keys(b0: _Map, rest: list[_Map]) -> set[str]:
+    dk: set[str] = set(); b0_items = b0.items()
+    for b in rest:
+        if b is not b0 and b != b0: dk.update(k for k, _ in (b0_items ^ b.items()))
+    return dk
 def _merge_maps(base: _Map, branches: list[_Map], keep_imports: bool = False) -> _Map:
-    out = dict(base)
-    for k in (set(base).union(*branches) if branches else set()):
-        if len(vals := {b.get(k) for b in branches}) == 1: out.pop(k, None) if (v := next(iter(vals))) is None else out.__setitem__(k, v)
-        elif keep_imports:
-            ne = {v for v in vals if v}; out[k] = next(iter(ne)) if len(ne) == 1 else ("os.environ" if "os.environ" in ne else (base[k] if base.get(k) in ne else ""))
-            if not ne and k in _BUILTINS: out.pop(k, None)
-        else: out.pop(k, None)
+    if not branches: return dict(base)
+    b0, rest = branches[0], branches[1:]
+    if not rest or not (dk := _diff_keys(b0, rest)): return dict(b0)
+    out = dict(b0)
+    if not keep_imports:
+        for k in dk: out.pop(k, None)
+        return out
+    for k in dk:
+        ne: set[str] = set(); has_none = False
+        for b in branches:
+            if (v := b.get(k)) is None: has_none = True
+            elif v: ne.add(v)
+        if (rv := _resolve_import_key(base, k, ne, has_none)) is None: out.pop(k, None)
+        else: out[k] = rv
     return out
-def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, tuple[str, str, str, str]], dict[_Key, list[tuple | None]]]:
-    hits: dict[_Key, dict[int, _Hit]] = {}; sigs: dict[_Key, dict[int, tuple | None]] = {}; fns: dict[str, tuple[str, str, str, str]] = {}; mod_state: list[_Map] = [{}, {}]
+def _new_snaps() -> list:
+    return [False, {}, set(), None, None]
+def _push_snaps(sn: list, a: _Map, c: _Map) -> None:
+    if not sn[0]:
+        sn[0] = True; sn[1] = dict(a); sn[2] = set(_BUILTINS - a.keys()); sn[3] = dict(c); sn[4] = dict(a); return
+    prev_a = sn[4]
+    if a != prev_a:
+        a_seen, b_none = sn[1], sn[2]
+        for k, _ in (prev_a.items() ^ a.items()):
+            if (v := a.get(k)) is None:
+                if k in _BUILTINS: b_none.add(k)
+            elif v: _add_ne(a_seen, k, v)
+            else: a_seen.setdefault(k, "")
+        sn[4] = dict(a)
+    c_acc = sn[3]
+    if c_acc and c != c_acc:
+        for k in _diff_keys(c_acc, [c]): c_acc.pop(k, None)
+def _extend_snaps(dst: list, src: list) -> None:
+    if not src[0]: return
+    if not dst[0]:
+        dst[0] = True; dst[1] = dict(src[1]); dst[2] = set(src[2]); dst[3] = dict(src[3]); dst[4] = dict(src[4]); return
+    d_seen, d_none = dst[1], dst[2]
+    d_none.update(src[2])
+    for k, sv in src[1].items(): _merge_ne(d_seen, k, sv)
+    d_none.update(_BUILTINS - d_seen.keys())
+    if dst[3] and src[3] != dst[3]:
+        for k in _diff_keys(dst[3], [src[3]]): dst[3].pop(k, None)
+def _merge_with_snaps(base_a: _Map, base_c: _Map, extra_a: list[_Map], extra_c: list[_Map], sn: list) -> tuple[_Map, _Map]:
+    if not sn[0]: return _merge_maps(base_a, extra_a, keep_imports=True), _merge_maps(base_c, extra_c)
+    s_seen, s_none = sn[1], sn[2]; a0 = extra_a[0]
+    dk = _diff_keys(a0, extra_a[1:])
+    if s_seen != a0: dk.update(k for k, _ in (s_seen.items() ^ a0.items()))
+    if s_none: dk.update(s_none)
+    out_a = dict(a0)
+    for k in dk:
+        ne: str | set[str] = ""
+        has_none = k in s_none
+        if (sv := s_seen.get(k)) is None:
+            if k in _BUILTINS: has_none = True
+        elif sv: ne = set(sv) if isinstance(sv, frozenset) else sv
+        for b in extra_a:
+            if (v := b.get(k)) is None: has_none = True
+            elif v:
+                if not ne: ne = v
+                elif isinstance(ne, set): ne.add(v)
+                elif ne != v: ne = {ne, v}
+        if (rv := _resolve_import_key(base_a, k, ne, has_none)) is None: out_a.pop(k, None)
+        else: out_a[k] = rv
+    return out_a, _merge_maps(base_c, [*extra_c, sn[3]])
+def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, bool]], dict[_Key, list[tuple | None]]]:
+    hits: dict[_Key, dict[int, _Hit]] = {}; sigs: dict[_Key, dict[int, tuple | None]] = {}; fns: dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, bool]] = {}; mod_state: list[_Map] = [{}, {}]
     def add(scope: str, kind: str, detail: str, node: ast.AST, msg: str, end_line: int | None = None, sig: tuple | None = None) -> None:
         ln = getattr(node, "lineno", 1); key = (scope, kind, detail)
         hits.setdefault(key, {})[id(node)] = (ln, end_line or getattr(node, "end_lineno", ln) or ln, msg)
@@ -207,7 +285,7 @@ def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, t
         elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             nw = () if cls_encl is not None else (*wt, (a, c)); se(node.generators[0].iter, w=nw)
             ba, bc = (dict(cls_encl[1]), dict(cls_encl[2])) if cls_encl is not None else (dict(a), dict(c)); ha, hc, seen = dict(ba), dict(bc), set()
-            while len(seen) < 16 and (sk := (tuple(sorted(ha.items())), tuple(sorted(hc.items())))) not in seen:
+            while len(seen) < 16 and (sk := (frozenset(ha.items()), frozenset(hc.items()))) not in seen:
                 seen.add(sk); ca, cc, nf = dict(ha), dict(hc), fp and len(seen) == 1
                 for i, gen in enumerate(node.generators):
                     (se(gen.iter, ca, cc, p=None, ce=None, d=False, w=nw, f=nf) if i else None); _bind_target(gen.target, ca, cc)
@@ -234,12 +312,12 @@ def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, t
             _bind_args(node.args, ea, ec); fn_bound = frozenset(globs | nonlocs | locs | _arg_names(node.args))
             cls_recv = _dc["__cls_recv__"] if isinstance(_dc, dict) and "__cls_recv__" in _dc and _dc["__cls_recv__"][1] not in (locs | globs | nonlocs) else None
             scan_stmts(node.body, qname, ea, ec, globs=frozenset(globs), fn_bound=fn_bound, cls_recv=cls_recv)
-    def scan_stmts(stmts: list[ast.stmt], scope: str, aliases: _Map, consts: _Map, pending: list | None = None, cls_encl: tuple | None = None, in_cls: bool = False, globs: frozenset[str] = frozenset(), snaps: tuple[list[_Map], list[_Map]] | None = None, jmp: tuple[list[_Map], ...] | None = None, fn_bound: frozenset[str] = frozenset(), cls_recv: tuple[str, str] | None = None) -> tuple[_Map, _Map]:
+    def scan_stmts(stmts: list[ast.stmt], scope: str, aliases: _Map, consts: _Map, pending: list | None = None, cls_encl: tuple | None = None, in_cls: bool = False, globs: frozenset[str] = frozenset(), snaps: list | None = None, jmp: tuple[list[_Map], ...] | None = None, fn_bound: frozenset[str] = frozenset(), cls_recv: tuple[str, str] | None = None) -> tuple[_Map, _Map]:
         a, c = dict(aliases), dict(consts); own = pending is None; pend = [] if own else pending
         se = lambda e, ca=a, cc=c, st=False: scan_expr(e, scope, ca, cc, st, pend, cls_encl)
         rec = lambda bs, ba, bc, sn=snaps, jp=jmp: scan_stmts(bs, scope, ba, bc, pend, cls_encl, in_cls, globs, sn, jp, fn_bound, cls_recv)
         for s in stmts:
-            if snaps is not None: snaps[0].append(dict(a)); snaps[1].append(dict(c))
+            if snaps is not None: _push_snaps(snaps, a, c)
             if isinstance(s, ast.Import): [_shadow(imp.asname or imp.name.split(".", 1)[0], a, c, imp.name if imp.asname else imp.name.split(".", 1)[0]) for imp in s.names]
             elif isinstance(s, ast.ImportFrom) and s.module and s.level == 0: [_shadow(imp.asname or imp.name, a, c, f"{s.module}.{imp.name}") for imp in s.names if imp.name != "*"]
             elif isinstance(s, ast.Assign):
@@ -251,25 +329,25 @@ def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, t
             elif isinstance(s, (ast.Continue, ast.Break)) and jmp is not None: o = 0 if isinstance(s, ast.Continue) else 2; jmp[o].append(dict(a)); jmp[o + 1].append(dict(c))
             elif isinstance(s, ast.Expr): se(s.value, a, c, True)
             elif isinstance(s, _FN_NODES):
-                qname = f"{scope}.{s.name}"; fns[qname] = _norm_fn_sig(s, in_cls); [se(d, a, c) for d in (*s.decorator_list, *s.args.defaults, *(x for x in s.args.kw_defaults if x is not None))]
+                qname = f"{scope}.{s.name}"; fns[qname] = (s, in_cls); [se(d, a, c) for d in (*s.decorator_list, *s.args.defaults, *(x for x in s.args.kw_defaults if x is not None))]
                 first = (s.args.posonlyargs or s.args.args or [None])[0]
                 dc = {**dict(c), "__cls_recv__": (scope, first.arg)} if in_cls and first is not None and not s.decorator_list else dict(c)
                 tgt, da = (cls_encl[0], cls_encl[1]) if cls_encl is not None else (pend, dict(a)); add_pend(tgt, s, qname, da, dc); _shadow(s.name, a, c)
             elif isinstance(s, ast.ClassDef):
                 [se(d, a, c) for d in (*s.decorator_list, *s.bases, *(kw.value for kw in s.keywords))]
                 encl = cls_encl or (pend, dict(a), dict(c)); scan_stmts(s.body, f"{scope}.{s.name}", encl[1], encl[2], pend, encl, True); _shadow(s.name, a, c)
-            elif isinstance(s, ast.If): se(s.test, a, c); ba, bc = rec(s.body, a, c); ea, ec = rec(s.orelse, a, c); a, c = _merge_maps(a, [ba, ea], keep_imports=True), _merge_maps(c, [bc, ec])
+            elif isinstance(s, ast.If): se(s.test, a, c); ba, bc = rec(s.body, a, c); ea, ec = rec(s.orelse, a, c) if s.orelse else (a, c); a, c = _merge_maps(a, [ba, ea], keep_imports=True), _merge_maps(c, [bc, ec])
             elif isinstance(s, (ast.For, ast.AsyncFor, ast.While)):
                 is_for = isinstance(s, (ast.For, ast.AsyncFor)); se(s.iter if is_for else s.test, a, c); ha, hc, seen = dict(a), dict(c), set()
-                while len(seen) < 16 and (sk := (tuple(sorted(ha.items())), tuple(sorted(hc.items())))) not in seen:
+                while len(seen) < 16 and (sk := (frozenset(ha.items()), frozenset(hc.items()))) not in seen:
                     seen.add(sk); la, lc, ljp = dict(ha), dict(hc), ([], [], [], []); (_bind_target(s.target, la, lc) if is_for else (se(s.test, la, lc) if len(seen) > 1 else None))
                     ba, bc = rec(s.body, la, lc, jp=ljp); ha, hc = _merge_maps(a, [a, ba, *ljp[0]], keep_imports=True), _merge_maps(c, [c, bc, *ljp[1]])
-                ea, ec = rec(s.orelse, ha, hc); a, c = _merge_maps(a, [ha, ea, *ljp[2]], keep_imports=True), _merge_maps(c, [hc, ec, *ljp[3]])
+                ea, ec = rec(s.orelse, ha, hc) if s.orelse else (ha, hc); a, c = _merge_maps(a, [ha, ea, *ljp[2]], keep_imports=True), _merge_maps(c, [hc, ec, *ljp[3]])
             elif isinstance(s, (ast.With, ast.AsyncWith)):
                 [(se(it.context_expr, a, c), _bind_target(it.optional_vars, a, c) if it.optional_vars is not None else None) for it in s.items]; a, c = rec(s.body, a, c)
             elif isinstance(s, (ast.Try, ast.TryStar)):
-                sn: tuple[list[_Map], list[_Map]] = ([], []); j0 = tuple(len(x) for x in jmp) if jmp is not None else (); ba, bc = rec(s.body, a, c, sn); ma, mc = [ba], [bc]; (snaps[0].extend(sn[0]), snaps[1].extend(sn[1])) if snaps is not None else None
-                ta, tc = _merge_maps(a, [a, ba, *sn[0]], keep_imports=True), _merge_maps(c, [c, bc, *sn[1]])
+                sn = _new_snaps(); j0 = tuple(len(x) for x in jmp) if jmp is not None else (); ba, bc = rec(s.body, a, c, sn); ma, mc = [ba], [bc]; (_extend_snaps(snaps, sn) if snaps is not None else None)
+                ta, tc = _merge_with_snaps(a, c, [a, ba], [c, bc], sn)
                 for hi, h in enumerate(s.handlers):
                     if h.type is not None: se(h.type, ta, tc)
                     if (kind := _broad_exc_name(h.type, ta, tc)) is not None and _is_noop_body(h.body): add(scope, "except", kind, h, "bare except: pass swallowing added in src" if kind == "bare" else f"broad except {kind}: pass swallowing added in src", end_line=h.body[-1].end_lineno or h.body[-1].lineno, sig=_exc_move_sig(scope, cls_recv, fn_bound, s, hi, kind, ta, tc, in_cls))
@@ -277,7 +355,7 @@ def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, t
                 if s.orelse: ea, ec = rec(s.orelse, ba, bc); ma.append(ea); mc.append(ec)
                 a, c = _merge_maps(a, ma, keep_imports=True), _merge_maps(c, mc)
                 if s.finalbody:
-                    j1 = tuple(len(x) for x in jmp) if jmp is not None else (); fa, fc = _merge_maps(a, [a, *sn[0]], keep_imports=True), _merge_maps(c, [c, *sn[1]]); foa, foc = rec(s.finalbody, fa, fc); fin = lambda m, fm, fo: {**{k: v for k, v in m.items() if k in fo or fm.get(k) is None}, **{k: v for k, v in fo.items() if fm.get(k) != v}}; a, c = fin(a, fa, foa), fin(c, fc, foc)
+                    j1 = tuple(len(x) for x in jmp) if jmp is not None else (); fa, fc = _merge_with_snaps(a, c, [a], [c], sn); foa, foc = rec(s.finalbody, fa, fc); fin = lambda m, fm, fo: {**{k: v for k, v in m.items() if k in fo or fm.get(k) is None}, **{k: v for k, v in fo.items() if fm.get(k) != v}}; a, c = fin(a, fa, foa), fin(c, fc, foc)
                     if jmp is not None: [jmp[i].__setitem__(j, fin(jmp[i][j], *((fa, foa) if i % 2 == 0 else (fc, foc)))) for i in range(4) for j in range(j0[i], j1[i])]
             elif isinstance(s, ast.Match):
                 se(s.subject, a, c); ma, mc = [], []
@@ -302,9 +380,14 @@ def scan_python_src_backdoors(path: str, old_src: str, new_src: str) -> list[Fin
     old_tree, new_tree = _parse(old_src, path), _parse(new_src, path)
     old_un, old_r = _scan_allows(old_tree, old_src, path); new_un, new_r = _scan_allows(new_tree, new_src, path)
     old_hits, old_fns, old_sigs_map = _collect_hits(old_tree); new_hits, new_fns, new_sigs_map = _collect_hits(new_tree)
-    unmatched: dict[tuple[str, str, str, str], list[str]] = {}
-    [unmatched.setdefault(sig, []).append(qname) for qname, sig in new_fns.items() if qname not in old_fns]
-    renames = {q: b.pop(0) for q, sig in old_fns.items() if q not in new_fns and (b := unmatched.get(sig))}
+    renames: dict[str, str] = {}
+    if old_hits and new_hits:
+        unmatched: dict[tuple[str, str, str, str], list[str]] = {}
+        for qname, (fn, in_cls) in new_fns.items():
+            if qname not in old_fns: unmatched.setdefault(_norm_fn_sig(fn, in_cls), []).append(qname)
+        if unmatched:
+            for q, (fn, in_cls) in old_fns.items():
+                if q not in new_fns and (b := unmatched.get(_norm_fn_sig(fn, in_cls))): renames[q] = b.pop(0)
     old_unallowed: Counter[_Key] = Counter(); old_exc_sigs: dict[_Key, Counter[tuple]] = {}
     for key, items in old_hits.items():
         rkey = (_remap_scope(key[0], renames), key[1], key[2]); s_list = old_sigs_map.get(key, ())
