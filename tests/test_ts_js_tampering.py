@@ -587,3 +587,123 @@ def test_same_kind_strong_rewrite_not_escalated_by_added_weak_matcher() -> None:
     assert not any(f.severity == Severity.ERROR for f in dup_fs), dup_fs
     assert sum(1 for f in dup_fs if f.severity == Severity.WARNING and "expected value rewritten" in f.message) == 2, dup_fs
 
+
+def test_mock_calls_tomatchobject_to_nth_called_with_strengthening() -> None:
+    ok_cases = [
+        (
+            "opt_chain_exact",
+            "test('t', () => { expect(spy.mock.calls[0]?.[0]).toMatchObject({ queryKey: key, pageParam: 1 }); });\n",
+            "test('t', () => { expect(spy).toHaveBeenNthCalledWith(1, { queryKey: key, pageParam: 1 }); });\n",
+        ),
+        (
+            "plain_bracket_superset",
+            "test('t', () => { expect(a.b.spy.mock.calls[1][0]).toMatchObject({ k: 1 }); });\n",
+            "test('t', () => { expect(a.b.spy).toHaveBeenNthCalledWith(2, { k: 1, extra: 2 }); });\n",
+        ),
+        (
+            "second_arg_with_extra",
+            "test('t', () => { expect(spy.mock.calls[0]?.[1]).toMatchObject({ nested: { ok: true } }); });\n",
+            "test('t', () => { expect(spy).toHaveBeenNthCalledWith(1, 'first', { nested: { ok: true, id: 7 } }, true); });\n",
+        ),
+        (
+            "paired_two_calls",
+            "test('t', () => { expect(spy.mock.calls[0]?.[0]).toMatchObject({ page: 0 }); expect(spy.mock.calls[1]?.[0]).toMatchObject({ page: 1 }); });\n",
+            "test('t', () => { expect(spy).toHaveBeenNthCalledWith(1, { page: 0 }); expect(spy).toHaveBeenNthCalledWith(2, { page: 1 }); });\n",
+        ),
+    ]
+    for tag, old, new in ok_cases:
+        assert scan_ts_tampering("tests/mc.test.ts", old, new) == [], (tag, old, new)
+    bad_cases = [
+        (
+            "wrong_call_index",
+            "test('t', () => { expect(spy.mock.calls[0]?.[0]).toMatchObject({ a: 1 }); });\n",
+            "test('t', () => { expect(spy).toHaveBeenNthCalledWith(2, { a: 1 }); });\n",
+        ),
+        (
+            "missing_arg_index",
+            "test('t', () => { expect(spy.mock.calls[0]?.[1]).toMatchObject({ a: 1 }); });\n",
+            "test('t', () => { expect(spy).toHaveBeenNthCalledWith(1, { a: 1 }); });\n",
+        ),
+        (
+            "wrong_spy",
+            "test('t', () => { expect(spyA.mock.calls[0]?.[0]).toMatchObject({ a: 1 }); });\n",
+            "test('t', () => { expect(spyB).toHaveBeenNthCalledWith(1, { a: 1 }); });\n",
+        ),
+        (
+            "dropped_key",
+            "test('t', () => { expect(spy.mock.calls[0]?.[0]).toMatchObject({ a: 1, b: 2 }); });\n",
+            "test('t', () => { expect(spy).toHaveBeenNthCalledWith(1, { a: 1 }); });\n",
+        ),
+        (
+            "changed_value",
+            "test('t', () => { expect(spy.mock.calls[0]?.[0]).toMatchObject({ a: 1 }); });\n",
+            "test('t', () => { expect(spy).toHaveBeenNthCalledWith(1, { a: 2 }); });\n",
+        ),
+        (
+            "asym_value",
+            "test('t', () => { expect(spy.mock.calls[0]?.[0]).toMatchObject({ a: 1 }); });\n",
+            "test('t', () => { expect(spy).toHaveBeenNthCalledWith(1, { a: expect.anything() }); });\n",
+        ),
+        (
+            "obj_containing",
+            "test('t', () => { expect(spy.mock.calls[0]?.[0]).toMatchObject({ a: 1 }); });\n",
+            "test('t', () => { expect(spy).toHaveBeenNthCalledWith(1, expect.objectContaining({ a: 1 })); });\n",
+        ),
+        (
+            "spread_arg",
+            "test('t', () => { expect(spy.mock.calls[0]?.[0]).toMatchObject({ a: 1 }); });\n",
+            "test('t', () => { expect(spy).toHaveBeenNthCalledWith(1, ...args); });\n",
+        ),
+        (
+            "negated",
+            "test('t', () => { expect(spy.mock.calls[0]?.[0]).toMatchObject({ a: 1 }); });\n",
+            "test('t', () => { expect(spy).not.toHaveBeenNthCalledWith(1, { a: 1 }); });\n",
+        ),
+        (
+            "soft_new",
+            "test('t', () => { expect(spy.mock.calls[0]?.[0]).toMatchObject({ a: 1 }); });\n",
+            "test('t', () => { expect.soft(spy).toHaveBeenNthCalledWith(1, { a: 1 }); });\n",
+        ),
+        (
+            "preexisting_nth",
+            "test('t', () => { expect(spy.mock.calls[0]?.[0]).toMatchObject({ a: 1 }); expect(spy).toHaveBeenNthCalledWith(1, { a: 1 }); });\n",
+            "test('t', () => { expect(spy).toHaveBeenNthCalledWith(1, { a: 1 }); });\n",
+        ),
+        (
+            "one_for_two",
+            "test('t', () => { expect(spy.mock.calls[0]?.[0]).toMatchObject({ a: 1 }); expect(spy.mock.calls[0]?.[0]).toMatchObject({ a: 1 }); });\n",
+            "test('t', () => { expect(spy).toHaveBeenNthCalledWith(1, { a: 1 }); expect(other).toBe(1); });\n",
+        ),
+        (
+            "empty_old_obj",
+            "test('t', () => { expect(spy.mock.calls[0]?.[0]).toMatchObject({}); });\n",
+            "test('t', () => { expect(spy).toHaveBeenNthCalledWith(1, { a: 1 }); });\n",
+        ),
+        (
+            "strict_eq_old",
+            "test('t', () => { expect(spy.mock.calls[0]?.[0]).toStrictEqual({ a: 1 }); });\n",
+            "test('t', () => { expect(spy).toHaveBeenNthCalledWith(1, { a: 1 }); });\n",
+        ),
+        (
+            "called_with_no_index",
+            "test('t', () => { expect(spy.mock.calls[0]?.[0]).toMatchObject({ a: 1 }); });\n",
+            "test('t', () => { expect(spy).toHaveBeenCalledWith({ a: 1 }); });\n",
+        ),
+        (
+            "leading_zero_index",
+            "test('t', () => { expect(spy.mock.calls[00]?.[0]).toMatchObject({ a: 1 }); });\n",
+            "test('t', () => { expect(spy).toHaveBeenNthCalledWith(1, { a: 1 }); });\n",
+        ),
+    ]
+    for tag, old, new in bad_cases:
+        fs = scan_ts_tampering("tests/mc.test.ts", old, new)
+        assert any(f.rule_id in (RuleId.ASSERTION_WEAKENED, RuleId.ASSERTION_DELETED) for f in fs), (tag, fs)
+    # Leading-zero nth in new must also fail closed.
+    fs_nth = scan_ts_tampering(
+        "tests/mc.test.ts",
+        "test('t', () => { expect(spy.mock.calls[0]?.[0]).toMatchObject({ a: 1 }); });\n",
+        "test('t', () => { expect(spy).toHaveBeenNthCalledWith(01, { a: 1 }); });\n",
+    )
+    assert any(f.rule_id in (RuleId.ASSERTION_WEAKENED, RuleId.ASSERTION_DELETED) for f in fs_nth), fs_nth
+
+
