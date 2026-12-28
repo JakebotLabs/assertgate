@@ -763,3 +763,94 @@ def test_large_test_file_scans_in_linear_time() -> None:
     assert findings[0].rule_id == RuleId.ASSERTION_DELETED
     assert findings[0].symbol == "test_case_117"
     assert elapsed < 2.0, f"expected linear scan <2.0s, took {elapsed:.2f}s"
+
+def test_subst_expr_shadows_and_preserves_input_ast() -> None:
+    import ast
+    from assertgate.rules.python_tampering import _subst_expr
+    env = {
+        "a": ast.parse("b + 1", mode="eval").body,
+        "b": ast.parse("c + 2", mode="eval").body,
+        "c": ast.parse("d + 3", mode="eval").body,
+        "d": ast.parse("e + 4", mode="eval").body,
+        "e": ast.parse("99", mode="eval").body,
+        "x": ast.parse("42", mode="eval").body,
+    }
+    expr = ast.parse("(a, lambda x: x + a, [x + b for x in xs if x > 0], [y + x for y in [x]])", mode="eval").body
+    before_expr = ast.dump(expr)
+    before_env = {k: ast.dump(v) for k, v in env.items()}
+    res = _subst_expr(expr, env)
+    assert ast.dump(expr) == before_expr
+    assert {k: ast.dump(v) for k, v in env.items()} == before_env
+    assert isinstance(res, ast.Tuple)
+    # Depth-4 cap expands a -> b -> c -> d -> e and stops before substituting e -> 99.
+    assert ast.unparse(res.elts[0]) == "e + 4 + 3 + 2 + 1"
+    # Lambda argument x shadows env['x'], while free a still substitutes.
+    assert "lambda x: x +" in ast.unparse(res.elts[1])
+    assert "99" not in ast.unparse(res.elts[1])
+    # Comprehension target x shadows env['x'] in ifs and elt, but not in later comp's iter.
+    assert ast.unparse(res.elts[2]) == "[x + (99 + 4 + 3 + 2) for x in xs if x > 0]"
+    assert ast.unparse(res.elts[3]) == "[y + 42 for y in [42]]"
+
+def test_lazy_std_shadowed_skips_unused_and_catches_shadowed_helpers(monkeypatch) -> None:
+    from assertgate.models import Severity
+    from assertgate.rules import python_tampering as pt
+    calls = 0
+    orig = pt._std_shadowed
+    def counting(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig(*args, **kwargs)
+    monkeypatch.setattr(pt, "_std_shadowed", counting)
+    plain_old = "def test_plain():\n    assert 1 + 1 == 2\n"
+    plain_new = "def test_plain():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n"
+    assert scan_python_tampering("tests/test_plain.py", plain_old, plain_new) == []
+    assert calls == 0
+    sci_old = (
+        "import torch\n"
+        "def test_h():\n"
+        "    def inner():\n"
+        "        torch.testing.assert_close(out, expected)\n"
+        "    inner()\n"
+    )
+    sci_new = (
+        "import torch\n"
+        "def test_h(monkeypatch):\n"
+        "    def inner():\n"
+        "        monkeypatch.setattr(torch.testing, 'assert_close', fake)\n"
+        "        torch.testing.assert_close(out, expected)\n"
+        "    inner()\n"
+    )
+    found = scan_python_tampering("tests/test_sci.py", sci_old, sci_new)
+    assert calls > 0
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in found)
+
+def test_safe_cls_param_seqs_skips_rebound_and_reuses_mr(monkeypatch) -> None:
+    import ast
+    from assertgate.rules import python_tampering as pt
+    rebound_calls = 0
+    orig = pt._mod_rebound
+    def counting(*args, **kwargs):
+        nonlocal rebound_calls
+        rebound_calls += 1
+        return orig(*args, **kwargs)
+    monkeypatch.setattr(pt, "_mod_rebound", counting)
+    empty_tree = ast.parse("class TestEmpty:\n    def test_one(self):\n        assert 1 == 1\n")
+    assert pt._safe_cls_param_seqs(empty_tree, empty_tree.body[0], {}) == {}
+    assert rebound_calls == 0
+    src = (
+        "import pytest\n"
+        "class TestParam:\n"
+        "    CASES = [1, 2, 3]\n"
+        "    @pytest.mark.parametrize('x', CASES)\n"
+        "    def test_one(self, x):\n"
+        "        assert x > 0\n"
+    )
+    tree = ast.parse(src)
+    mr = orig(tree, skip_imports=False)
+    rebound_calls = 0
+    res_mr = pt._safe_cls_param_seqs(tree, tree.body[1], {"pytest": "pytest"}, mr=mr)
+    assert rebound_calls == 0
+    res_plain = pt._safe_cls_param_seqs(tree, tree.body[1], {"pytest": "pytest"})
+    assert rebound_calls == 1
+    assert res_mr.keys() == res_plain.keys() == {"CASES"}
+    assert res_mr["CASES"][:3] == res_plain["CASES"][:3] == ("seq", 3, 0)
