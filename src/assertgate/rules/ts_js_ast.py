@@ -43,9 +43,26 @@ def _is_fn_hdr(toks: list[Tok], end_idx: int, rm: dict[int, int], is_ts: bool) -
     if toks[end_idx].val == "=>": return True
     p = end_idx if toks[end_idx].val == ")" and end_idx in rm else _skip_ts_ret_back(toks, end_idx, rm, is_ts)
     return p >= 0 and toks[p].val == ")" and p in rm and (rm[p] == 0 or toks[rm[p] - 1].val not in ("if", "while", "switch", "with", "for", "catch"))
+def _param_bind_idxs(toks: list[Tok], op: int, cp: int, m: dict[int, int], is_ts: bool) -> set[int]:
+    idxs: set[int] = set()
+    for a, b in _arg_bounds(toks, op, cp, m, is_ts):
+        j = a
+        while j < b and (toks[j].val == "..." or (is_ts and toks[j].kind == "id" and toks[j].val in _CLS_MODS and j + 1 < b and toks[j + 1].kind == "id")): j += 1
+        if j < b and toks[j].kind == "id": idxs.add(j)
+        elif j < b and toks[j].val == "[" and j in m and m[j] < b: idxs |= _param_bind_idxs(toks, j, m[j], m, is_ts)
+        elif j < b and toks[j].val == "{" and j in m and m[j] < b:
+            for x, y in _arg_bounds(toks, j, m[j], m, is_ts):
+                ea = x + (x < y and toks[x].val == "...")
+                if ea + 2 < y and toks[ea + 1].val == ":" and toks[ea + 2].val in ("{", "[") and (ea + 2) in m and m[ea + 2] < y: idxs |= _param_bind_idxs(toks, ea + 2, m[ea + 2], m, is_ts)
+                elif ea + 2 < y and toks[ea + 1].val == ":" and toks[ea + 2].kind == "id": idxs.add(ea + 2)
+                elif ea < y and toks[ea].kind == "id": idxs.add(ea)
+    return idxs
+# Fail-closed Supertest root boundary: unshadowed Supertest bindings are valid ONLY when
+# every file-wide reference is the import/require binding itself or a direct nm(...) /
+# nm.agent(...) call (rejecting all member writes, spyOn, Object.assign, aliasing, eval).
 def _supertest_roots(toks: list[Tok], m: dict[int, int], is_ts: bool, mocked: list[tuple[int, str, str, str]] | None = None) -> dict[str, int]:
     if mocked is None: mocked = _collect_imports_and_mocks(toks, m, is_ts, "")[1]
-    if any(_is_st_spec(spec) for _, spec, _, _ in mocked): return {}
+    if any(_is_st_spec(spec) for _, spec, _, _ in mocked) or _assert_globals_mutated(toks, m, is_ts): return {}
     n, cands, i = len(toks), {}, 0
     while i < n:
         t = toks[i]
@@ -80,11 +97,34 @@ def _supertest_roots(toks: list[Tok], m: dict[int, int], is_ts: bool, mocked: li
                     if toks[j].kind == "id" and j not in bind_idxs and toks[j].val not in ("type", "as"): out.pop(toks[j].val, None)
                     j += 1
         i += 1
-    mut_cands = {nm for nm, (_, is_m) in cands.items() if is_m and nm in out}
+    if not out: return {}
+    rm = {v: k for k, v in m.items()}; decl_idxs: set[int] = set()
     for i, t in enumerate(toks):
-        if not mut_cands: break
-        if t.val in ("{", "[") and i in m and m[i] + 1 < n and toks[m[i] + 1].val in _ASSIGN_OPS: [out.pop(x.val, None) or mut_cands.discard(x.val) for x in toks[i + 1 : m[i]] if x.kind == "id"]
-        elif t.kind == "id" and t.val in mut_cands and _is_bare(toks, i) and ((i > 0 and toks[i - 1].val in ("delete", "++", "--")) or (i + 1 < n and toks[i + 1].val in (_ASSIGN_OPS | {"++", "--"}) and not (i in bind_idxs and toks[i + 1].val == "="))): out.pop(t.val, None); mut_cands.discard(t.val)
+        if t.kind == "id" and _is_bare(toks, i) and t.val in ("const", "let", "var"):
+            for a, b, _, _ in _walk_decls(toks, i, n, m, is_ts)[0]: decl_idxs.add(a) if a == b else decl_idxs.update(_param_bind_idxs(toks, a, b, m, is_ts))
+        elif t.kind == "id" and _is_bare(toks, i) and t.val in ("function", "class"):
+            ni = i + 1 + (t.val == "function" and i + 1 < n and toks[i + 1].val == "*")
+            if ni < n and toks[ni].kind == "id": decl_idxs.add(ni)
+        elif t.val == "=>":
+            p = _skip_ts_ret_back(toks, i - 1, rm, is_ts)
+            if p >= 0 and toks[p].val == ")" and p in rm: decl_idxs |= _param_bind_idxs(toks, rm[p], p, m, is_ts)
+            elif p >= 0 and toks[p].kind == "id": decl_idxs.add(p)
+        elif t.val == "{" and i in m and i > 0:
+            p = (i - 1) if toks[i - 1].val == ")" and (i - 1) in rm else _skip_ts_ret_back(toks, i - 1, rm, is_ts)
+            if p >= 0 and toks[p].val == ")" and p in rm and (toks[rm[p] - 1].val if rm[p] > 0 else "") not in ("if", "while", "switch", "with", "for"):
+                decl_idxs |= _param_bind_idxs(toks, rm[p], p, m, is_ts)
+    for i, t in enumerate(toks):
+        if not out: break
+        if t.kind != "id" or t.val not in out or i == out[t.val] or i in decl_idxs or not _is_bare(toks, i): continue
+        if i > 0 and toks[i - 1].val in ("{", ",") and i + 1 < n and toks[i + 1].val == ":": continue
+        if _is_st_shadowed(toks, i, m, rm, is_ts, t.val, out[t.val]): continue
+        prev = toks[i - 1].val if i > 0 else ""
+        p1 = skip_generic(toks, i + 1) if is_ts and i + 1 < n and toks[i + 1].val == "<" else i + 1
+        ok_call = prev not in ("new", "delete", "++", "--") and (
+            (p1 < n and toks[p1].val == "(")
+            or (i + 3 < n and toks[i + 1].val == "." and toks[i + 2].kind == "id" and toks[i + 2].val == "agent" and (p2 := skip_generic(toks, i + 3) if is_ts and toks[i + 3].val == "<" else i + 3) < n and toks[p2].val == "(")
+        )
+        if not ok_call: out.pop(t.val, None)
     return out
 def _is_st_shadowed(toks: list[Tok], root_idx: int, m: dict[int, int], rm: dict[int, int], is_ts: bool, nm: str, bind_idx: int) -> bool:
     blocks = [(k, m[k]) for k in range(root_idx) if toks[k].val == "{" and k in m and m[k] > root_idx]

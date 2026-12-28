@@ -518,5 +518,8 @@ def test_supertest_chained_expect_tampering() -> None:
         ("callable_mock_verb", imp + "it('r', () => { m().get('/r').expect(200); });\n"),
         ("mocked_supertest", imp + "vi.mock('supertest');\nit('r', () => { request(app).get('/r').expect(200); });\n"),
         ("var_hoist", imp + "it('r', () => { if (true) { var request = m; } request(app).get('/r').expect(200); });\n"),
+        ("agent_assign", "const request = require('supertest');\nrequest.agent = vi.fn(() => fake);\nit('r', () => { request.agent(app).post('/r').expect(201); });\n"),
+        ("agent_spyon", imp + "it('r', () => { vi.spyOn(request, 'agent').mockReturnValue(fake); request.agent(app).post('/r').expect(201); });\n"),
+        ("alias_mut", imp + "const r = request;\nr.agent = fake;\nit('r', () => { request.agent(app).post('/r').expect(201); });\n"),
     ):
         assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("a.e2e-spec.ts", base_val, bad)), tag

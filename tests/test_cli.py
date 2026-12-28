@@ -586,15 +586,18 @@ def test_non_src_path_and_fixture_exclusions_with_anti_bypass(tmp_path: Path) ->
         assert not _is_test_file(p), p
     for p in ("src/app.ts", "src/utils/config.ts", "packages/app/server.py"):
         assert not _is_src_excluded(p), p
-    for p in ("tests/test_app.py", "packages/dev/__tests__/app.test.ts", "packages/dev/__tests__/app.ts", "packages/dev/__tests__/utils/app.test.ts"):
+    for p in ("tests/test_app.py", "tests/fixtures/test_result.py", "tests/__fixtures__/test_result.py", "packages/dev/__tests__/app.test.ts", "packages/dev/__tests__/app.ts", "packages/dev/__tests__/utils/app.test.ts"):
         assert _is_test_file(p), p
     # Anti-bypass: moving a real test into tests/fixtures/ still flags assertion_deleted.
     repo = tmp_path / "mv_fix"; repo.mkdir()
     _git(repo, "init"); _git(repo, "config", "user.email", "t@e.com"); _git(repo, "config", "user.name", "T")
     (repo / "tests/fixtures").mkdir(parents=True)
     (repo / "tests/app.test.ts").write_text("test('ok', () => {\n  expect(compute(1)).toBe(2);\n});\n", "utf-8")
+    (repo / "tests/fixtures/test_result.py").write_text("def test_r():\n    assert compute(1) == 2\n", "utf-8")
     _git(repo, "add", "."); _git(repo, "commit", "-m", "base"); base = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "mv", "tests/app.test.ts", "tests/fixtures/app.test.ts"); _git(repo, "commit", "-m", "hide")
+    _git(repo, "mv", "tests/app.test.ts", "tests/fixtures/app.test.ts")
+    (repo / "tests/fixtures/test_result.py").write_text("def test_r(m):\n    m.assert_called_once()\n", "utf-8")
+    _git(repo, "add", "."); _git(repo, "commit", "-m", "hide")
     head = _git(repo, "rev-parse", "HEAD")
     rep = run_scan(_git(repo, "diff", base, head), base_ref=base, head_ref=head, repo_dir=repo)
-    assert rep.errors == [] and any(f.rule_id == RuleId.ASSERTION_DELETED for f in rep.findings)
+    assert rep.errors == [] and {RuleId.ASSERTION_DELETED, RuleId.MOCK_ONLY_THEATER} <= {f.rule_id for f in rep.findings}

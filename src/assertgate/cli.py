@@ -86,9 +86,8 @@ def _is_ts_file(path: str) -> bool: return bool(_SRC_EXT_RE.search(path.lower())
 def _is_test_file(path: str) -> bool:
     parts = path.lower().split("/")
     dirs, base = parts[:-1], parts[-1]
-    if set(dirs) & _FIXTURE_DIRS: return False
     if _is_py_file(path): return base.startswith("test_") or base.endswith(("_test.py", "_test.pyi")) or base == "tests.py"
-    if not _is_ts_file(path): return False
+    if not _is_ts_file(path) or (set(dirs) & _FIXTURE_DIRS): return False
     if _TEST_EXT_RE.search(base): return True
     if "__tests__" not in dirs: return False
     idx = len(dirs) - 1 - dirs[::-1].index("__tests__")
