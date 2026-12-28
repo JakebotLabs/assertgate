@@ -1043,7 +1043,7 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
     add_s = lambda sig, ln: (strong.__setitem__(sig, strong[sig] + 1), strong_lines.setdefault(sig, ln))
     assign_cnt, bad_assigns = _cached_single_assign(fn, mod_a, sa_cache, sc_cache); blocked = bad_assigns | (skip_env or set()); param_envs = _parametrize_envs(fn, mod_a); param_mult, param_names = _fn_param_count(fn, mod_a, mod_seqs); visited_helpers: dict[int, bool] = {}; fn_rebound: set[str] = set()
     rmult = lambda node, tainted, extra=False: param_mult if (param_mult > 1 and (extra or _loads_tainted(node, tainted))) else 1
-    fn_globs, fn_nonlocs, _ = _cached_scope(fn, sc_cache); fn_std_blk = std_blocked | _std_shadowed(fn.body)
+    fn_globs, fn_nonlocs, _ = _cached_scope(fn, sc_cache); fn_std_blk = std_blocked | _std_shadowed(fn.body, extra_exprs=(*fn.decorator_list, *(cls_node.decorator_list if cls_node else ())))
     def invoke(node: ast.AST, cur_fns: dict) -> bool:
         hit = False
         for nm in _bare_calls(node):
@@ -1051,7 +1051,7 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                 hid = id(entry[0])
                 if hid not in visited_helpers:
                     visited_helpers[hid] = False; hfn, ha, henv, hscope, htaint = entry; hg, hn, hl = _fn_scope_info(hfn)
-                    visited_helpers[hid] = walk(hfn.body, ha, henv, {k: v for k, v in hscope.items() if k not in (hl | _fn_args(hfn) | hg | hn)}, hg | hn, False, False, set(htaint), fn_std_blk | _std_shadowed(hfn.body))
+                    visited_helpers[hid] = walk(hfn.body, ha, henv, {k: v for k, v in hscope.items() if k not in (hl | _fn_args(hfn) | hg | hn)}, hg | hn, False, False, set(htaint), fn_std_blk | _std_shadowed(hfn.body, extra_exprs=tuple(hfn.decorator_list)))
                 hit |= visited_helpers[hid]
         return hit
     def _namedexpr_binds(node: ast.AST) -> set[str]:

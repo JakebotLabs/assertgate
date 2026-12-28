@@ -231,7 +231,7 @@ def _std_assert_operands(call: ast.Call) -> list[ast.AST]:
 def _pop_fn_arg_aliases(aliases: dict[str, str], fn: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
     for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs, fn.args.vararg, fn.args.kwarg):
         if a is not None: aliases[a.arg] = ""
-def _std_shadowed(stmts: list[ast.stmt], *, recurse_fns: bool = False) -> frozenset[str]:
+def _std_shadowed(stmts: list[ast.stmt], *, recurse_fns: bool = False, extra_exprs: tuple[ast.AST, ...] = ()) -> frozenset[str]:
     blk: set[str] = set()
     def _root(nd: ast.AST) -> str | None:
         while isinstance(nd, (ast.Attribute, ast.Subscript)): nd = nd.value
@@ -245,9 +245,45 @@ def _std_shadowed(stmts: list[ast.stmt], *, recurse_fns: bool = False) -> frozen
             return _chain(nd.value) or _root(nd.value)
         return None
     def _add_call_mut(nd: ast.AST) -> None:
-        if isinstance(nd, ast.Call) and isinstance(nd.func, ast.Name) and nd.func.id in ("setattr", "delattr") and nd.args:
-            if (base := _chain(nd.args[0]) or _root(nd.args[0])):
+        if not isinstance(nd, ast.Call) or not (fn_ch := _chain(nd.func)): return
+        kw = {k.arg: k.value for k in nd.keywords if k.arg}
+        a0 = nd.args[0] if nd.args else None
+        if fn_ch in ("setattr", "delattr", "builtins.setattr", "builtins.delattr") and a0 is not None:
+            if (base := _chain(a0) or _root(a0)):
                 blk.add(f"{base}.{nd.args[1].value}" if len(nd.args) >= 2 and isinstance(nd.args[1], ast.Constant) and isinstance(nd.args[1].value, str) else base)
+        elif fn_ch.endswith((".setattr", ".delattr")):
+            t0 = a0 if a0 is not None else kw.get("target")
+            if isinstance(t0, ast.Constant) and isinstance(t0.value, str): blk.add(t0.value)
+            elif t0 is not None and (base := _chain(t0) or _root(t0)):
+                a1 = nd.args[1] if len(nd.args) >= 2 else kw.get("name")
+                blk.add(f"{base}.{a1.value}" if isinstance(a1, ast.Constant) and isinstance(a1.value, str) else base)
+        elif fn_ch == "patch" or fn_ch.endswith(".patch"):
+            t0 = a0 if a0 is not None else kw.get("target")
+            if isinstance(t0, ast.Constant) and isinstance(t0.value, str): blk.add(t0.value)
+        elif fn_ch == "patch.object" or fn_ch.endswith(".patch.object"):
+            t0 = a0 if a0 is not None else kw.get("target")
+            if t0 is not None and (base := _chain(t0) or _root(t0)):
+                a1 = nd.args[1] if len(nd.args) >= 2 else kw.get("attribute")
+                blk.add(f"{base}.{a1.value}" if isinstance(a1, ast.Constant) and isinstance(a1.value, str) else base)
+        elif fn_ch == "patch.multiple" or fn_ch.endswith(".patch.multiple"):
+            t0 = a0 if a0 is not None else kw.get("target")
+            base = t0.value if isinstance(t0, ast.Constant) and isinstance(t0.value, str) else (_chain(t0) or _root(t0) if t0 is not None else None)
+            if base:
+                for k in nd.keywords:
+                    if k.arg is None: blk.add(base)
+                    elif k.arg not in ("target", "spec", "create", "spec_set", "autospec", "new_callable"): blk.add(f"{base}.{k.arg}")
+        elif fn_ch == "patch.dict" or fn_ch.endswith((".patch.dict", ".setitem")):
+            t0 = a0 if a0 is not None else kw.get("in_dict", kw.get("mapping"))
+            is_si = fn_ch.endswith(".setitem")
+            if isinstance(t0, ast.Attribute) and t0.attr == "__dict__" and (base := _chain(t0.value) or _root(t0.value)):
+                blk.add(f"{base}.{nd.args[1].value}" if is_si and len(nd.args) >= 2 and isinstance(nd.args[1], ast.Constant) and isinstance(nd.args[1].value, str) else base)
+            elif t0 is not None and (_chain(t0) == "sys.modules" or (isinstance(t0, ast.Constant) and t0.value == "sys.modules")):
+                if is_si:
+                    if len(nd.args) >= 2 and isinstance(nd.args[1], ast.Constant) and isinstance(nd.args[1].value, str): blk.add(nd.args[1].value)
+                else:
+                    if len(nd.args) >= 2 and isinstance(nd.args[1], ast.Dict):
+                        blk.update(k.value for k in nd.args[1].keys if isinstance(k, ast.Constant) and isinstance(k.value, str))
+                    blk.update(k.arg for k in nd.keywords if k.arg and k.arg not in ("in_dict", "values", "clear"))
     def _expr(nd: ast.AST) -> None:
         if isinstance(nd, ast.Lambda): _expr(nd.body); return
         if isinstance(nd, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
@@ -259,6 +295,11 @@ def _std_shadowed(stmts: list[ast.stmt], *, recurse_fns: bool = False) -> frozen
         elif isinstance(nd, (ast.Attribute, ast.Subscript)) and isinstance(nd.ctx, (ast.Store, ast.Del)) and (mt := _mut_target(nd)): blk.add(mt)
         else: _add_call_mut(nd)
         for ch in ast.iter_child_nodes(nd): _expr(ch)
+    def _g_expr(nd: ast.AST, g_filter: set[str]) -> None:
+        for x in ast.walk(nd):
+            if isinstance(x, ast.Name) and isinstance(x.ctx, (ast.Store, ast.Del)) and x.id in g_filter: blk.add(x.id)
+            elif isinstance(x, (ast.Attribute, ast.Subscript)) and isinstance(x.ctx, (ast.Store, ast.Del)) and (mt := _mut_target(x)): blk.add(mt)
+            else: _add_call_mut(x)
     def _walk(body: list[ast.stmt], g_filter: set[str] | None = None) -> None:
         for s in body:
             if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -276,12 +317,10 @@ def _std_shadowed(stmts: list[ast.stmt], *, recurse_fns: bool = False) -> frozen
             else:
                 for ch in ast.iter_child_nodes(s):
                     if isinstance(ch, ast.expr):
-                        if g_filter is None: _expr(ch)
-                        else:
-                            for x in ast.walk(ch):
-                                if isinstance(x, ast.Name) and isinstance(x.ctx, (ast.Store, ast.Del)) and x.id in g_filter: blk.add(x.id)
-                                elif isinstance(x, (ast.Attribute, ast.Subscript)) and isinstance(x.ctx, (ast.Store, ast.Del)) and (mt := _mut_target(x)): blk.add(mt)
-                                else: _add_call_mut(x)
+                        _expr(ch) if g_filter is None else _g_expr(ch, g_filter)
+                    elif isinstance(ch, ast.withitem):
+                        _expr(ch.context_expr) if g_filter is None else _g_expr(ch.context_expr, g_filter)
+                        if ch.optional_vars is not None: _expr(ch.optional_vars) if g_filter is None else _g_expr(ch.optional_vars, g_filter)
                     elif isinstance(ch, ast.ExceptHandler):
                         if g_filter is None and ch.name: blk.add(ch.name)
                         _walk(ch.body, g_filter)
@@ -291,10 +330,11 @@ def _std_shadowed(stmts: list[ast.stmt], *, recurse_fns: bool = False) -> frozen
                         _walk(ch.body, g_filter)
                 for attr in ("body", "orelse", "finalbody"):
                     if isinstance(sub := getattr(s, attr, None), list): _walk(sub, g_filter)
+    for ex in extra_exprs: _expr(ex)
     _walk(stmts); return frozenset(blk)
-def _analyze_fn_body(fn: ast.FunctionDef | ast.AsyncFunctionDef, hollow_spans: list[tuple[int, int]] | None = None, mod_aliases: dict[str, str] | None = None, std_blocked: frozenset[str] = frozenset()) -> tuple[int, int, list[int]]:
+def _analyze_fn_body(fn: ast.FunctionDef | ast.AsyncFunctionDef, hollow_spans: list[tuple[int, int]] | None = None, mod_aliases: dict[str, str] | None = None, std_blocked: frozenset[str] = frozenset(), extra_decs: tuple[ast.AST, ...] = ()) -> tuple[int, int, list[int]]:
     mock_n = real_n = 0; hollow_lines: list[int] = []; fn_aliases = dict(mod_aliases or {})
-    _pop_fn_arg_aliases(fn_aliases, fn); fn_std_blk = std_blocked | _std_shadowed(fn.body)
+    _pop_fn_arg_aliases(fn_aliases, fn); fn_std_blk = std_blocked | _std_shadowed(fn.body, extra_exprs=(*fn.decorator_list, *extra_decs))
     def walk_stmts(stmts: list[ast.stmt], active_calls: set[str], base_aliases: dict[str, str], cur_std_blk: frozenset[str]) -> None:
         nonlocal mock_n, real_n
         aliases = dict(base_aliases)
@@ -1522,7 +1562,7 @@ def _scan_python_theater_with_sites(path: str, source: str) -> tuple[list[Findin
     for qname, fn in _iter_test_fns(tree):
         if _fn_allows(fn, reasoned): continue
         hollow_spans: list[tuple[int, int]] = []
-        mock_n, real_n, hollow_lines = _analyze_fn_body(fn, hollow_spans, mod_aliases, mod_std_blk)
+        mock_n, real_n, hollow_lines = _analyze_fn_body(fn, hollow_spans, mod_aliases, mod_std_blk, tuple(ow.node.decorator_list) if (ow := owners.get(id(fn))) else ())
         if mock_n > 0 and real_n == 0:
             findings.append(Finding(RuleId.MOCK_ONLY_THEATER, Severity.ERROR, path, fn.lineno, f"mock_asserts={mock_n} real_asserts=0", qname))
         for ln, hsp in zip(hollow_lines, hollow_spans):
