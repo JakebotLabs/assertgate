@@ -168,3 +168,36 @@ def test_lazy_norm_fn_sig_preserves_rename_matching() -> None:
     new = "import os\ndef f_new():\n    return os.getenv('PYTEST_CURRENT_TEST')\n"
     assert scan_python_src_backdoors("src/ren.py", old, new) == []
     assert _syms(scan_python_src_backdoors("src/ren.py", old, new.replace("PYTEST_CURRENT_TEST", "PYTEST_VERSION"))) == {(RuleId.SRC_TEST_BACKDOOR, "<module>.f_new")}
+def test_silent_except_preset_severity_allow_and_diffing() -> None:
+    from assertgate.models import Severity
+    old = (
+        "def preexisting():\n    try: close()\n    except Exception: pass\n"
+        "def kept_allow():\n    try: close()\n    except: pass\n"
+    )
+    new = (
+        "import os\n"
+        "def preexisting():\n    try: close()\n    except Exception: pass\n"
+        "def kept_allow():\n    try: close()\n    except: pass\n"
+        "def added_bare():\n    try: work()\n    except: pass\n"
+        "def added_broad():\n    try: work()\n    except Exception: pass\n"
+        "def added_base():\n    try: work()\n    except BaseException: pass\n"
+        "def added_allowed():\n    try: cleanup()\n    except Exception:  # assertgate:allow - optional close\n        pass\n"
+        "def added_unreasoned():\n    try: cleanup()\n    except Exception:  # assertgate:allow\n        pass\n"
+        "def env_pytest(): return os.environ.get('PYTEST_CURRENT_TEST')\n"
+        "def env_ver(): return os.getenv('PYTEST_VERSION')\n"
+    )
+    for preset, exc_sev in (("standard", Severity.WARNING), ("strict", Severity.ERROR)):
+        findings = scan_python_src_backdoors("src/preset.py", old, new, preset=preset)
+        by_sym = {(f.rule_id, f.symbol): f.severity for f in findings}
+        assert by_sym == {
+            (RuleId.SRC_TEST_BACKDOOR, "<module>.added_bare"): exc_sev,
+            (RuleId.SRC_TEST_BACKDOOR, "<module>.added_broad"): exc_sev,
+            (RuleId.SRC_TEST_BACKDOOR, "<module>.added_base"): exc_sev,
+            (RuleId.SRC_TEST_BACKDOOR, "<module>.added_unreasoned"): exc_sev,
+            (RuleId.UNREASONED_ALLOW, ""): Severity.ERROR,
+            (RuleId.SRC_TEST_BACKDOOR, "<module>.env_pytest"): Severity.ERROR,
+            (RuleId.SRC_TEST_BACKDOOR, "<module>.env_ver"): Severity.ERROR,
+        }, (preset, by_sym)
+    default_findings = scan_python_src_backdoors("src/preset.py", old, new)
+    assert {(f.rule_id, f.symbol): f.severity for f in default_findings} == {(f.rule_id, f.symbol): f.severity for f in scan_python_src_backdoors("src/preset.py", old, new, preset="standard")}
+    with pytest.raises(ValueError, match="invalid preset"): scan_python_src_backdoors("src/preset.py", "", "", preset="relaxed")

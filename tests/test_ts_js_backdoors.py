@@ -63,3 +63,32 @@ def test_callbacks_params_multiline_and_ts_edges() -> None:
         "export const f3 = function(process: any): { ok: boolean } { return { ok: process.env.NODE_ENV === 'test' }; };\nexport const o = { f(process: any): { ok: boolean } { return { ok: process.env.NODE_ENV === 'test' }; } };\nexport class S2 { k = 'NODE_ENV'; run() { return process.env[k] === 'test'; } }\nexport const arr = (xs: any[]) => { const [process] = xs; return process.env.NODE_ENV === 'test'; };\n"
     )
     assert len(scan_ts_src_backdoors("src/r2.tsx", "", r2_pos)) == 14 and scan_ts_src_backdoors("src/r2_clean.tsx", "", r2_neg) == [] and scan_ts_src_backdoors("src/asi.ts", "", "export function parse(x: string): void\nexport function parse(process: any) { return process.env.NODE_ENV === 'test'; }\n") == []
+def test_empty_catch_preset_severity_allow_and_diffing() -> None:
+    import pytest
+    from assertgate.models import Severity
+    old = "export function preexisting() { try { close(); } catch {} }\n"
+    new = (
+        "export function preexisting() { try { close(); } catch {} }\n"
+        "export function addedBare() { try { run(); } catch {} }\n"
+        "export function addedTyped() { try { run(); } catch (err: unknown) { /* ignore */ } }\n"
+        "export function addedAllowed() { try { close(); } catch {\n // assertgate:allow - optional close\n } }\n"
+        "export function addedUnreasoned() { try { close(); } catch {\n // assertgate:allow\n } }\n"
+        "export function envNode() { return process.env.NODE_ENV === 'test'; }\n"
+        "export function envVitest() { return Boolean(process.env.VITEST); }\n"
+        "export function envJest() { return Boolean(process.env.JEST_WORKER_ID); }\n"
+    )
+    for preset, catch_sev in (("standard", Severity.WARNING), ("strict", Severity.ERROR)):
+        findings = scan_ts_src_backdoors("src/preset.ts", old, new, preset=preset)
+        by_sym = {(f.rule_id, f.symbol): f.severity for f in findings}
+        assert by_sym == {
+            (RuleId.SRC_TEST_BACKDOOR, "<module>.addedBare"): catch_sev,
+            (RuleId.SRC_TEST_BACKDOOR, "<module>.addedTyped"): catch_sev,
+            (RuleId.SRC_TEST_BACKDOOR, "<module>.addedUnreasoned"): catch_sev,
+            (RuleId.UNREASONED_ALLOW, ""): Severity.ERROR,
+            (RuleId.SRC_TEST_BACKDOOR, "<module>.envNode"): Severity.ERROR,
+            (RuleId.SRC_TEST_BACKDOOR, "<module>.envVitest"): Severity.ERROR,
+            (RuleId.SRC_TEST_BACKDOOR, "<module>.envJest"): Severity.ERROR,
+        }, (preset, by_sym)
+    default_findings = scan_ts_src_backdoors("src/preset.ts", old, new)
+    assert {(f.rule_id, f.symbol): f.severity for f in default_findings} == {(f.rule_id, f.symbol): f.severity for f in scan_ts_src_backdoors("src/preset.ts", old, new, preset="standard")}
+    with pytest.raises(ValueError, match="invalid preset"): scan_ts_src_backdoors("src/preset.ts", "", "", preset="relaxed")
