@@ -214,7 +214,7 @@ def _is_pure(expr: list[Tok]) -> bool: return bool(toks := _unwrap(expr)) and to
 def _norm(expr: list[Tok]) -> tuple[tuple[str, str], ...]: return tuple((t.kind, t.val) for t in _unwrap(expr))
 _MIXED_OBJ_MATCHERS = frozenset({"toEqual", "toStrictEqual", "toMatchObject"})
 _WILDCARD_MATCHERS = frozenset({"anything", "any", "objectContaining", "arrayContaining", "stringContaining", "stringMatching", "not"})
-_CAST_STOP_OPS = frozenset({"?", ",", "&&", "||", "??", "==", "!=", "===", "!==", "+", "-", "*", "/", "%", "**", "=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??="})
+_CAST_STOP_OPS = frozenset({"?", ":", ",", "&&", "||", "??", "==", "!=", "===", "!==", "+", "-", "*", "/", "%", "**", "=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??="})
 def _is_mock_expr(expr: list[Tok]) -> bool: return any(expr[i].val == "mock" and expr[i + 1].val == "." and expr[i + 2].kind == "id" and expr[i + 2].val in _MOCK_PROPS and expr[i - 1].val == "." for i in range(1, len(expr) - 2))
 def _has_mock_prop(expr: list[Tok]) -> bool:
     return any(
@@ -287,6 +287,7 @@ def _parse_plain_arr(expr: list[Tok], is_ts: bool) -> list[list[Tok]] | None:
             items.append(cur); cur = []; i += 1; continue
         if not cur and t.val == "...": return None
         if t.val in ("(", "[", "{") and i in om and om[i] < len(toks) - 1: cur.extend(toks[i : om[i] + 1]); i = om[i] + 1; continue
+        if is_ts and t.kind == "op" and t.val == "<" and i < (j := skip_generic(toks, i)) <= len(toks) - 1: cur.extend(toks[i:j]); i = j; continue
         cur.append(t); i += 1
     if cur: items.append(cur)
     return items
@@ -518,7 +519,7 @@ def _analyze_body(toks: list[Tok], start: int, end: int, m: dict[int, int], is_t
                         raw_m = prop in _MOCK_MATCHERS or _is_mock_expr(actual)
                         mixed_r = raw_m and prop not in _MOCK_MATCHERS and _is_mock_expr(actual) and _has_real_obj_prop(actual, prop, margs, neg, is_ts, is_rr)
                         is_h = (not raw_m) and _is_hollow_expect(actual, prop, margs, neg)
-                        mock_n += raw_m; real_n += mixed_r or ((not raw_m) and (not is_h))
+                        mock_n += raw_m and not mixed_r; real_n += mixed_r or ((not raw_m) and (not is_h))
                         if is_h: hollow.append(t.line); (hollow_spans.append((t.line, toks[i - 1].line)) if hollow_spans is not None else None)
                         break
                     k += 2
@@ -929,7 +930,7 @@ def _eval_helper_asserts(toks: list[Tok], s: int, e: int, m: dict[int, int], is_
                         mixed_r = raw_m and prop not in _MOCK_MATCHERS and _is_mock_expr(actual) and _has_real_obj_prop(actual, prop, margs, neg, is_ts, is_rej or is_res)
                         is_h = (not raw_m) and _is_hollow_expect(actual, prop, margs, neg)
                         is_th = prop in ("toThrow", "toThrowError", "toThrowErrorMatchingSnapshot", "toThrowErrorMatchingInlineSnapshot") and not neg
-                        cnt, sp = (int(mixed_r or ((not raw_m) and (not is_h) and (not is_th))), int(raw_m), int(is_rej or is_th), int((prop not in _MOCK_MATCHERS) and is_h)), (p, s, e, frames)
+                        cnt, sp = (int(mixed_r or ((not raw_m) and (not is_h) and (not is_th))), int(raw_m and not mixed_r), int(is_rej or is_th), int((prop not in _MOCK_MATCHERS) and is_h)), (p, s, e, frames)
                         (_add_c(cnt, sp) if (not (is_rej or is_res) or (is_async_fn and had_aw) or (is_ret and deliv)) else (pend.__setitem__(bind_nm, ["c", cnt, False, sp]) if bind_nm is not None and not had_aw and _clean_end(ep) else None))
                     i = (ep + (ep < e and toks[ep].val == ";")) if ep >= 0 else m[k + 2] + 1; break
                 k += 2

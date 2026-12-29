@@ -231,7 +231,8 @@ def test_ts_mixed_mock_and_real_object_expect() -> None:
     clean_helper = "function h(res, w) { expect({ ok: res.ok, warned: w.mock.calls }).toEqual({ ok: true, warned: [['a']] }); }\nit('hlp', () => { h(r, spy); });\n"
     clean_shorthand = "it('short', () => { const ok = run(); expect({ ok, warned: w.mock.calls }).toEqual({ ok: true, warned: [['a']] }); });\n"
     clean_as_const = "it('cast', () => { expect({ ok: res.ok, warned: w.mock.calls } as const).toEqual({ ok: true, warned: [['a']] }); });\n"
-    for src in (clean, clean_ok, clean_mo, clean_nested, clean_arr, clean_helper, clean_shorthand, clean_as_const):
+    clean_tern_as = "it('tern real as', () => { expect({ a: f.mock.calls, b: cond ? res.x as number : res.y }).toEqual({ a: [['x']], b: 1 }); });\n"
+    for src in (clean, clean_ok, clean_mo, clean_nested, clean_arr, clean_helper, clean_shorthand, clean_as_const, clean_tern_as):
         assert scan_ts_theater("a.test.ts", src) == [], src
     for bad in (
         "it('only mocks', () => { expect({ a: f.mock.calls, b: g.mock.results }).toEqual({ a: [['x']], b: [] }); });\n",
@@ -247,6 +248,7 @@ def test_ts_mixed_mock_and_real_object_expect() -> None:
         "it('empty obj', () => { expect({ a: f.mock.calls, b: {} }).toEqual({ a: [['x']], b: {} }); });\n",
         "it('empty arr', () => { expect({ a: f.mock.calls, b: [] }).toEqual({ a: [['x']], b: [] }); });\n",
         "it('sparse arr', () => { expect({ a: f.mock.calls, b: [, res] }).toEqual({ a: [['x']], b: [, 'y'] }); });\n",
+        "it('arr gen cast', () => { expect({ a: f.mock.calls, b: [1 as Record<string, number>] }).toEqual({ a: [['x']], b: [1] }); });\n",
         "it('spread act', () => { expect({ ...o, a: f.mock.calls, b: res }).toEqual({ a: [['x']], b: 1 }); });\n",
         "it('dup key', () => { expect({ a: f.mock.calls, 'a': res }).toEqual({ a: 1 }); });\n",
         "it('getter', () => { expect({ a: f.mock.calls, get b() { return 1; } }).toEqual({ a: [['x']], b: 1 }); });\n",
@@ -264,6 +266,10 @@ def test_ts_mixed_mock_and_real_object_expect() -> None:
         "it('proto key', () => { expect({ a: f.mock.calls, __proto__: res }).toEqual({ a: [['x']], __proto__: 1 }); });\n",
         "it('tern cast', () => { expect({ a: f.mock.calls, b: 1 as number ? 1 : 1 }).toEqual({ a: [['x']], b: 1 }); });\n",
         "it('tern same', () => { expect({ a: f.mock.calls, b: cond ? 1 : 1 }).toEqual({ a: [['x']], b: 1 }); });\n",
+        "it('tern true as', () => { expect({ a: f.mock.calls, b: true ? 1 as number : 2 }).toEqual({ a: [['x']], b: 1 }); });\n",
+        "it('tern eq as', () => { expect({ a: f.mock.calls, b: cond ? 1 as number : 1 }).toEqual({ a: [['x']], b: 1 }); });\n",
+        "it('tern id as', () => { expect({ a: f.mock.calls, b: cond ? x as any : x }).toEqual({ a: [['x']], b: 1 }); });\n",
+        "it('tern true sat', () => { expect({ a: f.mock.calls, b: true ? 1 satisfies number : 2 }).toEqual({ a: [['x']], b: 1 }); });\n",
         "it('nest spr obj', () => { expect({ a: f.mock.calls, b: { ...o } }).toEqual({ a: [['x']], b: { k: 1 } }); });\n",
         "it('nest spr arr', () => { expect({ a: f.mock.calls, b: [...xs] }).toEqual({ a: [['x']], b: [1] }); });\n",
         "it('nest getter', () => { expect({ a: f.mock.calls, b: { get k() { return 1; } } }).toEqual({ a: [['x']], b: { k: 1 } }); });\n",
@@ -273,3 +279,10 @@ def test_ts_mixed_mock_and_real_object_expect() -> None:
     # Mixed object expect inside test still fails when matched with only a mock call check in separate line? No,
     # ensure a standalone toHaveBeenCalledWith keeps failing.
     assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", "it('m', () => { expect(planFn).toHaveBeenCalledWith(expect.objectContaining({ policy: {} })); });\n"))
+    from assertgate.rules import scan_ts_tampering
+    hlp_src = "function h(res, w) { expect({ ok: res.ok, warned: w.mock.calls }).toEqual({ ok: true, warned: [['a']] }); }\nit('t', () => { h(r, spy); });\n"
+    inl_src = "it('t', () => { expect({ ok: r.ok, warned: spy.mock.calls }).toEqual({ ok: true, warned: [['a']] }); });\n"
+    two_src = "it('t', () => { expect({ ok: r.ok, warned: spy.mock.calls }).toEqual({ ok: true, warned: [['a']] }); expect(r.count).toBeGreaterThan(0); });\n"
+    assert scan_ts_tampering("a.test.ts", hlp_src, inl_src) == []
+    assert scan_ts_tampering("a.test.ts", inl_src, hlp_src) == []
+    assert _rules(scan_ts_tampering("a.test.ts", two_src, hlp_src)) == {RuleId.ASSERTION_DELETED}
