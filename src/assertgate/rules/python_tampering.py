@@ -20,6 +20,8 @@ _WEAK_UNITTEST = frozenset({"assertIn", "assertNotIn", "assertNotEqual", "assert
 _TAUT_CMP_UNITTEST = frozenset({"assertEqual", "assertEquals", "assertIs", "assertNotEqual", "assertNotEquals", "assertIsNot", "assertAlmostEqual", "assertAlmostEquals"})
 _LITERAL_NODES, _COMPOUND = (ast.Constant, ast.UnaryOp, ast.Tuple, ast.List, ast.Dict, ast.Set), (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.TryStar, ast.Match)
 _FN, _COMPS, _TYPE_ALIAS = (ast.FunctionDef, ast.AsyncFunctionDef), (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp), getattr(ast, "TypeAlias", ())
+_FN_CLS, _IMP_PAIR, _GLOB_NONLOC = (*_FN, ast.ClassDef), (ast.Import, ast.ImportFrom), (ast.Global, ast.Nonlocal)
+_SCOPE_LEAVES = (ast.Constant, ast.expr_context, ast.operator, ast.unaryop, ast.boolop, ast.cmpop)
 _MUT_PY_METHODS, _IMPURE_BIND_NODES, _IMM_TYPES = frozenset({"append", "extend", "insert", "pop", "remove", "clear", "update", "setdefault", "sort", "reverse", "add", "discard", "__setitem__", "__delitem__", "__ior__"}), (ast.Yield, ast.YieldFrom, ast.NamedExpr), (int, float, complex, str, bytes, bool, type(None))
 _is_imm_rhs, _imm_dict_keys = (lambda v: isinstance(v, ast.Tuple) or ((cv := _const_val(v))[0] and isinstance(cv[1], _IMM_TYPES))), (lambda val: {k for k, ok in d.items() if ok} if isinstance(val, ast.Dict) and all(k is not None and (kc := _const_val(k))[0] and isinstance(kc[1], _IMM_TYPES) for k in val.keys) and (d := {_const_val(k)[1]: _is_imm_rhs(v) for k, v in zip(val.keys, val.values)}) is not None else set())
 _lit_is = lambda a, b: (a is b) if isinstance(a, (type(None), bool)) or isinstance(b, (type(None), bool)) else (type(a) is type(b) and isinstance(a, (int, float, str, bytes)) and a == b)
@@ -282,18 +284,27 @@ _fn_args = lambda fn: {a.arg for a in (*fn.args.posonlyargs, *fn.args.args, *fn.
 def _scope_info(stmts: list[ast.stmt]) -> tuple[set[str], set[str], set[str]]:
     globs: set[str] = set(); nonlocs: set[str] = set(); locs: set[str] = set()
     def rec(node: ast.AST) -> None:
-        if isinstance(node, (*_FN, ast.ClassDef)):
+        nt = type(node)
+        if nt is ast.Name:
+            if isinstance(node.ctx, (ast.Store, ast.Del)): locs.add(node.id)
+            return
+        if nt is ast.Lambda or isinstance(node, _SCOPE_LEAVES): return
+        if isinstance(node, _FN_CLS):
             locs.add(node.name)
-            exs = (*node.bases, *(k.value for k in node.keywords)) if isinstance(node, ast.ClassDef) else (*node.args.defaults, *(d for d in node.args.kw_defaults if d), *(a.annotation for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs, node.args.vararg, node.args.kwarg) if a and a.annotation), *([node.returns] if node.returns else ()))
+            exs = (*node.bases, *(k.value for k in node.keywords)) if nt is ast.ClassDef else (*node.args.defaults, *(d for d in node.args.kw_defaults if d), *(a.annotation for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs, node.args.vararg, node.args.kwarg) if a and a.annotation), *([node.returns] if node.returns else ()))
             for ex in (*node.decorator_list, *exs): rec(ex)
             return
-        if isinstance(node, ast.Lambda): return
-        if isinstance(node, (ast.Global, ast.Nonlocal)): (globs if isinstance(node, ast.Global) else nonlocs).update(node.names); return
-        if isinstance(node, (ast.Import, ast.ImportFrom)): locs.update(a.asname or a.name.split(".", 1)[0] for a in node.names if a.name != "*"); return
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)): locs.add(node.id); return
-        if nm := (node.name if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) else (node.rest if isinstance(node, ast.MatchMapping) else (node.name.id if _TYPE_ALIAS and isinstance(node, _TYPE_ALIAS) and isinstance(node.name, ast.Name) else None))): locs.add(nm)
-        for ch in ast.iter_child_nodes(node):
-            for sub in (ch.iter, *ch.ifs) if (isinstance(node, _COMPS) and isinstance(ch, ast.comprehension)) else (ch,): rec(sub)
+        if isinstance(node, _GLOB_NONLOC): (globs if nt is ast.Global else nonlocs).update(node.names); return
+        if isinstance(node, _IMP_PAIR): locs.update(a.asname or a.name.split(".", 1)[0] for a in node.names if a.name != "*"); return
+        if nm := (node.name if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) else (node.rest if nt is ast.MatchMapping else (node.name.id if _TYPE_ALIAS and nt is _TYPE_ALIAS and type(node.name) is ast.Name else None))): locs.add(nm)
+        if isinstance(node, _COMPS):
+            for ch in ast.iter_child_nodes(node):
+                if type(ch) is ast.comprehension:
+                    rec(ch.iter)
+                    for fl in ch.ifs: rec(fl)
+                else: rec(ch)
+            return
+        for ch in ast.iter_child_nodes(node): rec(ch)
     for st in stmts: rec(st)
     return globs, nonlocs, locs - globs - nonlocs
 _fn_scope_info, _block_binds = (lambda fn: _scope_info(fn.body)), (lambda st: set().union(*_scope_info([st])))
@@ -333,18 +344,33 @@ def _cached_scope(fn: ast.FunctionDef | ast.AsyncFunctionDef, sc_cache: dict[int
     res = _fn_scope_info(fn); sc_cache[id(fn)] = res; return res
 def _single_assign_info(fn: ast.FunctionDef | ast.AsyncFunctionDef, mod_a: dict[str, str], sc_cache: dict[int, tuple[set[str], set[str], set[str]]] | None = None) -> tuple[Counter[str], set[str]]:
     globs, nonlocs, _ = _cached_scope(fn, sc_cache); counts: Counter[str] = Counter(); sh: set[str] = globs | nonlocs | _fn_args(fn); imp_names: set[str] = set(); imp_a = dict(mod_a)
-    [_apply_alias(imp_a, st) for st in fn.body if isinstance(st, (ast.Import, ast.ImportFrom))]
+    [_apply_alias(imp_a, st) for st in fn.body if isinstance(st, _IMP_PAIR)]
+    assigns: list[ast.Assign | ast.AnnAssign] = []; for_nodes: list[ast.For | ast.AsyncFor] = []; mut_nodes: list[ast.AST] = []; augs: list[ast.AugAssign] = []
     for n in ast.walk(fn):
-        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)): counts[n.id] += 1
+        nt = type(n)
+        if nt is ast.Name:
+            if isinstance(n.ctx, (ast.Store, ast.Del)): counts[n.id] += 1
+        elif nt is ast.AugAssign: augs.append(n)
+        elif (nt is ast.Assign or nt is ast.AnnAssign) and n.value is not None: assigns.append(n)
+        elif nt is ast.For or nt is ast.AsyncFor: for_nodes.append(n)
         elif isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name: sh.add(n.name)
-        elif (isinstance(n, ast.MatchMapping) and n.rest) or (isinstance(n, (*_FN, ast.ClassDef)) and n is not fn): sh.add(n.rest if isinstance(n, ast.MatchMapping) else n.name)
-        elif isinstance(n, (ast.Import, ast.ImportFrom)): imp_names.update(a.asname or a.name.split(".", 1)[0] for a in n.names if a.name != "*")
-    sh |= counts.keys(); taint: set[str] = set(); edges: dict[str, set[tuple[str, int]]] = {}; seen: set[tuple[str, int]] = set(); q: list[tuple[str, int]] = []; imm_d: dict[str, set[object]] = {}; bad_k: dict[str, set[object]] = {}; dirty: set[str] = set(); skip_s: set[int] = set(); sub_muts: list[ast.Subscript] = []; augs: list[ast.AugAssign] = []; add_t = lambda nm, d: (seen.add((nm, d)), taint.add(nm), q.append((nm, d))) if (nm, d) not in seen else None
-    for n in ast.walk(fn):
-        if isinstance(n, ast.AugAssign): augs.append(n); skip_s.add(id(n.target))
-        elif isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None: tgts = n.targets if isinstance(n, ast.Assign) else (n.target,); [_add_alias(edges, t, n.value, imp_a, sh) for t in tgts]; [skip_s.add(id(t)) for t in tgts if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and _is_imm_rhs(n.value)]; imm_d.update({tgts[0].id: _imm_dict_keys(n.value)} if len(tgts) == 1 and isinstance(tgts[0], ast.Name) and counts[tgts[0].id] == 1 and isinstance(n.value, ast.Dict) else {})
-        elif isinstance(n, (ast.For, ast.AsyncFor)): _add_alias(edges, n.target, n.iter, imp_a, sh, force=2)
-        if (((isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del))) or (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _MUT_PY_METHODS)) and (recv := n.func.value if isinstance(n, ast.Call) else n.value) is not None): (sub_muts.append(n) if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) else (dirty.add(rn) if isinstance(n, ast.Call) and (rn := _root_name(recv, imp_a, sh)) is not None else None)); (add_t(rn, 1 if isinstance(recv, ast.Name) else 2) if (rn := _root_name(recv, imp_a, sh)) is not None else None)
+        elif (nt is ast.MatchMapping and n.rest) or (isinstance(n, _FN_CLS) and n is not fn): sh.add(n.rest if nt is ast.MatchMapping else n.name)
+        elif isinstance(n, _IMP_PAIR): imp_names.update(a.asname or a.name.split(".", 1)[0] for a in n.names if a.name != "*")
+        elif ((nt is ast.Attribute or nt is ast.Subscript) and isinstance(n.ctx, (ast.Store, ast.Del))) or (nt is ast.Call and type(n.func) is ast.Attribute and n.func.attr in _MUT_PY_METHODS): mut_nodes.append(n)
+    sh |= counts.keys(); taint: set[str] = set(); edges: dict[str, set[tuple[str, int]]] = {}; seen: set[tuple[str, int]] = set(); q: list[tuple[str, int]] = []; imm_d: dict[str, set[object]] = {}; bad_k: dict[str, set[object]] = {}; dirty: set[str] = set(); skip_s: set[int] = set(); sub_muts: list[ast.Subscript] = []; add_t = lambda nm, d: (seen.add((nm, d)), taint.add(nm), q.append((nm, d))) if (nm, d) not in seen else None
+    for n in augs: skip_s.add(id(n.target))
+    for n in assigns:
+        tgts = n.targets if type(n) is ast.Assign else (n.target,)
+        [_add_alias(edges, t, n.value, imp_a, sh) for t in tgts]
+        [skip_s.add(id(t)) for t in tgts if type(t) is ast.Subscript and type(t.value) is ast.Name and _is_imm_rhs(n.value)]
+        if len(tgts) == 1 and type(tgts[0]) is ast.Name and counts[tgts[0].id] == 1 and type(n.value) is ast.Dict: imm_d.update({tgts[0].id: _imm_dict_keys(n.value)})
+    for n in for_nodes: _add_alias(edges, n.target, n.iter, imp_a, sh, force=2)
+    for n in mut_nodes:
+        recv = n.func.value if type(n) is ast.Call else n.value
+        if recv is None: continue
+        if type(n) is ast.Subscript and type(n.value) is ast.Name: sub_muts.append(n)
+        elif type(n) is ast.Call and (rn := _root_name(recv, imp_a, sh)) is not None: dirty.add(rn)
+        if (rn := _root_name(recv, imp_a, sh)) is not None: add_t(rn, 1 if type(recv) is ast.Name else 2)
     [bad_k.setdefault(s.value.id, set()).add(kc[1]) if (kc := _const_val(s.slice))[0] and isinstance(kc[1], _IMM_TYPES) else dirty.add(s.value.id) for s in sub_muts if id(s) not in skip_s]; z_srcs = {s for es in edges.values() for s, ek in es if ek == 0}
     [add_t(rn, 1 if isinstance(t, ast.Name) or imm_sub else 2) for n in augs if isinstance(t := n.target, (ast.Name, ast.Attribute, ast.Subscript)) and (rn := _root_name(t.value if (imm_sub := isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and bool(es := edges.get(t.value.id)) and counts[t.value.id] == 1 and t.value.id not in (dirty | z_srcs) and (kc := _const_val(t.slice))[0] and isinstance(kc[1], _IMM_TYPES) and kc[1] not in bad_k.get(t.value.id, ()) and all(ek == 1 and kc[1] in (imm_d.get(src) or ()) for src, ek in es)) else t, imp_a, sh)) is not None]
     while q: nm, d = q.pop(); [add_t(src, nt) for src, ek in edges.get(nm, ()) if (nt := 0 if (ek == 1 and d == 1) else (2 if ek else d))]
@@ -1230,8 +1256,9 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
     def _namedexpr_binds(node: ast.AST) -> set[str]:
         out_ne: set[str] = set()
         def rec_ne(nd: ast.AST) -> None:
-            if isinstance(nd, (*_FN, ast.ClassDef, ast.Lambda)): return
-            if isinstance(nd, ast.NamedExpr): out_ne.add(nd.target.id)
+            nt = type(nd)
+            if nt is ast.Name or nt is ast.Lambda or isinstance(nd, _SCOPE_LEAVES) or isinstance(nd, _FN_CLS): return
+            if nt is ast.NamedExpr: out_ne.add(nd.target.id)
             for ch in ast.iter_child_nodes(nd): rec_ne(ch)
         for ch in ast.iter_child_nodes(node): rec_ne(ch)
         return out_ne
@@ -1376,7 +1403,23 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                 if top_level and not isinstance(s, (ast.Import, ast.ImportFrom)): _blank_local(_namedexpr_binds(s), aliases, fns)
         return used_taint
     walk(fn.body, fn_a, {}, {}, fn_globs | fn_nonlocs, True); return asserts, raises, strong, strong_lines, weak, skips, taut, eq_pairs, full_eq, uncond_skips, (eff_checks, eff_raises, eff_strong), param_mult, tuple(sorted(cond_sigs))
-_expr_children = lambda e: [e.value, *e.targets] if isinstance(e, ast.Assign) else ([*([] if e.value is None else [e.value]), e.target] if isinstance(e, ast.AnnAssign) else ([x for kv in zip(e.keys, e.values) for x in kv if x is not None] if isinstance(e, ast.Dict) else ([e.func, *e.args, *(k.value for k in e.keywords)] if isinstance(e, ast.Call) else list(ast.iter_child_nodes(e)))))
+def _expr_children(e: ast.AST):
+    et = type(e)
+    if et is ast.Call: return [e.func, *e.args, *(k.value for k in e.keywords)]
+    if et is ast.Attribute: return (e.value,)
+    if et is ast.Subscript: return (e.value, e.slice)
+    if et is ast.UnaryOp: return (e.operand,)
+    if et is ast.BinOp: return (e.left, e.right)
+    if et is ast.Compare: return (e.left, *e.comparators)
+    if et is ast.Expr: return (e.value,)
+    if et is ast.Return: return () if e.value is None else (e.value,)
+    if et in (ast.List, ast.Tuple, ast.Set): return e.elts
+    if et is ast.JoinedStr: return e.values
+    if et is ast.Starred: return (e.value,)
+    if et is ast.Assign: return [e.value, *e.targets]
+    if et is ast.AnnAssign: return [e.target] if e.value is None else [e.value, e.target]
+    if et is ast.Dict: return [x for kv in zip(e.keys, e.values) for x in kv if x is not None]
+    return list(ast.iter_child_nodes(e))
 def _hit_stats(link) -> tuple[Counter[str], int, Counter[str]]:
     cnt: Counter[str] = Counter(); chk: Counter[str] = Counter(); tot = 0
     while link is not None:
@@ -1388,26 +1431,31 @@ _moved = lambda o, n: bool(o[1] & (n[2] - o[2])) or (n[3] < o[3] and n[4] > o[4]
 def _exit_zero_hits(tree: ast.Module, *, sc_cache: dict[int, tuple[set[str], set[str], set[str]]] | None = None) -> dict[_ExitKey, list[_ExitHit]]:
     hits: dict[_ExitKey, list[_ExitHit]] = {}; mod_a: dict[str, str] = {}
     def w_ex(sc: str, expr: ast.AST, cond: tuple[str, ...], aliases: dict[str, str], pre=None, post=None) -> None:
-        if isinstance(expr, ast.IfExp): t = ast.dump(expr.test); w_ex(sc, expr.test, cond, aliases, pre, post); w_ex(sc, expr.body, (*cond, f"ifexp:{t}"), aliases, pre, post); w_ex(sc, expr.orelse, (*cond, f"ifexp_else:{t}"), aliases, pre, post); return
-        if isinstance(expr, ast.BoolOp):
+        et = type(expr)
+        if et is ast.Name or isinstance(expr, _SCOPE_LEAVES): return
+        if et is ast.IfExp: t = ast.dump(expr.test); w_ex(sc, expr.test, cond, aliases, pre, post); w_ex(sc, expr.body, (*cond, f"ifexp:{t}"), aliases, pre, post); w_ex(sc, expr.orelse, (*cond, f"ifexp_else:{t}"), aliases, pre, post); return
+        if et is ast.BoolOp:
             bc, op = cond, type(expr.op).__name__
             for v in expr.values: w_ex(sc, v, bc, aliases, pre, post); bc = (*bc, f"{op}:{ast.dump(v)}")
             return
-        if isinstance(expr, ast.Lambda): [w_ex(sc, d, cond, aliases, pre, post) for d in (*expr.args.defaults, *(x for x in expr.args.kw_defaults if x))]; la = dict(aliases); _pop_fn_args(la, expr); w_ex(sc, expr.body, (*cond, "lambda"), la); return
+        if et is ast.Lambda: [w_ex(sc, d, cond, aliases, pre, post) for d in (*expr.args.defaults, *(x for x in expr.args.kw_defaults if x))]; la = dict(aliases); _pop_fn_args(la, expr); w_ex(sc, expr.body, (*cond, "lambda"), la); return
         if isinstance(expr, _COMPS):
-            ca, cc, cp, elts = dict(aliases), (*cond, "comp"), pre, ((expr.key, expr.value) if isinstance(expr, ast.DictComp) else (expr.elt,))
+            ca, cc, cp, elts = dict(aliases), (*cond, "comp"), pre, ((expr.key, expr.value) if et is ast.DictComp else (expr.elt,))
             for g in expr.generators:
                 w_ex(sc, g.iter, cc, ca, cp, (post, elts, 0, len(elts))); cp = (cp, (g.iter,), 0, 1); ca = _bind(ca, g.target)
                 for fl in g.ifs: w_ex(sc, fl, cc, ca, cp, post); cc = (*cc, f"if:{ast.dump(fl)}")
             for ch in elts: w_ex(sc, ch, cc, ca, cp, post)
             return
-        if isinstance(expr, ast.Call) and _is_zero_exit(expr, aliases): pc, pt, pk = _hit_stats(pre); qc, qt, _ = _hit_stats(post); hits.setdefault((sc, cond, _resolve(expr.func, aliases) == "os._exit"), []).append((expr.lineno, pc, qc, pt, qt, pk))
-        kids = _expr_children(expr); [w_ex(sc, ch, cond, aliases, (pre, kids, 0, i), (post, kids, i + 1, len(kids))) for i, ch in enumerate(kids)]
+        if et is ast.Call and _is_zero_exit(expr, aliases): pc, pt, pk = _hit_stats(pre); qc, qt, _ = _hit_stats(post); hits.setdefault((sc, cond, _resolve(expr.func, aliases) == "os._exit"), []).append((expr.lineno, pc, qc, pt, qt, pk))
+        kids = _expr_children(expr)
+        if not kids: return
+        if len(kids) == 1: w_ex(sc, kids[0], cond, aliases, pre, post); return
+        for i, ch in enumerate(kids): w_ex(sc, ch, cond, aliases, (pre, kids, 0, i), (post, kids, i + 1, len(kids)))
     def scan(sc: str, stmts: list[ast.stmt], cond: tuple[str, ...], base: dict[str, str], encl_a: dict[str, str] | None, in_cls: bool, pre=None, post=None) -> dict[str, str]:
         aliases, st_t = dict(base), tuple(stmts)
         for i, s in enumerate(stmts):
             pp, pq = (pre, st_t, 0, i), (post, st_t, i + 1, len(st_t)); go = lambda b, c, a: scan(sc, b, c, a, encl_a, in_cls, pp, pq)
-            if isinstance(s, (*_FN, ast.ClassDef)):
+            if isinstance(s, _FN_CLS):
                 _apply_alias(aliases, s); [w_ex(sc, d, cond, aliases, pp, pq) for d in s.decorator_list]
                 if isinstance(s, ast.ClassDef): [w_ex(sc, b, cond, aliases, pp, pq) for b in s.bases]; scan(f"{sc}.{s.name}", s.body, cond, dict(aliases), encl_a if in_cls else aliases, True)
                 else:

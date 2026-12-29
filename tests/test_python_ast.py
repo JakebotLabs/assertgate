@@ -541,3 +541,29 @@ def test_string_and_list_concatenation_commands() -> None:  # theater: allow - A
 def test_syntax_error_raises_value_error() -> None:
     with pytest.raises(ValueError, match="parse error"):
         scan_python_theater("tests/broken.py", "def broken(:\n")
+
+
+def test_scan_allows_skips_tokenize_without_hint_and_keeps_escaped_docstring(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ast, tokenize
+    from assertgate.rules.python_ast import _scan_allows
+
+    calls = 0
+    orig = tokenize.generate_tokens
+
+    def counting(readline):
+        nonlocal calls
+        calls += 1
+        return orig(readline)
+
+    monkeypatch.setattr(tokenize, "generate_tokens", counting)
+    no_hint = "def test_plain():\n    x = 1 # normal comment\n    assert x == 1\n"
+    f0, r0 = _scan_allows(ast.parse(no_hint), no_hint, "tests/plain.py")
+    assert f0 == [] and r0 == set() and calls == 0
+
+    esc_doc = 'def test_esc():\n    "\\x74heater: allow"\n    assert 1 == 1\n'
+    f1, r1 = _scan_allows(ast.parse(esc_doc), esc_doc, "tests/esc.py")
+    assert len(f1) == 1 and f1[0].rule_id == RuleId.UNREASONED_ALLOW and r1 == set() and calls == 0
+
+    cmt_src = "def test_cmt():\n    # theater: allow\n    # ASSERTGATE: allow ticket-9\n    assert 1 == 1\n"
+    f2, r2 = _scan_allows(ast.parse(cmt_src), cmt_src, "tests/cmt.py")
+    assert [f.line for f in f2] == [2] and r2 == {3} and calls == 1
