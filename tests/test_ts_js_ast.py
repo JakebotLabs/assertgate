@@ -138,3 +138,76 @@ def test_supertest_chained_expect_and_anti_bypass() -> None:
     assert {RuleId.MOCK_ONLY_THEATER, RuleId.HOLLOW_ASSERTION} <= _rules(tr)
     cb_bad = scan_ts_theater("a.test.ts", imp + "it('cb', () => { request(app).get('/').expect((res) => { expect(true).toBe(true); }); expect(s).toHaveBeenCalled(); });\n")
     assert {RuleId.MOCK_ONLY_THEATER, RuleId.HOLLOW_ASSERTION} <= _rules(cb_bad)
+
+def test_fresh_define_property_allows_helpers_and_fails_closed() -> None:
+    from assertgate.rules.ts_js_ast import _assert_globals_mutated
+    from assertgate.rules.ts_js_lexer import match_delims, tokenize_ts
+    def _mut(src: str, is_ts: bool = True) -> bool:
+        toks, _ = tokenize_ts(src)
+        return _assert_globals_mutated(toks, match_delims(toks), is_ts)
+    for src in (
+        "Object.defineProperty({}, '__proto__', { value: vi.fn(), enumerable: true });\n", "Object.defineProperty([], 'x', { value: 1 });\n", "Object.setPrototypeOf({}, null);\n",
+        "Object.defineProperties({}, { a: { value: 1 } });\n", "Reflect.defineProperty({}, 'a', { value: 1 });\n", "Reflect.setPrototypeOf({}, null);\n",
+        "it('t', () => { const o: Record<string, unknown> = {}; Object.defineProperty(o, 'a', { value: 1 }); });\n", "it('t', () => { const o = Object.create(null); Object.defineProperty(o, 'a', { value: 1 }); });\n",
+        "it('t', () => { const o = Object.create({ z: 0 }); Object.defineProperty(o, 'a', { value: 1 }); });\n", "it('t', () => { const e = new Error('boom'); Object.defineProperty(e, 'message', { get() { throw new Error('x'); } }); });\n",
+        "function f(e: Error) { return e; }\nconst orig = new Error();\nObject.defineProperty(orig, 'message', { value: 'x' });\n", "function f(o: Object) { return o; }\nconst orig = Object.create(null);\nObject.defineProperty(orig, 'a', { value: 1 });\n",
+        "function f(): Object { return {}; }\nconst orig = Object.create(null);\nObject.defineProperty(orig, 'a', { value: 1 });\n", "interface Box { o: Object; r: typeof Reflect; m(x: unknown): Object; }\nconst orig = Object.create(null);\nReflect.defineProperty(orig, 'a', { value: 1 });\n",
+        "function f(x: unknown): { x: number } { const o = {}; Object.defineProperty(o, 'a', { value: 1 }); return { x: 1 }; }\n", "const f = (x: unknown): { x: number } => { const o = {}; Object.defineProperty(o, 'a', { value: 1 }); return { x: 1 }; };\n",
+        "const f = async (x: unknown): Promise<{ x: number }> => { const o = {}; Object.defineProperty(o, 'a', { value: 1 }); return { x: 1 }; };\n", "export default (x: unknown): Promise<{ x: number }> => { const o = {}; Object.defineProperty(o, 'a', { value: 1 }); return { x: 1 }; };\n",
+        "it('t', () => { const o = {}; Object.defineProperty(o, 'a', { get() { Object.defineProperty(o, 'b', { value: 2 }); return 1; } }); });\n",
+    ):
+        assert not _mut(src), src
+    for src in (
+        "Object.defineProperty(x, 'expect', {});\n", "Object.defineProperty(globalThis, 'expect', {});\n", "Reflect.set({}, 'expect', fake);\n", "Reflect.set({}, 'x', 1, expect);\n",
+        "const o = {}; const f = (o) => Object.defineProperty(o, 'a', { value: 1 });\n", "const o = {}; const f = o => Object.defineProperty(o, 'a', { value: 1 });\n",
+        "const o = {}; const f = (o: object): void => { Object.defineProperty(o, 'a', { value: 1 }); };\n", "const o = {}; const f = (o: unknown): { x: number } => { Object.defineProperty(o, 'expect', { value: fake }); return { x: 1 }; };\n",
+        "const o = {}; function f(o: unknown): { x: number } { Object.defineProperty(o, 'expect', { value: fake }); return { x: 1 }; }\n", "const o = {}; function f(o: unknown): Foo | { x: number } { Object.defineProperty(o, 'expect', { value: fake }); return { x: 1 }; }\n",
+        "const o = {}; function f(o: unknown): o is { a: number } { Object.defineProperty(o, 'expect', { value: fake }); return true; }\n", "const o = {}; function f<T>(o: unknown): (a: number) => { x: number } { Object.defineProperty(o, 'expect', { value: fake }); return () => ({ x: 1 }); }\n",
+        "const o = {}; const f = async (o: unknown): Promise<{ x: number }> => { Object.defineProperty(o, 'expect', { value: fake }); return { x: 1 }; };\n", "const o = {}; const f = (o: unknown): Record<string, number> => { Object.defineProperty(o, 'expect', { value: fake }); return {}; };\n",
+        "const o = {}; const f = (o: unknown): Array<{ x: number }> => { Object.defineProperty(o, 'expect', { value: fake }); return []; };\n", "const o = {}; const f = (o: unknown): Map<string, Array<{ x: number }>> => { Object.defineProperty(o, 'expect', { value: fake }); return new Map(); };\n",
+        "const o = {}; class C { delete(o: unknown): () => { x: number } { Object.defineProperty(o, 'expect', { value: fake }); return () => ({ x: 1 }); } }\n", "const o = {}; class C { default(o: unknown): () => { x: number } { Object.defineProperty(o, 'expect', { value: fake }); return () => ({ x: 1 }); } }\n",
+        "const box = { O: Object }; box.O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'expect', { value: fake });\n", "const O = cond ? null : Object; O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'expect', { value: fake });\n",
+        "const O = cond ? (a) : Object; O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'a', { value: 1 });\n", "const O = cond ? () => fn() : Object; O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'expect', { value: fake });\n",
+        "const O = cond ? x = fn() : Object; O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'expect', { value: fake });\n", "const box = cond ? () => fn() : { O: Object }; box.O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'expect', { value: fake });\n",
+        "const box = { R: Reflect }; box.R.defineProperty = evil; Reflect.defineProperty({}, 'a', { value: 1 });\n", "const o = {}; const f = ({ a: { b: o } }) => Object.defineProperty(o, 'expect', { value: fake });\n",
+        "const o = {}; const f = ({ [k]: o }) => Object.defineProperty(o, 'expect', { value: fake });\n", "const f = ({ a: { b: Object } }) => Object.defineProperty({}, 'expect', { value: fake });\n",
+        "const f = ({ [k]: Object }) => Object.defineProperty({}, 'expect', { value: fake });\n", "const o = {}; try {} catch ({ a: { b: o } }) { Object.defineProperty(o, 'expect', { value: fake }); }\n",
+        "const o = {}; try {} catch ({ [k]: o }) { Object.defineProperty(o, 'expect', { value: fake }); }\n", "const o = {}; const f = ({ a: [o] }) => Object.defineProperty(o, 'expect', { value: fake });\n",
+        "const o = {}; { let o = target; Object.defineProperty(o, 'a', { value: 1 }); }\n", "const o = {}; if (false) { var o = target; } Object.defineProperty(o, 'a', { value: 1 });\n",
+        "const o = {}; for (const o of xs) Object.defineProperty(o, 'a', { value: 1 });\n", "const o = {}; try {} catch (o) { Object.defineProperty(o, 'a', { value: 1 }); }\n",
+        "let o = {}; Object.defineProperty(o, 'a', { value: 1 });\n", "const o = {}; const p = o; Object.defineProperty(p, 'a', { value: 1 });\n", "const o = {}; const o = target; Object.defineProperty(o, 'a', { value: 1 });\n",
+        "const o = {}; function f(x = Object.defineProperty(o, 'a', {})) {}\n", "Object.defineProperty({}, 'a', { get() { expect = fake; } });\n", "const Object = fake; Object.defineProperty({}, 'a', { value: 1 });\n",
+        "Object.create = fake; const o = Object.create(null); Object.defineProperty(o, 'a', { value: 1 });\n", "vi.spyOn(Object, 'create'); const o = Object.create(null); Object.defineProperty(o, 'a', { value: 1 });\n",
+        "const Error = fake; const e = new Error(); Object.defineProperty(e, 'a', { value: 1 });\n", "Object.defineProperty({}.constructor, 'x', {});\n", "Object.defineProperty({} || target, 'x', {});\n",
+        "const o = Object.create(proto); Object.defineProperty(o, 'a', { value: 1 });\n", "Object.defineProperty(...args);\n", "foo.Object.defineProperty({}, 'a', { value: 1 });\n", "Object.defineProperty({});\n",
+        "Object.assign(Object, fake); Object.defineProperty({}, 'a', { value: 1 });\n", "const O = Object; O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'a', { value: 1 });\n",
+        "const o = {}; const s = { m(o) { Object.defineProperty(o, 'a', { value: 1 }); } };\n", "const o = {}; switch (x) { case 1: let o = target; Object.defineProperty(o, 'a', { value: 1 }); }\n",
+        "const o = {}; Object.defineProperty(o, 'a', { value: 1 }); function f() { o = target; }\n", "const o = {}; try {} catch (o: unknown) { Object.defineProperty(o, 'a', { value: 1 }); }\n",
+        "const o = {}; for (o of xs) Object.defineProperty(o, 'a', { value: 1 });\n", "const f = Object => Object.defineProperty({}, 'a', { value: 1 });\n", "const f = (Object) => Object.defineProperty({}, 'a', { value: 1 });\n",
+        "const f = () => { const o = {}; if (false) { var o = target; } Object.defineProperty(o, 'a', { value: 1 }); };\n", "const f = () => { Object.create = fake; }; const o = Object.create(null); Object.defineProperty(o, 'a', { value: 1 });\n",
+        "delete Object['create']; const o = Object.create(null); Object.defineProperty(o, 'a', { value: 1 });\n",
+    ):
+        assert _mut(src), src
+    for js_src in (
+        "const box = { O: Object }; box.O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'a', { value: 1 });\n",
+        "const O = cond ? null : Object; O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'a', { value: 1 });\n",
+        "const O = x as Object; Object.defineProperty({}, 'a', { value: 1 });\n", "const O = 0 | Object; Object.defineProperty({}, 'a', { value: 1 });\n",
+    ):
+        assert _mut(js_src, False)
+    ok_src = "function h() { expect(get()).toBe(1); }\nit('t', () => { const o = {}; Object.defineProperty(o, 'a', { value: 1 }); h(); expect(m).toHaveBeenCalled(); });\n"
+    bad_src = "function h() { expect(get()).toBe(1); }\nit('t', () => { Object.defineProperty(x, 'expect', {}); h(); expect(m).toHaveBeenCalled(); });\n"
+    assert scan_ts_theater("a.test.ts", ok_src) == [] and RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", bad_src))
+    for bypass in (
+        "function h() { expect(get()).toBe(1); }\nconst o = {}; const f = (o: unknown): { x: number } => { Object.defineProperty(o, 'expect', { value: fake }); return { x: 1 }; };\nit('t', () => { f(target); h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nconst o = {}; function f(o: unknown): Foo | { x: number } { Object.defineProperty(o, 'expect', { value: fake }); return { x: 1 }; }\nit('t', () => { f(target); h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nconst o = {}; const f = async (o: unknown): Promise<{ x: number }> => { Object.defineProperty(o, 'expect', { value: fake }); return { x: 1 }; };\nit('t', () => { f(target); h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nconst o = {}; const f = (o: unknown): Record<string, number> => { Object.defineProperty(o, 'expect', { value: fake }); return {}; };\nit('t', () => { f(target); h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nconst o = {}; class C { delete(o: unknown): () => { x: number } { Object.defineProperty(o, 'expect', { value: fake }); return () => ({ x: 1 }); } }\nit('t', () => { new C().delete(target); h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nconst box = { O: Object }; box.O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'expect', { value: fake });\nit('t', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nconst O = cond ? null : Object; O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'expect', { value: fake });\nit('t', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nconst O = cond ? () => fn() : Object; O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'expect', { value: fake });\nit('t', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nconst box = cond ? () => fn() : { O: Object }; box.O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'expect', { value: fake });\nit('t', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nconst o = {}; const f = ({ a: { b: o } }) => Object.defineProperty(o, 'expect', { value: fake });\nit('t', () => { f(target); h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nconst o = {}; const f = ({ [k]: o }) => Object.defineProperty(o, 'expect', { value: fake });\nit('t', () => { f(target); h(); expect(m).toHaveBeenCalled(); });\n",
+    ):
+        assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", bypass))
