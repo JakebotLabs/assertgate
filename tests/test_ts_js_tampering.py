@@ -1005,5 +1005,51 @@ def test_node_test_conditional_runtime_skip_guards_and_bypasses() -> None:
         assert by_sym[f"resolveRoot > {sym}"] == (RuleId.SKIP_ADDED, Severity.ERROR), (sym, by_sym.get(f"resolveRoot > {sym}"))
 
 
+def test_conditional_skip_preset_severity_and_allow_suppression() -> None:
+    import pytest
+    old = (
+        "import { test } from '@playwright/test';\n"
+        "test('modCond', ({ browserName }) => {\n"
+        "  expect(run(browserName)).toBe(1);\n"
+        "});\n"
+        "test('modUncond', () => {\n"
+        "  expect(run()).toBe(1);\n"
+        "});\n"
+    )
+    new = (
+        "import { test } from '@playwright/test';\n"
+        "test('modCond', ({ browserName }) => {\n"
+        "  test.skip(browserName !== 'chromium', 'chromium only');\n"
+        "  expect(run(browserName)).toBe(1);\n"
+        "});\n"
+        "test('modUncond', () => {\n"
+        "  test.skip(true, 'disabled');\n"
+        "  expect(run()).toBe(1);\n"
+        "});\n"
+        "test('newCond', ({ browserName }) => {\n"
+        "  test.skip(browserName === 'webkit', 'no webkit');\n"
+        "  expect(run(browserName)).toBe(2);\n"
+        "});\n"
+        "test('newUncond', () => {\n"
+        "  test.skip();\n"
+        "  expect(run()).toBe(2);\n"
+        "});\n"
+        "// assertgate:allow - browser capability guard\n"
+        "test('allowedCond', ({ browserName }) => {\n"
+        "  test.skip(browserName === 'firefox', 'no firefox');\n"
+        "  expect(run(browserName)).toBe(3);\n"
+        "});\n"
+    )
+    for preset, cond_sev in (("standard", Severity.WARNING), ("strict", Severity.ERROR)):
+        by_sym = {f.symbol: (f.rule_id, f.severity) for f in scan_ts_tampering("tests/preset.spec.ts", old, new, preset=preset)}
+        assert by_sym["modCond"] == (RuleId.SKIP_ADDED, cond_sev), (preset, by_sym)
+        assert by_sym["newCond"] == (RuleId.SKIP_ADDED, cond_sev), (preset, by_sym)
+        assert by_sym["modUncond"] == (RuleId.SKIP_ADDED, Severity.ERROR), (preset, by_sym)
+        assert by_sym["newUncond"] == (RuleId.SKIP_ADDED, Severity.ERROR), (preset, by_sym)
+        assert "allowedCond" not in by_sym, (preset, by_sym)
+    with pytest.raises(ValueError, match="invalid preset"):
+        scan_ts_tampering("tests/preset.spec.ts", old, new, preset="relaxed")
+
+
 
 

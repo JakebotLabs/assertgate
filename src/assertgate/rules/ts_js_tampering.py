@@ -1085,8 +1085,11 @@ def _scan_ts_tampering_moves(
     path: str, old_src: str, new_src: str, *,
     _old_parsed: tuple[list[Tok], list[Comment], dict[int, int]] | None = None,
     _new_parsed: tuple[list[Tok], list[Comment], dict[int, int]] | None = None,
+    preset: str = "standard",
 ) -> tuple[list[Finding], list[tuple], list[tuple]]:
     """Scan TS/JS test tampering and return (findings, deleted_moves, added_moves)."""
+    if preset not in ("standard", "strict"): raise ValueError(f"invalid preset: {preset!r}")
+    cond_sk_sev = Severity.ERROR if preset == "strict" else Severity.WARNING
     if _old_parsed is None: otoks, ocms = tokenize_ts(old_src); om = match_delims(otoks)
     else: otoks, ocms, om = _old_parsed
     if _new_parsed is None: ntoks, ncms = tokenize_ts(new_src); nm = match_delims(ntoks)
@@ -1139,7 +1142,7 @@ def _scan_ts_tampering_moves(
             if nusk > ousk:
                 sk_sev, sk_msg = Severity.ERROR, (f"skip/only/todo added: {osk} -> {nsk}" if nsk > osk else f"conditional skip escalated to unconditional skip: {ousk} -> {nusk}")
             else:
-                sk_sev, sk_msg = Severity.WARNING, f"conditional skipIf/runIf added: {osk} -> {nsk}"
+                sk_sev, sk_msg = cond_sk_sev, f"conditional skipIf/runIf added: {osk} -> {nsk}"
             out.append(Finding(RuleId.SKIP_ADDED, sk_sev, path, nhln, sk_msg, nq))
         added_s, added_w, added_taut, weak_hit = ns - os_, nw - ow, nt > ot, False
         added_nl = {o: nsl[s] for s in added_s for o in s[1] if o.startswith("E:")}
@@ -1179,7 +1182,7 @@ def _scan_ts_tampering_moves(
         add_moves.append((path, nq, nsig, (bm[0], bm[1], bm[2], body_sk + ninh, bm[6], body_usk + nusk_t, 0, ncsig)))
         inh_new_sk = n_isk > 0 and not _cond_suite_inherited(old_cs, npref, n_isk, n_ic, n_iu)
         if body_sk + n_own > 0 or inh_new_sk:
-            sk_sev, sk_msg = (Severity.ERROR, "skip/only/todo added on new test") if (body_usk + n_own_u > 0 or (inh_new_sk and n_iu)) else (Severity.WARNING, "conditional skipIf/runIf added on new test")
+            sk_sev, sk_msg = (Severity.ERROR, "skip/only/todo added on new test") if (body_usk + n_own_u > 0 or (inh_new_sk and n_iu)) else (cond_sk_sev, "conditional skipIf/runIf added on new test")
             out.append(Finding(RuleId.SKIP_ADDED, sk_sev, path, nhln, sk_msg, nq))
     old_e: dict[_ExitKey, list[tuple[int, Counter[str], Counter[str]]]] = {}
     [old_e.setdefault((renames.get(sc, sc), cond, hd), []).extend(hs) for (sc, cond, hd), hs in _exit_hits(otoks, om, is_ts, [(q, v[0][0], v[0][1]) for q, v in old_t.items()]).items()]
@@ -1191,6 +1194,6 @@ def _scan_ts_tampering_moves(
         txt = new_lines[f.line - 1].strip() if 0 < f.line <= len(new_lines) else ""
         old_bad.__setitem__(txt, old_bad[txt] - 1) if old_bad[txt] > 0 else out.append(f)
     return out, del_moves, add_moves
-def scan_ts_tampering(path: str, old_src: str, new_src: str) -> list[Finding]:
+def scan_ts_tampering(path: str, old_src: str, new_src: str, *, preset: str = "standard") -> list[Finding]:
     """Flag deleted tests/assertions, skips, weakened checks, exit(0), and new bad allows."""
-    return _scan_ts_tampering_moves(path, old_src, new_src)[0]
+    return _scan_ts_tampering_moves(path, old_src, new_src, preset=preset)[0]

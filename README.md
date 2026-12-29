@@ -31,7 +31,7 @@ jobs:
 | `policy-file` | `""` | Path to a local holdout policy JSON file. |
 | `replay-base-tests` | `""` | Command to replay untouched base-branch tests against PR head `src/`. |
 | `format` | `check` | Stdout format: `check`, `json`, `sarif`, or `markdown`. |
-| `preset` | `standard` | Rule preset (`standard` or `strict`). `standard` demotes `deleted test` findings to `warning` when replaced by at least as many clean, unskipped assertions in the same language; `strict` always fails on `deleted test`. `mock_only_theater` remains `error` in both presets. |
+| `preset` | `standard` | Rule preset (`standard` or `strict`). `standard` demotes `deleted test` findings to `warning` when replaced by at least as many clean, unskipped assertions in the same language and emits conditional `skip_added` findings as `warning`; `strict` always fails on `deleted test` and conditional `skip_added`. `mock_only_theater` remains `error` in both presets. |
 | `fail-on` | `error` | Minimum severity that returns exit code `1`: `error`, `warning`, `info`, or `none`. |
 | `cloud-url` | `""` | Optional AssertGate Cloud API base URL (reads `ASSERTGATE_API_KEY`). |
 | `repo` / `pr-number` | event values | Repository slug and PR number for optional cloud policy/receipt calls. |

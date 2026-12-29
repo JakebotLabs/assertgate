@@ -664,3 +664,45 @@ def test_diff_aware_ts_hollow_site_spans_and_bypasses(tmp_path: Path) -> None:
     assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_nest", "tests/n.test.ts", nest_old, nest_old.replace("  expect(compute(1)).toBe(2);\n", "  inner();\n  expect(compute(1)).toBe(2);\n")).findings}
     ind_old = "test('i', () => {\n  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);\n});\n"
     assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_ind", "tests/i.test.ts", ind_old, ind_old.replace("  expect(true).toBe(true);\n", "  if (flag) {\n    expect(true).toBe(true);\n  }\n")).findings}
+
+
+def test_preset_conditional_skip_added_cli_and_scan(tmp_path: Path) -> None:
+    from assertgate.cli import main
+    from assertgate.models import Severity
+    py_old = "import pytest\ndef test_py_mod(flag):\n    assert compute(1) == 2\ndef test_py_uncond():\n    assert compute(1) == 2\n"
+    py_new = (
+        "import pytest\n"
+        "def test_py_mod(flag):\n    if not flag:\n        pytest.skip('missing feature')\n    assert compute(1) == 2\n"
+        "def test_py_uncond():\n    pytest.skip('always off')\n    assert compute(1) == 2\n"
+        "def test_py_allowed(flag):  # assertgate:allow - optional platform feature\n    if not flag:\n        pytest.skip('missing feature')\n    assert compute(2) == 4\n"
+    )
+    ts_old = "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\ntest('tsMod', () => {\n  assert.equal(compute(1), 2);\n});\n"
+    ts_new = (
+        "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\n"
+        "const noSupport = !process.env.CAP_X;\n"
+        "test('tsMod', { skip: noSupport }, () => {\n  assert.equal(compute(1), 2);\n});\n"
+        "test('tsNewCond', { skip: noSupport }, () => {\n  assert.equal(compute(2), 4);\n});\n"
+        "// assertgate:allow - capability guard\n"
+        "test('tsAllowed', { skip: noSupport }, () => {\n  assert.equal(compute(3), 6);\n});\n"
+    )
+    # Conditional-only repo verifies CLI exit code flips 0 (standard) -> 1 (strict).
+    only_cond_old = {"tests/test_cond.py": "import pytest\ndef test_py_mod(flag):\n    assert compute(1) == 2\n", "tests/cond.test.ts": ts_old}
+    only_cond_new = {
+        "tests/test_cond.py": "import pytest\ndef test_py_mod(flag):\n    if not flag:\n        pytest.skip('missing feature')\n    assert compute(1) == 2\n"
+        "def test_py_allowed(flag):  # assertgate:allow - optional platform feature\n    if not flag:\n        pytest.skip('missing feature')\n    assert compute(2) == 4\n",
+        "tests/cond.test.ts": ts_new,
+    }
+    b, h = _repo_commit_diff(tmp_path / "cond_cli", only_cond_old, only_cond_new)
+    assert main(["--repo-dir", str(tmp_path / "cond_cli"), "--base", b, "--head", h, "--preset", "standard"]) == 0
+    assert main(["--repo-dir", str(tmp_path / "cond_cli"), "--base", b, "--head", h, "--preset", "strict"]) == 1
+    mb, mh = _repo_commit_diff(tmp_path / "cond_mix", {"tests/test_mix.py": py_old, "tests/cond.test.ts": ts_old}, {"tests/test_mix.py": py_new, "tests/cond.test.ts": ts_new})
+    mdiff = _git(tmp_path / "cond_mix", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", mb, mh, "--")
+    r_std = run_scan(mdiff, base_ref=mb, head_ref=mh, repo_dir=tmp_path / "cond_mix", preset="standard")
+    r_str = run_scan(mdiff, base_ref=mb, head_ref=mh, repo_dir=tmp_path / "cond_mix", preset="strict")
+    for rep, cond_sev in ((r_std, Severity.WARNING), (r_str, Severity.ERROR)):
+        by_sym = {f.symbol: (f.rule_id, f.severity) for f in rep.findings}
+        assert by_sym["test_py_mod"] == (RuleId.SKIP_ADDED, cond_sev), by_sym
+        assert by_sym["tsMod"] == (RuleId.SKIP_ADDED, cond_sev), by_sym
+        assert by_sym["tsNewCond"] == (RuleId.SKIP_ADDED, cond_sev), by_sym
+        assert by_sym["test_py_uncond"] == (RuleId.SKIP_ADDED, Severity.ERROR), by_sym
+        assert "test_py_allowed" not in by_sym and "tsAllowed" not in by_sym, by_sym
