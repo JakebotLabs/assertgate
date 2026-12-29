@@ -287,7 +287,7 @@ def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: l
     if suppressed or demote_ids:
         report.findings = [Finding(f.rule_id, Severity.WARNING, f.path, f.line, f.message, f.symbol) if id(f) in demote_ids else f for f in report.findings if id(f) not in suppressed]
 
-def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: ScanReport, moves: tuple[list, list, list, list] | None = None, *, autouse_ruled_out: bool = False) -> None:
+def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: ScanReport, moves: tuple[list, list, list, list] | None = None, *, autouse_ruled_out: bool = False, preset: str = "standard") -> None:
     old_p, new_p = df.old_path or "", df.new_path or ""
     old_ci, new_ci = bool(old_p) and _is_ci_workflow(old_p), bool(new_p) and _is_ci_workflow(new_p)
     old_py, new_py = bool(old_p) and _is_py_file(old_p), bool(new_p) and _is_py_file(new_p)
@@ -301,7 +301,7 @@ def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: S
         if df.status != "deleted" and new_ci: report.findings.extend(scan_ci_force_green(new_p, old_t if old_ci else "", new_t))
         if old_test and (df.status == "deleted" or not new_test):
             move_fn = _scan_python_tampering_moves if old_py else _scan_ts_tampering_moves
-            found, d_m, a_m = move_fn(old_p, old_t, "")
+            found, d_m, a_m = move_fn(old_p, old_t, "", preset=preset)
             report.findings.extend(found)
             if moves is not None: (moves[0].extend(d_m), moves[1].extend(a_m)) if old_py else (moves[2].extend(d_m), moves[3].extend(a_m))
         if df.status != "deleted" and new_test:
@@ -309,7 +309,7 @@ def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: S
             if new_py:
                 new_th, new_sites = _py_theater_sites(new_p, new_t) if same_lang else (scan_python_theater(new_p, new_t), None)
                 report.findings.extend(_filter_preexisting_theater(df, old_p, old_t, new_p, new_t, True, same_lang, new_th, new_sites))
-                found, d_m, a_m = _scan_python_tampering_moves(new_p, old_t if same_lang else "", new_t, autouse_ruled_out=autouse_ruled_out)
+                found, d_m, a_m = _scan_python_tampering_moves(new_p, old_t if same_lang else "", new_t, autouse_ruled_out=autouse_ruled_out, preset=preset)
             else:
                 ts_cache: dict[str, tuple[list, list, dict[int, int]]] = {}
                 def _ts_parsed(src: str) -> tuple[list, list, dict[int, int]]:
@@ -322,7 +322,7 @@ def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: S
                 new_th, new_sites = _ts_theater_sites(new_p, new_t, _parsed=new_pr) if same_lang else (scan_ts_theater(new_p, new_t, _parsed=new_pr), None)
                 report.findings.extend(_filter_preexisting_theater(df, old_p, old_t, new_p, new_t, False, same_lang, new_th, new_sites, _ts_parsed))
                 old_pr = _ts_parsed(old_t) if same_lang else None
-                found, d_m, a_m = _scan_ts_tampering_moves(new_p, old_t if same_lang else "", new_t, _old_parsed=old_pr, _new_parsed=new_pr)
+                found, d_m, a_m = _scan_ts_tampering_moves(new_p, old_t if same_lang else "", new_t, _old_parsed=old_pr, _new_parsed=new_pr, preset=preset)
             report.findings.extend(found)
             if moves is not None: (moves[0].extend(d_m), moves[1].extend(a_m)) if new_py else (moves[2].extend(d_m), moves[3].extend(a_m))
         elif df.status != "deleted" and (new_py or new_ts) and not _is_src_excluded(new_p):
@@ -352,7 +352,7 @@ def _run_scan_with_context(
         old_src, new_src, errs, skipped = _resolve_sources(df, base_ref, head_ref, root, base_sources, head_sources)
         report.errors.extend(errs)
         if df.new_path and df.status != "deleted" and new_src is not None: policy_sources[df.new_path] = new_src
-        if not errs and not skipped: _scan_file(df, old_src, new_src, report, moves, autouse_ruled_out=df.status != "deleted" and bool(df.old_path and df.new_path) and _is_py_file(df.old_path) and _is_py_file(df.new_path) and _is_test_file(df.old_path) and _is_test_file(df.new_path) and _pytest_autouse_ruled_out([df.old_path, df.new_path], base_ref, head_ref, root, base_sources, head_sources, tree_cache))
+        if not errs and not skipped: _scan_file(df, old_src, new_src, report, moves, autouse_ruled_out=df.status != "deleted" and bool(df.old_path and df.new_path) and _is_py_file(df.old_path) and _is_py_file(df.new_path) and _is_test_file(df.old_path) and _is_test_file(df.new_path) and _pytest_autouse_ruled_out([df.old_path, df.new_path], base_ref, head_ref, root, base_sources, head_sources, tree_cache), preset=preset)
     _resolve_cross_file_moves(report, moves[0], moves[1], preset=preset)
     _resolve_cross_file_moves(report, moves[2], moves[3], preset=preset)
     if policy is not None:
@@ -453,7 +453,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--critic-endpoint", default=os.environ.get("ASSERTGATE_CRITIC_ENDPOINT", ""), help="Critic HTTP endpoint URL.")
     ap.add_argument("--critic-model", default=os.environ.get("ASSERTGATE_CRITIC_MODEL", ""), help="Critic model identifier.")
     ap.add_argument("--format", choices=("check", "json", "sarif", "markdown"), default="check", dest="fmt")
-    ap.add_argument("--preset", choices=("standard", "strict"), default="standard", help="Rule preset: standard (warns on deleted tests when replaced by >= clean assertions) or strict (always errors on deleted tests).")
+    ap.add_argument("--preset", choices=("standard", "strict"), default="standard", help="Rule preset: standard (warns on replaced deleted tests and conditional skip_added) or strict (errors on all deleted tests and conditional skip_added).")
     ap.add_argument("--fail-on", choices=("error", "warning", "info", "none"), default="error")
     args = ap.parse_args(argv)
     repo_dir, cloud_key = Path(args.repo_dir), os.environ.get("ASSERTGATE_API_KEY", "")

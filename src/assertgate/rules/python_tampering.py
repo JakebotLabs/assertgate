@@ -1726,8 +1726,10 @@ def _find_verbatim_split(old_tree: ast.Module, new_tree: ast.Module, ofn: ast.Fu
     if not (x_nm[0] + x_nm[1] > 0 and x_nm[5] == 0 and x_nm[6] == 0): return None
     if split_pairs is not None and (not ofn.decorator_list or all(_resolve(d.func if isinstance(d, ast.Call) else d, old_a) in ("pytest.mark.asyncio", "pytest.mark.anyio") for d in ofn.decorator_list) or not _prefix_impure(new_tree, xfn, xspl[0], xspl[1], _imp_bind_map(xspl[0]), new_a, mod_bad, mut_roots)): split_pairs[id(nfn)] = (id(xfn), ast.dump(ofn))
     return xq
-def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autouse_ruled_out: bool = False) -> tuple[list[Finding], list[tuple], list[tuple]]:
+def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autouse_ruled_out: bool = False, preset: str = "standard") -> tuple[list[Finding], list[tuple], list[tuple]]:
     """Scan Python test tampering and return (findings, deleted_moves, added_moves)."""
+    if preset not in ("standard", "strict"): raise ValueError(f"invalid preset: {preset!r}")
+    cond_sk_sev = Severity.ERROR if preset == "strict" else Severity.WARNING
     old_tree, new_tree = _parse(old_src, path), _parse(new_src, path); old_a: dict[str, str] = {}; new_a: dict[str, str] = {}
     for s in old_tree.body: _apply_alias(old_a, s)
     for s in new_tree.body: _apply_alias(new_a, s)
@@ -1796,7 +1798,7 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
             if nusk > ousk:
                 sk_sev, sk_msg = Severity.ERROR, (f"skip/xfail added: {osk} -> {nsk}" if nsk > osk else f"conditional skip escalated to unconditional skip: {ousk} -> {nusk}")
             else:
-                sk_sev, sk_msg = Severity.WARNING, f"conditional skip added: {osk} -> {nsk}"
+                sk_sev, sk_msg = cond_sk_sev, f"conditional skip added: {osk} -> {nsk}"
             out.append(Finding(RuleId.SKIP_ADDED, sk_sev, path, nfn.lineno, sk_msg, nq))
         if autouse_ruled_out and ocls is None and ncls is None and (na < oa or nra < ora or bool(os_ - ns) or nt > ot) and (split_xq := _find_verbatim_split(old_tree, new_tree, ofn, nfn, old_a, new_a, new_t, matched_new, used_split_new, reasoned, mod_skip, mod_star, new_seqs, new_cmut, autouse_ruled_out, split_pairs, sa_cache=sa_cache, sc_cache=sc_cache, bb_cache=bb_cache, cb_cache=cb_cache, std_blocked_fn=new_std_blk_fn, std_aliases=new_std_a, raises_mut_fn=new_rmut_fn)) is not None:
             used_split_new.add(split_xq); continue
@@ -1820,13 +1822,13 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
             hc, hs = _hlp_eff(new_tree, new_a, new_mal, reasoned, new_hlp_cache, ncls, nfn)
             add_moves.append((path, nq, _fn_sig(nfn), (nm[0], nm[1], nm[2], nm[5], nm[6], nm[9], nm[11], _skip_dec_sig(nfn, ncls, new_a), (nm[10][0] + hc, nm[10][1], nm[10][2] + hs), nm[12])))
         if nm[5] > 0:
-            sk_sev, sk_msg = (Severity.ERROR, "skip/xfail added on new test") if nm[9] > 0 else (Severity.WARNING, "conditional skip added on new test")
+            sk_sev, sk_msg = (Severity.ERROR, "skip/xfail added on new test") if nm[9] > 0 else (cond_sk_sev, "conditional skip added on new test")
             out.append(Finding(RuleId.SKIP_ADDED, sk_sev, path, nfn.lineno, sk_msg, nq))
     old_e: dict[_ExitKey, list[_ExitHit]] = {}; [old_e.setdefault((_remap_scope(sc, renames), cond, hd), []).extend(hs) for (sc, cond, hd), hs in _exit_zero_hits(old_tree, sc_cache=sc_cache).items()]
     for key, nhs in _exit_zero_hits(new_tree, sc_cache=sc_cache).items():
         ohs = list(old_e.get(key, ())); rem = [nh for nh in nhs if (i := next((j for j, oh in enumerate(ohs) if oh[1] == nh[1] and oh[2] == nh[2]), None)) is None or ohs.pop(i) is None]
         [out.append(Finding(RuleId.EXIT_ZERO_IN_TEST, Severity.ERROR, path, nh[0], "exit(0) added or moved in test file", key[0])) for nh in rem if (i := next((j for j, oh in enumerate(ohs) if not _moved(oh, nh)), None)) is None or ohs.pop(i) is None]
     return out, del_moves, add_moves
-def scan_python_tampering(path: str, old_src: str, new_src: str) -> list[Finding]:
+def scan_python_tampering(path: str, old_src: str, new_src: str, *, preset: str = "standard") -> list[Finding]:
     """Flag deleted tests/assertions, added skips, softened/rewritten checks, and exit(0)."""
-    return _scan_python_tampering_moves(path, old_src, new_src)[0]
+    return _scan_python_tampering_moves(path, old_src, new_src, preset=preset)[0]

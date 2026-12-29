@@ -1229,3 +1229,43 @@ def test_fstring_reason_and_opt_dep_except_skip_classification() -> None:
     for sym, _, sev in reg_cases:
         assert reg_by_sym.get(sym) == [(RuleId.SKIP_ADDED, sev)], (sym, reg_by_sym.get(sym))
 
+
+def test_conditional_skip_preset_severity_and_allow_suppression() -> None:
+    old = (
+        "import pytest\n"
+        "def test_mod_cond(has_gpu):\n"
+        "    assert compute(1) == 2\n"
+        "def test_mod_uncond():\n"
+        "    assert compute(1) == 2\n"
+    )
+    new = (
+        "import pytest\n"
+        "def test_mod_cond(has_gpu):\n"
+        "    if not has_gpu:\n"
+        "        pytest.skip('no GPU available')\n"
+        "    assert compute(1) == 2\n"
+        "def test_mod_uncond():\n"
+        "    pytest.skip('disabled')\n"
+        "    assert compute(1) == 2\n"
+        "def test_new_cond(has_gpu):\n"
+        "    if not has_gpu:\n"
+        "        pytest.skip(f'missing {has_gpu}')\n"
+        "    assert compute(2) == 4\n"
+        "def test_new_uncond():\n"
+        "    pytest.skip('always off')\n"
+        "    assert compute(2) == 4\n"
+        "def test_allowed_cond(has_gpu):  # assertgate:allow - platform guard\n"
+        "    if not has_gpu:\n"
+        "        pytest.skip('no GPU available')\n"
+        "    assert compute(3) == 6\n"
+    )
+    for preset, cond_sev in (("standard", Severity.WARNING), ("strict", Severity.ERROR)):
+        by_sym = {f.symbol: (f.rule_id, f.severity) for f in scan_python_tampering("tests/test_preset.py", old, new, preset=preset)}
+        assert by_sym["test_mod_cond"] == (RuleId.SKIP_ADDED, cond_sev), (preset, by_sym)
+        assert by_sym["test_new_cond"] == (RuleId.SKIP_ADDED, cond_sev), (preset, by_sym)
+        assert by_sym["test_mod_uncond"] == (RuleId.SKIP_ADDED, Severity.ERROR), (preset, by_sym)
+        assert by_sym["test_new_uncond"] == (RuleId.SKIP_ADDED, Severity.ERROR), (preset, by_sym)
+        assert "test_allowed_cond" not in by_sym, (preset, by_sym)
+    with pytest.raises(ValueError, match="invalid preset"):
+        scan_python_tampering("tests/test_preset.py", old, new, preset="relaxed")
+
