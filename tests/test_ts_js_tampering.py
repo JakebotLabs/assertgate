@@ -898,5 +898,44 @@ def test_node_test_opts_skip_budget_and_var_shadow() -> None:
     assert by_sym["varShadow > seesShadow"] == (RuleId.SKIP_ADDED, Severity.WARNING), by_sym
 
 
+def test_node_test_opts_skip_lexical_and_shadow_fixes() -> None:
+    old = "const FLAG = false;\nconst ALWAYS = true;\n"
+    new = (
+        "const FLAG = false;\nconst ALWAYS = true;\n"
+        "test('qStrTrue', { 'skip': ALWAYS }, () => { assert.equal(run(), 1); });\n"
+        "test('qStrFalse', { 'skip': FLAG }, () => { assert.equal(run(), 1); });\n"
+        "test('qBrkTrue', { ['skip']: ALWAYS }, () => { assert.equal(run(), 1); });\n"
+        "const LA = process.env.CI; const LB = LA;\n"
+        "describe('lexWarn', () => { const LA = true; it('t', { skip: LB }, () => { assert.equal(run(), 1); }); });\n"
+        "const LC = true; const LD = LC;\n"
+        "describe('lexErrC', () => { const LC = process.env.CI; it('t', { skip: LD }, () => { assert.equal(run(), 1); }); });\n"
+        "describe('lexErrL', () => { let LC; it('t', { skip: LD }, () => { assert.equal(run(), 1); }); });\n"
+        "const CYC_A = CYC_B; const CYC_B = CYC_A;\n"
+        "test('cycleErr', { skip: CYC_A }, () => { assert.equal(run(), 1); });\n"
+        "describe('deadFn', () => { function FLAG() {} it('t', { skip: FLAG }, () => { assert.equal(run(), 1); }); });\n"
+        "describe('deadCls', () => { class FLAG {} it('t', { skip: FLAG }, () => { assert.equal(run(), 1); }); });\n"
+        "describe('deadArrow', () => { const FLAG = () => true; it('t', { skip: FLAG }, () => { assert.equal(run(), 1); }); });\n"
+        "[true].forEach((FLAG) => { test('forEachShadow', { skip: FLAG }, () => { assert.equal(run(), 1); }); });\n"
+        "[true].forEach(FLAG => test('forEachConcise', { skip: FLAG }, () => { assert.equal(run(), 1); }));\n"
+        "function runHelper(FLAG) { test('fnShadow', { skip: FLAG }, () => { assert.equal(run(), 1); }); }\n"
+        "try { mayThrow(); } catch (FLAG) { test('catchShadow', { skip: FLAG }, () => { assert.equal(run(), 1); }); }\n"
+        "for (const FLAG of items) { test('forConstShadow', { skip: FLAG }, () => { assert.equal(run(), 1); }); }\n"
+        "describe('nestedVar', () => { var ALWAYS = false; });\n"
+        "for (const ALWAYS of [1, 2]) { run(ALWAYS); }\n"
+        "for (let ALWAYS = 0; ALWAYS < 1; ALWAYS++) { run(ALWAYS); }\n"
+        "test('outerAlwaysKept', { skip: ALWAYS }, () => { assert.equal(run(), 1); });\n"
+        "test('outerFlagKept', { skip: FLAG }, () => { assert.equal(run(), 1); });\n"
+    )
+    findings = scan_ts_tampering("tests/node-lex.test.ts", old, new)
+    by_sym = {f.symbol: (f.rule_id, f.severity) for f in findings}
+    assert "qStrFalse" not in by_sym and "outerFlagKept" not in by_sym, by_sym
+    for sym in ("qStrTrue", "qBrkTrue", "lexErrC > t", "lexErrL > t", "cycleErr", "outerAlwaysKept"):
+        assert by_sym[sym] == (RuleId.SKIP_ADDED, Severity.ERROR), (sym, by_sym.get(sym))
+    for sym in (
+        "lexWarn > t", "deadFn > t", "deadCls > t", "deadArrow > t",
+        "forEachShadow", "forEachConcise", "fnShadow", "catchShadow", "forConstShadow",
+    ):
+        assert by_sym[sym] == (RuleId.SKIP_ADDED, Severity.WARNING), (sym, by_sym.get(sym))
+
 
 
