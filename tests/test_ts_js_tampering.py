@@ -800,4 +800,103 @@ def test_playwright_conditional_runtime_skip_and_bypasses() -> None:
         assert [(r, s) for r, s, _ in by_sym[err_sym]] == [(RuleId.SKIP_ADDED, Severity.ERROR)], (err_sym, by_sym.get(err_sym))
 
 
+def test_node_test_conditional_opts_skip_and_bypasses() -> None:
+    old = (
+        "import assert from 'node:assert/strict';\n"
+        "const isCI = Boolean(process.env.CI);\n"
+        "describe('caseSuite', { skip: !isCI }, () => {\n"
+        "  it('keepExisting', () => { assert.equal(run(), 1); });\n"
+        "});\n"
+        "test('escOpts', { skip: !isCI }, () => { assert.equal(run(), 1); });\n"
+        "const flipFlag = process.platform === 'win32';\n"
+        "test('escConst', { skip: flipFlag }, () => { assert.equal(run(), 1); });\n"
+    )
+    new = (
+        "import assert from 'node:assert/strict';\n"
+        "const isCI = Boolean(process.env.CI);\n"
+        "const noSupport = typeof globalThis.foo !== 'function';\n"
+        "const ALWAYS = true;\n"
+        "const CHAIN = ALWAYS;\n"
+        "const REASON = 'broken';\n"
+        "const MULTI_A = 1, MULTI_TRUE = true;\n"
+        "const FALSE_VAL = false;\n"
+        "describe('caseSuite', { skip: !isCI }, () => {\n"
+        "  it('keepExisting', () => { assert.equal(run(), 1); });\n"
+        "  it('addedInExisting', () => { assert.equal(run(), 2); });\n"
+        "});\n"
+        "test('escOpts', { skip: true }, () => { assert.equal(run(), 1); });\n"
+        "const flipFlag = true;\n"
+        "test('escConst', { skip: flipFlag }, () => { assert.equal(run(), 1); });\n"
+        "describe('newSuite', { skip: !isCI }, () => {\n"
+        "  it('inNewCondSuite', () => { assert.equal(run(), 1); });\n"
+        "});\n"
+        "it('optEnvCond', { skip: !!process.env.ECOSYSTEM_CI, timeout: 35000 }, () => { assert.equal(run(), 1); });\n"
+        "test('optNoSupport', { skip: noSupport }, () => { assert.equal(run(), 1); });\n"
+        "test('optFalse', { skip: FALSE_VAL }, () => { assert.equal(run(), 1); });\n"
+        "test('optCbFirst', () => { assert.equal(run(), 1); }, { skip: noSupport });\n"
+        "test('optTrue', { skip: true }, () => { assert.equal(run(), 1); });\n"
+        "test('optShorthand', { skip }, () => { assert.equal(run(), 1); });\n"
+        "test('optStr', { skip: 'disabled' }, () => { assert.equal(run(), 1); });\n"
+        "test('optConstTrue', { skip: ALWAYS }, () => { assert.equal(run(), 1); });\n"
+        "test('optConstChain', { skip: CHAIN }, () => { assert.equal(run(), 1); });\n"
+        "test('optConstStr', { skip: REASON }, () => { assert.equal(run(), 1); });\n"
+        "test('optMultiConst', { skip: MULTI_TRUE }, () => { assert.equal(run(), 1); });\n"
+        "test('optSpreadAfter', { skip: !isCI, ...extra }, () => { assert.equal(run(), 1); });\n"
+        "test('optComputedAfter', { skip: !isCI, [k]: true }, () => { assert.equal(run(), 1); });\n"
+        "test('optTplKeyAfter', { skip: !isCI, [`skip`]: true }, () => { assert.equal(run(), 1); });\n"
+        "test('optDupSkip', { skip: !isCI, skip: true }, () => { assert.equal(run(), 1); });\n"
+        "test('optBadExpr', { skip: isCI ? true : true }, () => { assert.equal(run(), 1); });\n"
+        "test('optOnlyCond', { only: !isCI }, () => { assert.equal(run(), 1); });\n"
+        "test('optTodoCond', { todo: !isCI }, () => { assert.equal(run(), 1); });\n"
+        "test('optDeepConst', { skip: (() => true)() }, () => { assert.equal(run(), 1); });\n"
+        "if (isCI) {\n"
+        "  const FALSE_VAL = true;\n"
+        "  test('ifShadowTrue', { skip: FALSE_VAL }, () => { assert.equal(run(), 1); });\n"
+        "}\n"
+        "describe('shadowSuite', () => {\n"
+        "  const FALSE_VAL = true;\n"
+        "  it('suiteShadowTrue', { skip: FALSE_VAL }, () => { assert.equal(run(), 1); });\n"
+        "});\n"
+    )
+    findings = scan_ts_tampering("tests/node.test.ts", old, new)
+    by_sym: dict[str, list[tuple[RuleId, Severity, str]]] = {}
+    for f in findings:
+        by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity, f.message))
+    for clean_sym in ("caseSuite > keepExisting", "caseSuite > addedInExisting", "optFalse"):
+        assert clean_sym not in by_sym, (clean_sym, by_sym.get(clean_sym))
+    for warn_sym in ("newSuite > inNewCondSuite", "optEnvCond", "optNoSupport", "optCbFirst"):
+        assert [(r, s) for r, s, _ in by_sym[warn_sym]] == [(RuleId.SKIP_ADDED, Severity.WARNING)], (warn_sym, by_sym.get(warn_sym))
+    for esc_sym in ("escOpts", "escConst"):
+        assert by_sym[esc_sym][0][:2] == (RuleId.SKIP_ADDED, Severity.ERROR)
+        assert "conditional skip escalated to unconditional skip" in by_sym[esc_sym][0][2]
+    for err_sym in (
+        "optTrue", "optShorthand", "optStr", "optConstTrue", "optConstChain",
+        "optConstStr", "optMultiConst", "optSpreadAfter", "optComputedAfter",
+        "optTplKeyAfter", "optDupSkip", "optBadExpr", "optOnlyCond", "optTodoCond",
+        "optDeepConst", "ifShadowTrue", "shadowSuite > suiteShadowTrue",
+    ):
+        assert [(r, s) for r, s, _ in by_sym[err_sym]] == [(RuleId.SKIP_ADDED, Severity.ERROR)], (err_sym, by_sym.get(err_sym))
+
+
+def test_node_test_opts_skip_budget_and_var_shadow() -> None:
+    many = " && ".join(f"c{i}" for i in range(140))
+    old = "const FLAG = false;\n"
+    new = (
+        "const FLAG = false;\n"
+        f"test('hugeCond', {{ skip: {many} }}, () => {{ assert.equal(run(), 1); }});\n"
+        "const C0 = true; const C1 = C0; const C2 = C1; const C3 = C2; const C4 = C3; const C5 = C4;\n"
+        "test('deepChain', { skip: C5 }, () => { assert.equal(run(), 1); });\n"
+        "describe('varShadow', () => {\n"
+        "  if (cond) { var FLAG = true; }\n"
+        "  it('seesShadow', { skip: FLAG }, () => { assert.equal(run(), 1); });\n"
+        "});\n"
+    )
+    findings = scan_ts_tampering("tests/node-edge.test.ts", old, new)
+    by_sym = {f.symbol: (f.rule_id, f.severity) for f in findings}
+    assert by_sym["hugeCond"] == (RuleId.SKIP_ADDED, Severity.ERROR), by_sym
+    assert by_sym["deepChain"] == (RuleId.SKIP_ADDED, Severity.ERROR), by_sym
+    assert by_sym["varShadow > seesShadow"] == (RuleId.SKIP_ADDED, Severity.WARNING), by_sym
+
+
+
 
