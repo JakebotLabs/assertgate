@@ -1108,6 +1108,7 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
             return box[0]
         return _get
     def invoke(node: ast.AST, cur_fns: dict) -> bool:
+        if not cur_fns: return False
         hit = False
         for nm in _bare_calls(node):
             if (entry := cur_fns.get(nm)) is not None:
