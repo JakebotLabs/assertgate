@@ -1047,3 +1047,185 @@ def test_scope_info_single_assign_and_exit_zero_fast_paths() -> None:
     assert counts["data"] == 1 and "data" in tainted and counts["vals"] == 1
     hits = _exit_zero_hits(tree)
     assert any(sc == "<module>.test_ok" for sc, _, _ in hits)
+
+
+def test_fstring_reason_and_opt_dep_except_skip_classification() -> None:
+    from assertgate.models import Severity
+
+    old = (
+        "import importlib.metadata, pytest\n"
+        "def test_escalate_drop_lit(w):\n"
+        "    if w > 1:\n"
+        "        pytest.skip(f'needs {w} GPUs')\n"
+        "    assert w > 0\n"
+        "def test_escalate_broad_exc():\n"
+        "    try:\n"
+        "        import optional_pkg\n"
+        "    except ImportError:\n"
+        "        pytest.skip('optional_pkg not installed')\n"
+        "    assert 1 == 1\n"
+    )
+    new = (
+        "import importlib.metadata, pytest, unittest\n"
+        "def test_escalate_drop_lit(w):\n"
+        "    if w > 1:\n"
+        "        pytest.skip(f'{w}')\n"
+        "    assert w > 0\n"
+        "def test_escalate_broad_exc():\n"
+        "    try:\n"
+        "        import optional_pkg\n"
+        "    except Exception:\n"
+        "        pytest.skip('optional_pkg not installed')\n"
+        "    assert 1 == 1\n"
+        "def test_if_fstring_reason(world):\n"
+        "    if world > 1:\n"
+        "        pytest.skip(f'needs {world} GPUs')\n"
+        "    assert world > 0\n"
+        "def test_if_fstring_blank(reason):\n"
+        "    if reason:\n"
+        "        pytest.skip(f'   {reason}  ')\n"
+        "    assert True\n"
+        "def test_uncond_fstring(world):\n"
+        "    pytest.skip(f'needs {world} GPUs')\n"
+        "    assert world > 0\n"
+        "def test_opt_dep_import_from():\n"
+        "    try:\n"
+        "        from setuptools.command.egg_info import FileList\n"
+        "    except ImportError:\n"
+        "        pytest.skip('setuptools not installed')\n"
+        "    assert FileList is not None\n"
+        "def test_opt_dep_pkg_not_found(library):\n"
+        "    try:\n"
+        "        importlib.metadata.distribution(library)\n"
+        "    except importlib.metadata.PackageNotFoundError:\n"
+        "        pytest.skip(f'install extra for {library!r}')\n"
+        "    assert library != ''\n"
+        "def test_opt_dep_tuple_and_assign(pkg):\n"
+        "    try:\n"
+        "        mod = importlib.import_module(pkg)\n"
+        "    except (ImportError, ModuleNotFoundError):\n"
+        "        pytest.skip(f'missing {pkg}')\n"
+        "    assert mod is not None\n"
+        "def test_opt_dep_bad_broad_tuple():\n"
+        "    try:\n"
+        "        import optional_pkg\n"
+        "    except (ImportError, ValueError):\n"
+        "        pytest.skip('bad tuple')\n"
+        "    assert 1 == 1\n"
+        "def test_opt_dep_bad_bare():\n"
+        "    try:\n"
+        "        import optional_pkg\n"
+        "    except:\n"
+        "        pytest.skip('bare except')\n"
+        "    assert 1 == 1\n"
+        "def test_opt_dep_bad_raise():\n"
+        "    try:\n"
+        "        raise ImportError('bypass')\n"
+        "    except ImportError:\n"
+        "        pytest.skip('fake missing')\n"
+        "    assert 1 == 1\n"
+        "def test_opt_dep_bad_sut_call(run_sut):\n"
+        "    try:\n"
+        "        run_sut()\n"
+        "    except ImportError:\n"
+        "        pytest.skip('hides sut error')\n"
+        "    assert 1 == 1\n"
+        "def test_opt_dep_bad_probe_arg_call(get_name):\n"
+        "    try:\n"
+        "        importlib.import_module(get_name())\n"
+        "    except ImportError:\n"
+        "        pytest.skip('call inside probe arg')\n"
+        "    assert 1 == 1\n"
+        "def test_opt_dep_bad_else():\n"
+        "    try:\n"
+        "        import optional_pkg\n"
+        "    except ImportError:\n"
+        "        pass\n"
+        "    else:\n"
+        "        pytest.skip('not in handler')\n"
+        "    assert 1 == 1\n"
+        "def test_opt_dep_bad_trystar():\n"
+        "    try:\n"
+        "        import optional_pkg\n"
+        "    except* ImportError:\n"
+        "        pytest.skip('trystar')\n"
+        "    assert 1 == 1\n"
+        "def test_opt_dep_bad_xfail():\n"
+        "    try:\n"
+        "        import optional_pkg\n"
+        "    except ImportError:\n"
+        "        pytest.xfail('xfail stays error')\n"
+        "    assert 1 == 1\n"
+        "def test_opt_dep_bad_shadow_before():\n"
+        "    ImportError = Exception\n"
+        "    try:\n"
+        "        import optional_pkg\n"
+        "    except ImportError:\n"
+        "        pytest.skip('shadowed exc')\n"
+        "    assert 1 == 1\n"
+        "def test_opt_dep_bad_shadow_in_try():\n"
+        "    try:\n"
+        "        from evil import Exception as ImportError\n"
+        "    except ImportError:\n"
+        "        pytest.skip('shadowed in try')\n"
+        "    assert 1 == 1\n"
+    )
+    by_sym: dict[str, list[tuple[RuleId, Severity]]] = {}
+    for f in scan_python_tampering("tests/test_opt_dep.py", old, new):
+        by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity))
+    for sym in (
+        "test_if_fstring_reason",
+        "test_opt_dep_import_from",
+        "test_opt_dep_pkg_not_found",
+        "test_opt_dep_tuple_and_assign",
+    ):
+        assert by_sym.get(sym) == [(RuleId.SKIP_ADDED, Severity.WARNING)], (sym, by_sym.get(sym))
+    for sym in (
+        "test_escalate_drop_lit",
+        "test_escalate_broad_exc",
+        "test_if_fstring_blank",
+        "test_uncond_fstring",
+        "test_opt_dep_bad_broad_tuple",
+        "test_opt_dep_bad_bare",
+        "test_opt_dep_bad_raise",
+        "test_opt_dep_bad_sut_call",
+        "test_opt_dep_bad_probe_arg_call",
+        "test_opt_dep_bad_else",
+        "test_opt_dep_bad_trystar",
+        "test_opt_dep_bad_xfail",
+        "test_opt_dep_bad_shadow_before",
+        "test_opt_dep_bad_shadow_in_try",
+    ):
+        assert by_sym.get(sym) == [(RuleId.SKIP_ADDED, Severity.ERROR)], (sym, by_sym.get(sym))
+    # Star import at module level fails closed to ERROR.
+    star_new = "from foo import *\nimport pytest\n" + (
+        "def test_star():\n"
+        "    try:\n"
+        "        import optional_pkg\n"
+        "    except ImportError:\n"
+        "        pytest.skip('star import present')\n"
+        "    assert 1 == 1\n"
+    )
+    star_fs = scan_python_tampering("tests/test_star.py", "", star_new)
+    assert [(f.rule_id, f.severity) for f in star_fs] == [(RuleId.SKIP_ADDED, Severity.ERROR)]
+    # Blocking fix regressions: in-try probe alias rebinding, nested/walrus/helper shadowing, and unittest skip f-strings.
+    reg_cases = [
+        ("TestSkipMethods.test_skip_test_fstring", "class TestSkipMethods(unittest.TestCase):\n    def test_skip_test_fstring(self, w):\n        if w: self.skipTest(f'needs {w}')\n        self.assertEqual(1, 1)\n", Severity.WARNING),
+        ("test_raise_skip_test_fstring", "def test_raise_skip_test_fstring(w):\n    if w: raise unittest.SkipTest(f'needs {w}')\n    assert w == 0\n", Severity.WARNING),
+        ("test_local_import_probe_warning", "def test_local_import_probe_warning(pkg):\n    from importlib import import_module as im\n    try: im(pkg)\n    except ImportError: pytest.skip(f'missing {pkg}')\n    assert pkg != ''\n", Severity.WARNING),
+        ("test_in_try_import_shadow_probe", "def test_in_try_import_shadow_probe():\n    try:\n        from my_sut import run_sut as import_module\n        import_module('x')\n    except ImportError: pytest.skip('bypass')\n    assert 1 == 1\n", Severity.ERROR),
+        ("test_in_try_assign_shadow_probe", "def test_in_try_assign_shadow_probe():\n    try:\n        import_module = import_module('my_sut')\n        import_module('x')\n    except ImportError: pytest.skip('bypass')\n    assert 1 == 1\n", Severity.ERROR),
+        ("test_nested_block_shadow", "def test_nested_block_shadow(ctx, flag):\n    with ctx:\n        if flag: ImportError = Exception\n        try: import optional_pkg\n        except ImportError: pytest.skip('nested')\n    assert 1 == 1\n", Severity.ERROR),
+        ("test_nested_import_shadow", "def test_nested_import_shadow(flag):\n    if flag:\n        from evil import Exception as ImportError\n        try: import optional_pkg\n        except ImportError: pytest.skip('nested imp')\n    assert 1 == 1\n", Severity.ERROR),
+        ("test_walrus_shadow", "def test_walrus_shadow(flag):\n    if (ImportError := Exception) and flag:\n        try: import optional_pkg\n        except ImportError: pytest.skip('walrus')\n    assert 1 == 1\n", Severity.ERROR),
+        ("test_loop_post_shadow", "def test_loop_post_shadow():\n    for i in range(2):\n        try: import optional_pkg\n        except ImportError: pytest.skip('loop')\n        if i == 0: ImportError = Exception\n    assert 1 == 1\n", Severity.ERROR),
+        ("test_helper_nested_shadow", "def test_helper_nested_shadow():\n    def h():\n        if True: ImportError = Exception\n        try: import optional_pkg\n        except ImportError: pytest.skip('helper')\n    h()\n    assert 1 == 1\n", Severity.ERROR),
+        ("test_helper_outer_shadow", "def test_helper_outer_shadow():\n    def h():\n        try: import optional_pkg\n        except ImportError: pytest.skip('outer')\n    ImportError = Exception\n    h()\n    assert 1 == 1\n", Severity.ERROR),
+    ]
+    reg_src = "from importlib import import_module\nimport pytest, unittest\n" + "".join(s for _, s, _ in reg_cases)
+    reg_by_sym: dict[str, list[tuple[RuleId, Severity]]] = {}
+    for f in scan_python_tampering("tests/test_opt_dep_reg.py", "", reg_src):
+        reg_by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity))
+    for sym, _, sev in reg_cases:
+        assert reg_by_sym.get(sym) == [(RuleId.SKIP_ADDED, sev)], (sym, reg_by_sym.get(sym))
+
