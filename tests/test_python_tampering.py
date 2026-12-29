@@ -1014,3 +1014,36 @@ def test_verbatim_split_threads_raises_mut_fn() -> None:
     )
     clean_findings, _, _ = _scan_python_tampering_moves("tests/test_split_clean.py", old_clean, new_clean, autouse_ruled_out=True)
     assert clean_findings == []
+
+
+def test_scope_info_single_assign_and_exit_zero_fast_paths() -> None:
+    import ast
+    from assertgate.rules.python_tampering import _exit_zero_hits, _scope_info, _single_assign_info
+
+    src = (
+        "import sys\n"
+        "def test_ok(arg):\n"
+        "    global g\n"
+        "    data = {'k': 1}\n"
+        "    data['k'] += 1\n"
+        "    vals = [x for x in range(3) if (y := x) > 0]\n"
+        "    for item in vals:\n"
+        "        pass\n"
+        "    def inner():\n"
+        "        nonlocal y\n"
+        "        y = 2\n"
+        "    if arg:\n"
+        "        val = foo(a=bar(sys.exit(0)))\n"
+        "        return val\n"
+        "    return data\n"
+    )
+    tree = ast.parse(src)
+    fn = tree.body[1]
+    assert isinstance(fn, ast.FunctionDef)
+    globs, nonlocs, locs = _scope_info(fn.body)
+    assert globs == {"g"} and nonlocs == set()
+    assert {"data", "vals", "y", "item", "inner", "val"}.issubset(locs)
+    counts, tainted = _single_assign_info(fn, {"sys": "sys"})
+    assert counts["data"] == 1 and "data" in tainted and counts["vals"] == 1
+    hits = _exit_zero_hits(tree)
+    assert any(sc == "<module>.test_ok" for sc, _, _ in hits)

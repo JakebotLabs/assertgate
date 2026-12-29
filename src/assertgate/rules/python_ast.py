@@ -77,6 +77,7 @@ _STDLIB_MOCK_ROOTS = frozenset({
     "os", "pathlib", "random", "re", "requests", "shutil", "socket", "subprocess",
     "sys", "tempfile", "time", "urllib",
 })
+_ALLOW_HINT_RE = re.compile(r"(?:theater|assertgate):\s*allow\b", re.IGNORECASE)
 _ALLOW_RE = re.compile(r"(?:theater|assertgate):\s*allow\b(.*)$", re.IGNORECASE)
 _PLACEHOLDER_REASONS = frozenset({"", "none", "na", "n/a", "todo", "fixme"})
 _WORD_RE = re.compile(r"[A-Za-z0-9]{3,}")
@@ -133,9 +134,10 @@ def _valid_reason(raw: str) -> bool:
 
 def _scan_allows(tree: ast.Module, source: str, path: str, *, site_spans: dict[int, tuple[int, int]] | None = None) -> tuple[list[Finding], set[int]]:
     findings, reasoned = [], set()
-    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
-        if tok.type == tokenize.COMMENT and (m := _ALLOW_RE.search(tok.string)):
-            (reasoned.add(tok.start[0]) if _valid_reason(m.group(1)) else findings.append(Finding(RuleId.UNREASONED_ALLOW, Severity.ERROR, path, tok.start[0], "allow marker missing reason")))
+    if _ALLOW_HINT_RE.search(source):
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type == tokenize.COMMENT and (m := _ALLOW_RE.search(tok.string)):
+                (reasoned.add(tok.start[0]) if _valid_reason(m.group(1)) else findings.append(Finding(RuleId.UNREASONED_ALLOW, Severity.ERROR, path, tok.start[0], "allow marker missing reason")))
     for qname, fn in _iter_test_fns(tree):
         if m := _ALLOW_RE.search(ast.get_docstring(fn, clean=False) or ""):
             if _valid_reason(m.group(1)): reasoned.add(fn.lineno)
