@@ -601,3 +601,66 @@ def test_non_src_path_and_fixture_exclusions_with_anti_bypass(tmp_path: Path) ->
     head = _git(repo, "rev-parse", "HEAD")
     rep = run_scan(_git(repo, "diff", base, head), base_ref=base, head_ref=head, repo_dir=repo)
     assert rep.errors == [] and {RuleId.ASSERTION_DELETED, RuleId.MOCK_ONLY_THEATER} <= {f.rule_id for f in rep.findings}
+
+def test_diff_aware_ts_hollow_site_spans_and_bypasses(tmp_path: Path) -> None:
+    from assertgate.rules.ts_js_ast import _scan_ts_theater_with_sites
+    def scan(name: str, rel: str, old_s: str, new_s: str):
+        return run_scan(_git_diff_pair(tmp_path / name, rel, old_s, new_s), base_sources={rel: old_s}, head_sources={rel: new_s})
+    # Direct site-span tracking across expect, supertest chained expect, assert, and t.assert.ok; allowed hollow is excluded.
+    sp_src = (
+        "import request from 'supertest';\n"
+        "test('spans', async (t) => {\n"
+        "  expect(\n"
+        "    true\n"
+        "  ).toBe(true);\n"
+        "  t.assert.ok(\n"
+        "    true\n"
+        "  );\n"
+        "  assert(true);\n"
+        "  await request(app).get('/').expect(\n"
+        "    true\n"
+        "  );\n"
+        "  expect(true).toBe(true); // assertgate: allow legacy smoke\n"
+        "});\n"
+    )
+    sp_findings, sp_sites = _scan_ts_theater_with_sites("tests/spans.test.ts", sp_src)
+    assert [(f.line, sp_sites[id(f)]) for f in sp_findings if f.rule_id == RuleId.HOLLOW_ASSERTION] == [
+        (3, (3, 5)), (6, (6, 8)), (9, (9, 9)), (10, (10, 12)),
+    ]
+    # Unchanged sibling subtest t.assert.ok(true), multiline expect, assert, and supertest .expect(true) stay suppressed when outer test changes.
+    sub_old = (
+        "test('reply.then', async t => {\n"
+        "  t.plan(4);\n"
+        "  await t.test('without error', (t, done) => {\n"
+        "    t.assert.ok(true);\n"
+        "    done();\n"
+        "  });\n"
+        "  await t.test('other', () => {\n"
+        "    t.assert.strictEqual(compute(1), 2);\n"
+        "  });\n"
+        "});\n"
+    )
+    sub_new = sub_old.replace("t.plan(4);", "t.plan(5);").replace(
+        "});\n", "  await t.test('disconnect', () => {\n    t.assert.strictEqual(fulfilled, false);\n  });\n});\n", 1
+    )
+    r = scan("ts_subtest", "test/reply.test.js", sub_old, sub_new); assert r.errors == [] and r.findings == []
+    r = scan("ts_ml_unrel", "tests/spans.test.ts", sp_src, sp_src.replace("});\n", "  expect(compute(1)).toBe(2);\n});\n"))
+    assert r.errors == [] and r.findings == []
+    # Anti-bypass: edited multiline expect, receiver change, removed reasoned allow, renamed test, duplicate site, mock-only regression, activated nested helper, and re-indented hollow stay flagged.
+    ml_old = "test('h', () => {\n  expect(\n    1\n  ).toBe(1);\n  expect(compute(1)).toBe(2);\n});\n"
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_ml_edit", "tests/h.test.ts", ml_old, ml_old.replace("1\n  ).toBe(1)", "2\n  ).toBe(2)")).findings}
+    recv_old = "test('r', (t, ctx) => {\n  t.assert.ok(true);\n  t.assert.strictEqual(compute(1), 2);\n});\n"
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_recv", "tests/r.test.ts", recv_old, recv_old.replace("t.assert.ok(true)", "ctx.assert.ok(true)")).findings}
+    rm_old = "test('a', () => {\n  // assertgate: allow legacy fixture\n  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);\n});\n"
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_rm_allow", "tests/a.test.ts", rm_old, rm_old.replace("  // assertgate: allow legacy fixture\n", "")).findings}
+    rn_old = "test('old', () => {\n  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);\n});\n"
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_rn", "tests/rn.test.ts", rn_old, rn_old.replace("test('old'", "test('new'")).findings}
+    dup_old = "test('dup', () => {\n  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);\n});\n"
+    dup_new = dup_old.replace("  expect(true).toBe(true);\n", "  expect(true).toBe(true);\n  expect(true).toBe(true);\n")
+    assert [f.rule_id for f in scan("ts_dup", "tests/dup.test.ts", dup_old, dup_new).findings if f.rule_id == RuleId.HOLLOW_ASSERTION] == [RuleId.HOLLOW_ASSERTION]
+    mk_old = "test('m', () => {\n  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);\n  expect(spy).toHaveBeenCalled();\n});\n"
+    assert RuleId.MOCK_ONLY_THEATER in {f.rule_id for f in scan("ts_mock_reg", "tests/m.test.ts", mk_old, mk_old.replace("  expect(compute(1)).toBe(2);\n", "")).findings}
+    nest_old = "test('n', () => {\n  const inner = () => {\n    expect(true).toBe(true);\n  };\n  expect(compute(1)).toBe(2);\n});\n"
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_nest", "tests/n.test.ts", nest_old, nest_old.replace("  expect(compute(1)).toBe(2);\n", "  inner();\n  expect(compute(1)).toBe(2);\n")).findings}
+    ind_old = "test('i', () => {\n  expect(true).toBe(true);\n  expect(compute(1)).toBe(2);\n});\n"
+    assert RuleId.HOLLOW_ASSERTION in {f.rule_id for f in scan("ts_ind", "tests/i.test.ts", ind_old, ind_old.replace("  expect(true).toBe(true);\n", "  if (flag) {\n    expect(true).toBe(true);\n  }\n")).findings}
