@@ -707,3 +707,85 @@ def test_mock_calls_tomatchobject_to_nth_called_with_strengthening() -> None:
     assert any(f.rule_id in (RuleId.ASSERTION_WEAKENED, RuleId.ASSERTION_DELETED) for f in fs_nth), fs_nth
 
 
+def test_playwright_conditional_runtime_skip_and_bypasses() -> None:
+    old = (
+        "test('keepCond', () => {\n"
+        "  test.skip(process.platform === 'win32', 'POSIX only');\n"
+        "  expect(run()).toBe(1);\n"
+        "});\n"
+        "test('escSkip', () => {\n"
+        "  test.skip(process.platform === 'win32', 'POSIX only');\n"
+        "  expect(run()).toBe(1);\n"
+        "});\n"
+        "test('addCond', () => {\n"
+        "  expect(run()).toBe(1);\n"
+        "});\n"
+    )
+    new = (
+        "test('keepCond', () => {\n"
+        "  test.skip(process.platform === 'win32', 'POSIX only');\n"
+        "  expect(run()).toBe(1);\n"
+        "});\n"
+        "test('escSkip', () => {\n"
+        "  test.skip();\n"
+        "  expect(run()).toBe(1);\n"
+        "});\n"
+        "test('addCond', () => {\n"
+        "  test.skip(mode !== 'default', 'remote mode unsupported');\n"
+        "  expect(run()).toBe(1);\n"
+        "});\n"
+        "test('newCondSkip', async ({ browserName, headless }) => {\n"
+        "  test.skip(browserName !== 'chromium' || headless, 'headed chromium only');\n"
+        "  expect(run()).toBe(1);\n"
+        "});\n"
+        "test('newCondFixme', async ({ mcpBrowser }) => {\n"
+        "  test.fixme(!['chromium', 'chrome'].includes(mcpBrowser!), 'chromium only');\n"
+        "  expect(run()).toBe(1);\n"
+        "});\n"
+        "test('newCondTplReason', async ({ mcpBrowser }) => {\n"
+        "  test.skip(mcpBrowser === 'firefox', `unsupported on firefox`);\n"
+        "  expect(run()).toBe(1);\n"
+        "});\n"
+        "test('newCondFalse', async () => {\n"
+        "  test.skip(false, 'disabled guard');\n"
+        "  test.skip(isWin && false, 'never runs');\n"
+        "  expect(run()).toBe(1);\n"
+        "});\n"
+        "test('newTrueSkip', () => { test.skip(true, 'always'); expect(run()).toBe(1); });\n"
+        "test('newConstTrue', () => { const f = true; test.skip(f, 'always'); expect(run()).toBe(1); });\n"
+        "test('newOrTrue', ({ isWin }) => { test.skip(isWin || true, 'always'); expect(run()).toBe(1); });\n"
+        "test('newEqSelf', ({ isWin }) => { test.skip(isWin === isWin, 'always'); expect(run()).toBe(1); });\n"
+        "test('newBoolTrue', () => { test.skip(Boolean(true), 'always'); expect(run()).toBe(1); });\n"
+        "test('newObjLit', () => { test.skip({}, 'always'); expect(run()).toBe(1); });\n"
+        "test('newNoReason', ({ isWin }) => { test.skip(isWin); expect(run()).toBe(1); });\n"
+        "test('newBlankReason', ({ isWin }) => { test.skip(isWin, '   '); expect(run()).toBe(1); });\n"
+        "test('newDynReason', ({ isWin, why }) => { test.skip(isWin, why); expect(run()).toBe(1); });\n"
+        "test('newTernary', ({ isWin }) => { test.skip(isWin ? true : true, 'always'); expect(run()).toBe(1); });\n"
+        "test('newAssign', ({ isWin }) => { test.skip((isWin = true), 'always'); expect(run()).toBe(1); });\n"
+        "test('newTodo', ({ isWin }) => { test.todo(isWin, 'not cond'); expect(run()).toBe(1); });\n"
+        "test('newNodeT', (t) => { t.skip(cond, 'node test msg'); expect(run()).toBe(1); });\n"
+        "test('newConstEq', () => { const a = 'x'; test.skip(a === 'x', 'always'); expect(run()).toBe(1); });\n"
+        "test('newNotFalse', () => { const f = false; test.skip(!f, 'always'); expect(run()).toBe(1); });\n"
+        "test('newArrLit', () => { test.skip(['a'], 'always'); expect(run()).toBe(1); });\n"
+    )
+    findings = scan_ts_tampering("tests/pw.spec.ts", old, new)
+    by_sym: dict[str, list[tuple[RuleId, Severity, str]]] = {}
+    for f in findings:
+        by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity, f.message))
+    assert "keepCond" not in by_sym and "newCondFalse" not in by_sym
+    assert by_sym["escSkip"][0][:2] == (RuleId.SKIP_ADDED, Severity.ERROR)
+    assert "conditional skip escalated to unconditional skip" in by_sym["escSkip"][0][2]
+    assert by_sym["addCond"][0][:2] == (RuleId.SKIP_ADDED, Severity.WARNING)
+    assert "conditional skipIf/runIf added" in by_sym["addCond"][0][2]
+    for warn_sym in ("newCondSkip", "newCondFixme", "newCondTplReason"):
+        assert [(r, s) for r, s, _ in by_sym[warn_sym]] == [(RuleId.SKIP_ADDED, Severity.WARNING)], (warn_sym, by_sym.get(warn_sym))
+        assert "conditional skipIf/runIf added on new test" in by_sym[warn_sym][0][2], warn_sym
+    for err_sym in (
+        "newTrueSkip", "newConstTrue", "newOrTrue", "newEqSelf", "newBoolTrue", "newObjLit",
+        "newNoReason", "newBlankReason", "newDynReason", "newTernary", "newAssign", "newTodo",
+        "newNodeT", "newConstEq", "newNotFalse", "newArrLit",
+    ):
+        assert [(r, s) for r, s, _ in by_sym[err_sym]] == [(RuleId.SKIP_ADDED, Severity.ERROR)], (err_sym, by_sym.get(err_sym))
+
+
+
