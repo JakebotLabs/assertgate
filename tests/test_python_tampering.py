@@ -1,7 +1,7 @@
 """Tests for Python AST test-tampering and exit(0) evasion rules."""
 from __future__ import annotations
 import pytest
-from assertgate.models import RuleId
+from assertgate.models import RuleId, Severity
 from assertgate.rules import scan_python_tampering
 
 def _rules(findings) -> set[RuleId]: return {f.rule_id for f in findings}
@@ -900,3 +900,45 @@ def test_cls_param_seqs_cached_per_class_per_tree(monkeypatch) -> None:
     findings = scan_python_tampering("tests/test_cls_cache.py", src, new_src)
     assert calls == 2
     assert [(f.rule_id, f.symbol) for f in findings] == [(RuleId.ASSERTION_DELETED, "TestParamSuite.test_0")]
+
+
+def test_skip_xfail_inside_matching_raises_exempt_and_fail_closed() -> None:
+    clean_cases = [
+        "import pytest\ndef test_xfail_exc():\n    with pytest.raises(pytest.xfail.Exception) as exc:\n        pytest.xfail('hello', pytrace=False)\n    assert exc.value.pytrace is False\n",
+        "import pytest\ndef test_skip_exc():\n    with pytest.raises(pytest.skip.Exception):\n        pytest.skip('msg')\n",
+        "import pytest, unittest\ndef test_skiptest_exc():\n    with pytest.raises(unittest.SkipTest):\n        raise unittest.SkipTest('msg')\n",
+        "import unittest\nclass TestSkip(unittest.TestCase):\n    def test_skiptest_ar(self):\n        with self.assertRaises(unittest.SkipTest):\n            raise unittest.SkipTest('msg')\n",
+        "import unittest\nclass TestSkip(unittest.TestCase):\n    def test_skiptest_regex(self):\n        with self.assertRaisesRegex(unittest.SkipTest, 'msg'):\n            raise unittest.SkipTest('msg')\n",
+        "from pytest import raises, xfail\ndef test_alias():\n    with raises(xfail.Exception):\n        xfail('x')\n",
+        "import pytest\ndef test_kw_exc():\n    with pytest.raises(expected_exception=pytest.xfail.Exception):\n        pytest.xfail('x')\n",
+        "import pytest\ndef test_nested(flag):\n    with pytest.raises(pytest.xfail.Exception):\n        if flag:\n            pytest.xfail('x')\n",
+        "import pytest, unittest\ndef test_bare_skiptest():\n    with pytest.raises(unittest.SkipTest):\n        raise unittest.SkipTest\n",
+    ]
+    for idx, new_src in enumerate(clean_cases):
+        assert scan_python_tampering(f"tests/test_clean_{idx}.py", "", new_src) == [], f"clean case {idx}"
+    # Existing test updated to add matching raises around pytest.xfail stays clean
+    old_mod = "import pytest\ndef test_a():\n    assert 1 == 1\n"
+    new_mod = old_mod + "    with pytest.raises(pytest.xfail.Exception):\n        pytest.xfail('x')\n"
+    assert scan_python_tampering("tests/test_mod.py", old_mod, new_mod) == []
+
+    flagged_cases = [
+        "import pytest\ndef test_broad_exc():\n    with pytest.raises(Exception):\n        pytest.xfail('broad')\n",
+        "import pytest\ndef test_broad_base():\n    with pytest.raises(BaseException):\n        pytest.skip('broad')\n",
+        "import pytest\ndef test_wrong_exc():\n    with pytest.raises(ValueError):\n        pytest.xfail('wrong')\n",
+        "import pytest\ndef test_mismatch():\n    with pytest.raises(pytest.xfail.Exception):\n        pytest.skip('wrong')\n",
+        "import pytest\ndef test_tuple():\n    with pytest.raises((ValueError, pytest.xfail.Exception)):\n        pytest.xfail('tuple')\n",
+        "import pytest\ndef test_callable_form():\n    with pytest.raises(pytest.xfail.Exception, pytest.xfail, 'a'):\n        pytest.xfail('body')\n",
+        "import pytest\ndef test_star_kw(kw):\n    with pytest.raises(pytest.xfail.Exception, **kw):\n        pytest.xfail('kw')\n",
+        "import fake, pytest\ndef test_fake_raises():\n    with fake.raises(pytest.xfail.Exception):\n        pytest.xfail('fake')\n",
+        "import pytest\ndef test_after():\n    with pytest.raises(pytest.xfail.Exception):\n        pytest.xfail('in')\n    pytest.xfail('out')\n",
+        "import pytest\ndef test_helper_in_raises():\n    with pytest.raises(pytest.xfail.Exception):\n        def h():\n            pytest.xfail('escape')\n        h()\n",
+        "import pytest\npytest.raises = lambda exc: None\ndef test_attr_mut():\n    with pytest.raises(pytest.xfail.Exception):\n        pytest.xfail('mut')\n",
+        "import pytest\ndef test_mp_mut(monkeypatch):\n    monkeypatch.setattr(pytest, 'raises', lambda exc: None)\n    with pytest.raises(pytest.xfail.Exception):\n        pytest.xfail('mp')\n",
+        "import pytest\ndef test_dyn_mp(monkeypatch, attr):\n    monkeypatch.setattr(pytest, attr, lambda exc: None)\n    with pytest.raises(pytest.xfail.Exception):\n        pytest.xfail('dyn')\n",
+        "import pytest\nfrom unittest.mock import patch\ndef test_patch_exc():\n    with patch.object(pytest.xfail, 'Exception', ValueError):\n        with pytest.raises(pytest.xfail.Exception):\n            pytest.xfail('exc')\n",
+        "from pytest import raises, xfail\ndef test_alias_patch_exc(monkeypatch):\n    monkeypatch.setattr(xfail, 'Exception', ValueError)\n    with raises(xfail.Exception):\n        xfail('exc')\n",
+        "import unittest\nclass TestOverride(unittest.TestCase):\n    def assertRaises(self, exc):\n        return None\n    def test_ov(self):\n        with self.assertRaises(unittest.SkipTest):\n            raise unittest.SkipTest('ov')\n",
+    ]
+    for idx, new_src in enumerate(flagged_cases):
+        findings = scan_python_tampering(f"tests/test_flag_{idx}.py", "", new_src)
+        assert any(f.rule_id == RuleId.SKIP_ADDED and f.severity == Severity.ERROR for f in findings), f"flagged case {idx}: {findings}"
