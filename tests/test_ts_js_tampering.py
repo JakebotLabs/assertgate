@@ -923,4 +923,107 @@ def test_node_test_opts_skip_lexical_and_shadow_fixes() -> None:
         assert by_sym[sym] == (RuleId.SKIP_ADDED, Severity.WARNING), (sym, by_sym.get(sym))
 
 
+def test_node_test_conditional_runtime_skip_guards_and_bypasses() -> None:
+    old = (
+        "import assert from 'node:assert/strict';\n"
+        "import fs from 'node:fs';\n"
+        "import { describe, it } from 'node:test';\n"
+        "const ALWAYS = true;\n"
+        "const NEVER = false;\n"
+        "it('escalate', (t) => {\n"
+        "  if (process.platform === 'win32') { t.skip('win'); return; }\n"
+        "  assert.equal(run(), 1);\n"
+        "});\n"
+    )
+    new = (
+        "import assert from 'node:assert/strict';\n"
+        "import fs from 'node:fs';\n"
+        "import { describe, it } from 'node:test';\n"
+        "const ALWAYS = true;\n"
+        "const NEVER = false;\n"
+        "it('escalate', (t) => {\n"
+        "  t.skip('always');\n"
+        "  assert.equal(run(), 1);\n"
+        "});\n"
+        "describe('resolveRoot', () => {\n"
+        "  it('ifFsExists', (t) => {\n"
+        "    const typed = path.join(tmp, 'my-site');\n"
+        "    if (!fs.existsSync(typed)) { t.skip('case-sensitive filesystem'); return; }\n"
+        "    assert.equal(resolveRoot(typed), site);\n"
+        "  });\n"
+        "  it('catchSymlink', (t) => {\n"
+        "    try { fs.symlinkSync(site, link, 'junction'); } catch { t.skip('symlinks unavailable'); return; }\n"
+        "    assert.equal(resolveRoot(link), site);\n"
+        "  });\n"
+        "  it('catchWithErr', (ctx) => {\n"
+        "    try { fs.symlinkSync(site, link); } catch (err) { ctx.skip('no symlink'); }\n"
+        "    assert.equal(run(), 1);\n"
+        "  });\n"
+        "  it('singleStmtIf', (context) => {\n"
+        "    if (process.platform === 'win32') context.skip('POSIX only');\n"
+        "    assert.equal(run(), 1);\n"
+        "  });\n"
+        "  it('elseCond', (t) => {\n"
+        "    if (process.platform === 'linux') { assert.equal(run(), 1); } else { t.skip('non-linux'); }\n"
+        "  });\n"
+        "  it('deadIfFalse', (t) => {\n"
+        "    if (false) { t.skip('never'); }\n"
+        "    assert.equal(run(), 1);\n"
+        "  });\n"
+        "  it('deadElseTrue', (t) => {\n"
+        "    if (ALWAYS) { assert.equal(run(), 1); } else { t.skip('never'); }\n"
+        "  });\n"
+        "  it('errIfTrue', (t) => { if (true) { t.skip('always'); } assert.equal(run(), 1); });\n"
+        "  it('errOuterConst', (t) => { if (ALWAYS) { t.skip('always'); } assert.equal(run(), 1); });\n"
+        "  it('errElseOfFalse', (t) => { if (NEVER) { assert.equal(run(), 1); } else { t.skip('always'); } });\n"
+        "  it('errLetTrue', (t) => { let f = true; if (f) { t.skip('always'); } assert.equal(run(), 1); });\n"
+        "  it('errMutLet', (t) => { let f = false; f = true; if (f) { t.skip('always'); } assert.equal(run(), 1); });\n"
+        "  it('errLocalConst', (t) => { const f = true; if (f) { t.skip('always'); } assert.equal(run(), 1); });\n"
+        "  it('errNoReason', (t) => { if (process.platform === 'win32') { t.skip(); } assert.equal(run(), 1); });\n"
+        "  it('errEmptyReason', (t) => { if (process.platform === 'win32') { t.skip('  '); } assert.equal(run(), 1); });\n"
+        "  it('errTodo', (t) => { if (process.platform === 'win32') { t.todo('later'); } assert.equal(run(), 1); });\n"
+        "  it('errExhIfElse', (t) => { if (cond) { t.skip('a'); } else { t.skip('b'); } });\n"
+        "  it('errExhElseIf', (t) => { if (a) { return t.skip('x'); } else if (b) { t.skip('y'); } else { t.skip('z'); } });\n"
+        "  it('errCatchThrow', (t) => { try { throw new Error('x'); } catch { t.skip('fake'); } assert.equal(run(), 1); });\n"
+        "  it('errCatchNoCall', (t) => { try { const x = 1; } catch { t.skip('fake'); } assert.equal(run(), 1); });\n"
+        "  it('errInTry', (t) => { try { t.skip('always'); } catch { assert.equal(run(), 1); } });\n"
+        "  it('errInFinally', (t) => { try { fs.symlinkSync(a, b); } catch {} finally { t.skip('always'); } });\n"
+        "  it('errNestedArrow', (t) => { if (cond) { const h = () => { t.skip('nested'); }; h(); } });\n"
+        "});\n"
+    )
+    findings = scan_ts_tampering("tests/node-rt-skip.test.ts", old, new)
+    by_sym = {f.symbol: (f.rule_id, f.severity) for f in findings}
+    assert "resolveRoot > deadIfFalse" not in by_sym, by_sym
+    assert "resolveRoot > deadElseTrue" not in by_sym, by_sym
+    assert by_sym["escalate"] == (RuleId.SKIP_ADDED, Severity.ERROR), by_sym
+    for sym in (
+        "resolveRoot > ifFsExists",
+        "resolveRoot > catchSymlink",
+        "resolveRoot > catchWithErr",
+        "resolveRoot > singleStmtIf",
+        "resolveRoot > elseCond",
+    ):
+        assert by_sym[sym] == (RuleId.SKIP_ADDED, Severity.WARNING), (sym, by_sym.get(sym))
+    for sym in (
+        "resolveRoot > errIfTrue",
+        "resolveRoot > errOuterConst",
+        "resolveRoot > errElseOfFalse",
+        "resolveRoot > errLetTrue",
+        "resolveRoot > errMutLet",
+        "resolveRoot > errLocalConst",
+        "resolveRoot > errNoReason",
+        "resolveRoot > errEmptyReason",
+        "resolveRoot > errTodo",
+        "resolveRoot > errExhIfElse",
+        "resolveRoot > errExhElseIf",
+        "resolveRoot > errCatchThrow",
+        "resolveRoot > errCatchNoCall",
+        "resolveRoot > errInTry",
+        "resolveRoot > errInFinally",
+        "resolveRoot > errNestedArrow",
+    ):
+        assert by_sym[sym] == (RuleId.SKIP_ADDED, Severity.ERROR), (sym, by_sym.get(sym))
+
+
+
 
