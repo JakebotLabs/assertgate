@@ -737,3 +737,40 @@ def test_preset_conditional_skip_added_cli_and_scan(tmp_path: Path) -> None:
         assert by_sym["tsNewCond"] == (RuleId.SKIP_ADDED, cond_sev), by_sym
         assert by_sym["test_py_uncond"] == (RuleId.SKIP_ADDED, Severity.ERROR), by_sym
         assert "test_py_allowed" not in by_sym and "tsAllowed" not in by_sym, by_sym
+
+
+def test_preset_empty_catch_and_except_cli_and_scan(tmp_path: Path) -> None:
+    from assertgate.cli import main
+    from assertgate.models import Severity
+    py_old = "def preexisting():\n    try: close()\n    except Exception: pass\n"
+    py_new = (
+        py_old
+        + "def added_bare():\n    try: run()\n    except: pass\n"
+        + "def added_broad():\n    try: run()\n    except Exception: pass\n"
+        + "def added_allowed():\n    try: close()\n    except Exception:  # assertgate:allow - optional close\n        pass\n"
+    )
+    ts_old = "export function preexisting() { try { close(); } catch {} }\n"
+    ts_new = (
+        ts_old
+        + "export function addedCatch() { try { run(); } catch {} }\n"
+        + "export function addedAllowed() { try { close(); } catch {\n // assertgate:allow - optional close\n } }\n"
+    )
+    b, h = _repo_commit_diff(tmp_path / "sw_cli", {"src/svc.py": py_old, "src/svc.ts": ts_old}, {"src/svc.py": py_new, "src/svc.ts": ts_new})
+    assert main(["--repo-dir", str(tmp_path / "sw_cli"), "--base", b, "--head", h, "--preset", "standard"]) == 0
+    assert main(["--repo-dir", str(tmp_path / "sw_cli"), "--base", b, "--head", h, "--preset", "standard", "--fail-on", "warning"]) == 1
+    assert main(["--repo-dir", str(tmp_path / "sw_cli"), "--base", b, "--head", h, "--preset", "strict"]) == 1
+    py_mix = "import os\n" + py_new + "def py_env(): return os.getenv('PYTEST_CURRENT_TEST')\n"
+    ts_mix = ts_new + "export function tsEnv() { return process.env.NODE_ENV === 'test'; }\n"
+    mb, mh = _repo_commit_diff(tmp_path / "sw_mix", {"src/svc.py": py_old, "src/svc.ts": ts_old}, {"src/svc.py": py_mix, "src/svc.ts": ts_mix})
+    mdiff = _git(tmp_path / "sw_mix", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", mb, mh, "--")
+    r_std = run_scan(mdiff, base_ref=mb, head_ref=mh, repo_dir=tmp_path / "sw_mix", preset="standard")
+    r_str = run_scan(mdiff, base_ref=mb, head_ref=mh, repo_dir=tmp_path / "sw_mix", preset="strict")
+    for rep, sw_sev in ((r_std, Severity.WARNING), (r_str, Severity.ERROR)):
+        by_sym = {f.symbol: (f.rule_id, f.severity) for f in rep.findings}
+        assert by_sym == {
+            "<module>.added_bare": (RuleId.SRC_TEST_BACKDOOR, sw_sev),
+            "<module>.added_broad": (RuleId.SRC_TEST_BACKDOOR, sw_sev),
+            "<module>.addedCatch": (RuleId.SRC_TEST_BACKDOOR, sw_sev),
+            "<module>.py_env": (RuleId.SRC_TEST_BACKDOOR, Severity.ERROR),
+            "<module>.tsEnv": (RuleId.SRC_TEST_BACKDOOR, Severity.ERROR),
+        }, by_sym

@@ -375,8 +375,10 @@ def _collect_hits(tree: ast.Module) -> tuple[dict[_Key, list[_Hit]], dict[str, t
         pairs = sorted(((hit, sigs[k].get(nid)) for nid, hit in m.items()), key=lambda p: p[0])
         ordered_hits[k] = [p[0] for p in pairs]; ordered_sigs[k] = [p[1] for p in pairs]
     return ordered_hits, fns, ordered_sigs
-def scan_python_src_backdoors(path: str, old_src: str, new_src: str) -> list[Finding]:
+def scan_python_src_backdoors(path: str, old_src: str, new_src: str, *, preset: str = "standard") -> list[Finding]:
     """Flag newly added test-env probes and bare/broad silent excepts in src Python files."""
+    if preset not in ("standard", "strict"): raise ValueError(f"invalid preset: {preset!r}")
+    exc_sev = Severity.ERROR if preset == "strict" else Severity.WARNING
     old_tree, new_tree = _parse(old_src, path), _parse(new_src, path)
     old_un, old_r = _scan_allows(old_tree, old_src, path); new_un, new_r = _scan_allows(new_tree, new_src, path)
     old_hits, old_fns, old_sigs_map = _collect_hits(old_tree); new_hits, new_fns, new_sigs_map = _collect_hits(new_tree)
@@ -420,7 +422,7 @@ def scan_python_src_backdoors(path: str, old_src: str, new_src: str) -> list[Fin
         if key not in new_hits: unused_old_exc.update(items)
     for key, (ln, _end, msg), sg in pending_new:
         if sg is not None and unused_old_exc[sg] > 0: unused_old_exc[sg] -= 1
-        else: out.append(Finding(RuleId.SRC_TEST_BACKDOOR, Severity.ERROR, path, ln, msg, key[0]))
+        else: out.append(Finding(RuleId.SRC_TEST_BACKDOOR, exc_sev, path, ln, msg, key[0]))
     old_lines, new_lines = old_src.splitlines(), new_src.splitlines()
     old_allow_text = Counter(old_lines[f.line - 1].strip() for f in old_un if 0 < f.line <= len(old_lines))
     for f in new_un:

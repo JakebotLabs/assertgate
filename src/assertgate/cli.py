@@ -328,7 +328,7 @@ def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: S
         elif df.status != "deleted" and (new_py or new_ts) and not _is_src_excluded(new_p):
             backdoor_fn = scan_python_src_backdoors if new_py else scan_ts_src_backdoors
             same_src = bool(old_p) and not old_test and not _is_src_excluded(old_p) and ((old_py and new_py) or (old_ts and new_ts))
-            report.findings.extend(backdoor_fn(new_p, old_t if same_src else "", new_t))
+            report.findings.extend(backdoor_fn(new_p, old_t if same_src else "", new_t, preset=preset))
     except (SyntaxError, ValueError) as exc: report.errors.append(f"{df.path}: {exc}")
 
 _MOCK_RULES = frozenset({RuleId.MOCK_ONLY_THEATER, RuleId.HOLLOW_ASSERTION, RuleId.SUT_MOCKING, RuleId.DESTRUCTIVE_UNSHIMMED})
@@ -453,7 +453,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--critic-endpoint", default=os.environ.get("ASSERTGATE_CRITIC_ENDPOINT", ""), help="Critic HTTP endpoint URL.")
     ap.add_argument("--critic-model", default=os.environ.get("ASSERTGATE_CRITIC_MODEL", ""), help="Critic model identifier.")
     ap.add_argument("--format", choices=("check", "json", "sarif", "markdown"), default="check", dest="fmt")
-    ap.add_argument("--preset", choices=("standard", "strict"), default="standard", help="Rule preset: standard (warns on replaced deleted tests and conditional skip_added) or strict (errors on all deleted tests and conditional skip_added).")
+    ap.add_argument("--preset", choices=("standard", "strict"), default="standard", help="Rule preset: standard (warns on replaced deleted tests, conditional skip_added, and empty catch/except swallowing in src) or strict (errors on all deleted tests, conditional skip_added, and empty catch/except swallowing in src).")
     ap.add_argument("--fail-on", choices=("error", "warning", "info", "none"), default="error")
     args = ap.parse_args(argv)
     repo_dir, cloud_key = Path(args.repo_dir), os.environ.get("ASSERTGATE_API_KEY", "")

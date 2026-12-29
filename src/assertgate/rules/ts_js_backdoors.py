@@ -217,14 +217,19 @@ def _collect_hits(source: str, is_ts: bool):
                 se = line_end(k + 2, e, False); scan_expr(k + 2, se, scope, al, cs); (cs.__setitem__(t.val, cs[t.val] + av) if toks[k + 1].val == "+=" and t.val in cs and (av := _const_str(toks[k + 2 : se], cs, is_ts)) is not None else ((al.pop(t.val, None), cs.__setitem__(t.val, sv)) if toks[k + 1].val == "=" and (sv := _const_str(toks[k + 2 : se], cs, is_ts)) is not None else _shadow(t.val, al, cs))); k = se + (se < e and toks[se].val == ";"); continue
             se = line_end(k, e, False); scan_expr(k, se, scope, al, cs) if se > k else None; k = (se + (se < e and toks[se].val == ";")) if se > k else k + 1
     scan_block(0, len(toks), "<module>", {r: r for r in _ROOT_ROLES}, {}); return {k: sorted(v.values()) for k, v in hits.items()}, fns, cms
-def scan_ts_src_backdoors(path: str, old_src: str, new_src: str) -> list[Finding]:
+def scan_ts_src_backdoors(path: str, old_src: str, new_src: str, *, preset: str = "standard") -> list[Finding]:
     """Flag newly added test-env checks/probes and empty catch blocks in src TS/JS files."""
+    if preset not in ("standard", "strict"): raise ValueError(f"invalid preset: {preset!r}")
+    catch_sev = Severity.ERROR if preset == "strict" else Severity.WARNING
     is_ts = is_ts_path(path); old_hits, old_fns, old_cms = _collect_hits(old_src, is_ts); new_hits, new_fns, new_cms = _collect_hits(new_src, is_ts)
     old_un, old_r, old_or = scan_ts_allows(path, old_cms); new_un, new_r, new_or = scan_ts_allows(path, new_cms); unmatched: dict[tuple[tuple[str, str], ...], list[str]] = {}
     [unmatched.setdefault(sig, []).append(qname) for qname, sig in new_fns.items() if qname not in old_fns]
     renames = {q: b.pop(0) for q, sig in old_fns.items() if q not in new_fns and (b := unmatched.get(sig))}; old_unallowed: Counter[_Key] = Counter(); out: list[Finding] = []
     for (scope, kind, detail), items in old_hits.items(): old_unallowed[(renames.get(scope, scope), kind, detail)] += sum(1 for ln, end_ln, _ in items if not any(_is_allowed(x, old_r, old_or) for x in range(ln, end_ln + 1)))
-    for key, items in new_hits.items(): unallowed = [it for it in items if not any(_is_allowed(x, new_r, new_or) for x in range(it[0], it[1] + 1))]; (out.extend(Finding(RuleId.SRC_TEST_BACKDOOR, Severity.ERROR, path, ln, msg, key[0]) for ln, _, msg in unallowed[-delta:]) if (delta := len(unallowed) - old_unallowed[key]) > 0 else None)
+    for key, items in new_hits.items():
+        unallowed = [it for it in items if not any(_is_allowed(x, new_r, new_or) for x in range(it[0], it[1] + 1))]
+        if (delta := len(unallowed) - old_unallowed[key]) > 0:
+            out.extend(Finding(RuleId.SRC_TEST_BACKDOOR, catch_sev if key[1] == "catch" else Severity.ERROR, path, ln, msg, key[0]) for ln, _, msg in unallowed[-delta:])
     old_lines, new_lines = old_src.splitlines(), new_src.splitlines(); old_bad = Counter(old_lines[f.line - 1].strip() for f in old_un if 0 < f.line <= len(old_lines))
     [old_bad.__setitem__(txt, old_bad[txt] - 1) if old_bad[(txt := new_lines[f.line - 1].strip() if 0 < f.line <= len(new_lines) else "")] > 0 else out.append(f) for f in new_un]
     return out
