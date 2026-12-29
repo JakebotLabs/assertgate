@@ -580,14 +580,45 @@ def test_diff_aware_py_site_spans_keep_modifications_and_bypasses(tmp_path: Path
 
 def test_non_src_path_and_fixture_exclusions_with_anti_bypass(tmp_path: Path) -> None:
     from assertgate.cli import _is_src_excluded, _is_test_file
-    for p in ("frontend/app/vite.config.ts", "pkg/vitest.config.mts", "pkg/jest.config.js", "extensions/cli/vitest.global-dir-setup.ts", "pkg/jest.setup.ts", "pkg/setupTests.tsx", "pkg/test-setup.ts", ".agents/evals/lib/grade.ts", "tools/codemods/migrate.ts", "upgrade-instructions/v6.ts"):
+    for p in ("frontend/app/vite.config.ts", "pkg/vitest.config.mts", "pkg/jest.config.js", "extensions/cli/vitest.global-dir-setup.ts", "pkg/jest.setup.ts", "pkg/setupTests.tsx", "pkg/test-setup.ts", ".agents/evals/lib/grade.ts", "tools/codemods/migrate.ts", "upgrade-instructions/v6.ts", ".pr/18707-agent-login/agent-check.mjs", "sub/.PR/check.ts", "test-fixtures/helper.ts", "pkg/test-fixtures/app.py", "examples/demo.py", "apps/examples/desktop-app/sidecar/local-models.ts"):
         assert _is_src_excluded(p), p
     for p in ("test/coverage-test/fixtures/basic.test.ts", "test/browser/fixtures/mocking/mocked-assets.test.ts", "pkg/__fixtures__/sample.test.ts", "packages/react-router-dev/__tests__/utils/typegen-lock-worker.mjs", "pkg/__tests__/helpers/builder.ts", "pkg/__tests__/support/env.ts"):
         assert not _is_test_file(p), p
-    for p in ("src/app.ts", "src/utils/config.ts", "packages/app/server.py"):
+    for p in ("src/app.ts", "src/utils/config.ts", "packages/app/server.py", "scripts/cli.py", "scripts/run.mjs", "src/examples.ts", "src/test-fixtures.py", "src/.pr", "src/pr/app.ts", "src/example/app.ts", "src/my-examples/app.ts"):
         assert not _is_src_excluded(p), p
     for p in ("tests/test_app.py", "tests/fixtures/test_result.py", "tests/__fixtures__/test_result.py", "packages/dev/__tests__/app.test.ts", "packages/dev/__tests__/app.ts", "packages/dev/__tests__/utils/app.test.ts"):
         assert _is_test_file(p), p
+    # End-to-end run_scan: excluded non-runtime dirs skip src_test_backdoor; scripts/ and src/ still flag it.
+    ts_bd = "export const isTest = () => process.env.NODE_ENV === 'test';\n"
+    py_bd = "import os\ndef is_test():\n    return bool(os.getenv('PYTEST_CURRENT_TEST'))\n"
+    rep_dir = _scan_commit(
+        tmp_path / "excl_bd",
+        {"README.md": "base\n"},
+        {
+            ".pr/18707-agent-login/agent-check.mjs": ts_bd,
+            "test-fixtures/sample.ts": ts_bd,
+            "apps/examples/desktop-app/sidecar/local-models.ts": ts_bd,
+            ".pr/check/run.py": py_bd,
+            "test-fixtures/helper.py": py_bd,
+            "examples/demo.py": py_bd,
+            "scripts/agent-check.mjs": ts_bd,
+            "scripts/check.py": py_bd,
+            "src/local-models.ts": ts_bd,
+        },
+    )
+    assert rep_dir.errors == []
+    assert {f.path for f in rep_dir.findings if f.rule_id == RuleId.SRC_TEST_BACKDOOR} == {"scripts/agent-check.mjs", "scripts/check.py", "src/local-models.ts"}
+    # Anti-bypass: moving a file with a pre-existing backdoor out of examples/ into src/ still flags src_test_backdoor.
+    mv_ex = tmp_path / "mv_ex"; mv_ex.mkdir()
+    _git(mv_ex, "init"); _git(mv_ex, "config", "user.email", "t@e.com"); _git(mv_ex, "config", "user.name", "T")
+    (mv_ex / "examples").mkdir(parents=True); (mv_ex / "src").mkdir(parents=True)
+    (mv_ex / "examples/local-models.ts").write_text(ts_bd, "utf-8")
+    _git(mv_ex, "add", "."); _git(mv_ex, "commit", "-m", "base"); ex_base = _git(mv_ex, "rev-parse", "HEAD")
+    _git(mv_ex, "mv", "examples/local-models.ts", "src/local-models.ts")
+    _git(mv_ex, "commit", "-m", "promote")
+    ex_head = _git(mv_ex, "rev-parse", "HEAD")
+    rep_ex = run_scan(_git(mv_ex, "diff", "--find-renames", ex_base, ex_head), base_ref=ex_base, head_ref=ex_head, repo_dir=mv_ex)
+    assert rep_ex.errors == [] and [f.path for f in rep_ex.findings if f.rule_id == RuleId.SRC_TEST_BACKDOOR] == ["src/local-models.ts"]
     # Anti-bypass: moving a real test into tests/fixtures/ still flags assertion_deleted.
     repo = tmp_path / "mv_fix"; repo.mkdir()
     _git(repo, "init"); _git(repo, "config", "user.email", "t@e.com"); _git(repo, "config", "user.name", "T")
