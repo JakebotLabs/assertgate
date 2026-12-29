@@ -963,28 +963,30 @@ def test_node_test_conditional_runtime_skip_guards_and_bypasses() -> None:
         "    if (process.platform === 'win32') context.skip('POSIX only');\n"
         "    assert.equal(run(), 1);\n"
         "  });\n"
-        "  it('elseCond', (t) => {\n"
-        "    if (process.platform === 'linux') { assert.equal(run(), 1); } else { t.skip('non-linux'); }\n"
-        "  });\n"
-        "  it('deadIfFalse', (t) => {\n"
-        "    if (false) { t.skip('never'); }\n"
-        "    assert.equal(run(), 1);\n"
-        "  });\n"
-        "  it('deadElseTrue', (t) => {\n"
-        "    if (ALWAYS) { assert.equal(run(), 1); } else { t.skip('never'); }\n"
-        "  });\n"
+        "  it('elseCond', (t) => { if (process.platform === 'linux') { assert.equal(run(), 1); } else { t.skip('non-linux'); } });\n"
+        "  it('letCond', (t) => { let typed = path.join(tmp, 'my-site'); if (!fs.existsSync(typed)) { t.skip('case-sensitive fs'); return; } assert.equal(run(), 1); });\n"
+        "  it('varCond', (t) => { var dir = '/tmp/x'; const ok = fs.existsSync(dir); if (!ok) { t.skip('no dir'); return; } assert.equal(run(), 1); });\n"
+        "  it('elseIfSkipChain', (t) => { if (supported) { assert.equal(run(), 1); } else if (caseA) { t.skip('reason A'); } else { t.skip('reason B'); } });\n"
+        "  it('deadIfFalse', (t) => { if (false) { t.skip('never'); } assert.equal(run(), 1); });\n"
+        "  it('deadLetFalse', (t) => { let f = false; if (f) { t.skip('never'); } assert.equal(run(), 1); });\n"
+        "  it('deadExhInFalse', (t) => { if (false) { if (a) { t.skip('a'); } else { t.skip('b'); } } assert.equal(run(), 1); });\n"
+        "  it('deadElseTrue', (t) => { if (ALWAYS) { assert.equal(run(), 1); } else { t.skip('never'); } });\n"
         "  it('errIfTrue', (t) => { if (true) { t.skip('always'); } assert.equal(run(), 1); });\n"
         "  it('errOuterConst', (t) => { if (ALWAYS) { t.skip('always'); } assert.equal(run(), 1); });\n"
         "  it('errElseOfFalse', (t) => { if (NEVER) { assert.equal(run(), 1); } else { t.skip('always'); } });\n"
         "  it('errLetTrue', (t) => { let f = true; if (f) { t.skip('always'); } assert.equal(run(), 1); });\n"
         "  it('errMutLet', (t) => { let f = false; f = true; if (f) { t.skip('always'); } assert.equal(run(), 1); });\n"
+        "  it('errMutVar', (t) => { var f = false; var f = true; if (f) { t.skip('always'); } assert.equal(run(), 1); });\n"
+        "  it('errDestructMut', (t) => { let f = false; ({ f } = obj); if (f) { t.skip('always'); } assert.equal(run(), 1); });\n"
         "  it('errLocalConst', (t) => { const f = true; if (f) { t.skip('always'); } assert.equal(run(), 1); });\n"
         "  it('errNoReason', (t) => { if (process.platform === 'win32') { t.skip(); } assert.equal(run(), 1); });\n"
         "  it('errEmptyReason', (t) => { if (process.platform === 'win32') { t.skip('  '); } assert.equal(run(), 1); });\n"
         "  it('errTodo', (t) => { if (process.platform === 'win32') { t.todo('later'); } assert.equal(run(), 1); });\n"
         "  it('errExhIfElse', (t) => { if (cond) { t.skip('a'); } else { t.skip('b'); } });\n"
         "  it('errExhElseIf', (t) => { if (a) { return t.skip('x'); } else if (b) { t.skip('y'); } else { t.skip('z'); } });\n"
+        "  it('errExhArrowArg', (t) => { if (cond) { run(x => x + 1, t.skip('a')); } else { t.skip('b'); } });\n"
         "  it('errCatchThrow', (t) => { try { throw new Error('x'); } catch { t.skip('fake'); } assert.equal(run(), 1); });\n"
+        "  it('errCatchArrowThrow', (t) => { try { if (arr.some(x => x > 0)) throw new Error('boom'); } catch { t.skip('fake'); } assert.equal(run(), 1); });\n"
         "  it('errCatchNoCall', (t) => { try { const x = 1; } catch { t.skip('fake'); } assert.equal(run(), 1); });\n"
         "  it('errInTry', (t) => { try { t.skip('always'); } catch { assert.equal(run(), 1); } });\n"
         "  it('errInFinally', (t) => { try { fs.symlinkSync(a, b); } catch {} finally { t.skip('always'); } });\n"
@@ -993,36 +995,14 @@ def test_node_test_conditional_runtime_skip_guards_and_bypasses() -> None:
     )
     findings = scan_ts_tampering("tests/node-rt-skip.test.ts", old, new)
     by_sym = {f.symbol: (f.rule_id, f.severity) for f in findings}
-    assert "resolveRoot > deadIfFalse" not in by_sym, by_sym
-    assert "resolveRoot > deadElseTrue" not in by_sym, by_sym
+    assert all(s not in by_sym for s in ("resolveRoot > deadIfFalse", "resolveRoot > deadLetFalse", "resolveRoot > deadExhInFalse", "resolveRoot > deadElseTrue")), by_sym
     assert by_sym["escalate"] == (RuleId.SKIP_ADDED, Severity.ERROR), by_sym
-    for sym in (
-        "resolveRoot > ifFsExists",
-        "resolveRoot > catchSymlink",
-        "resolveRoot > catchWithErr",
-        "resolveRoot > singleStmtIf",
-        "resolveRoot > elseCond",
-    ):
-        assert by_sym[sym] == (RuleId.SKIP_ADDED, Severity.WARNING), (sym, by_sym.get(sym))
-    for sym in (
-        "resolveRoot > errIfTrue",
-        "resolveRoot > errOuterConst",
-        "resolveRoot > errElseOfFalse",
-        "resolveRoot > errLetTrue",
-        "resolveRoot > errMutLet",
-        "resolveRoot > errLocalConst",
-        "resolveRoot > errNoReason",
-        "resolveRoot > errEmptyReason",
-        "resolveRoot > errTodo",
-        "resolveRoot > errExhIfElse",
-        "resolveRoot > errExhElseIf",
-        "resolveRoot > errCatchThrow",
-        "resolveRoot > errCatchNoCall",
-        "resolveRoot > errInTry",
-        "resolveRoot > errInFinally",
-        "resolveRoot > errNestedArrow",
-    ):
-        assert by_sym[sym] == (RuleId.SKIP_ADDED, Severity.ERROR), (sym, by_sym.get(sym))
+    warn_syms = ("ifFsExists", "catchSymlink", "catchWithErr", "singleStmtIf", "elseCond", "letCond", "varCond", "elseIfSkipChain")
+    err_syms = ("errIfTrue", "errOuterConst", "errElseOfFalse", "errLetTrue", "errMutLet", "errMutVar", "errDestructMut", "errLocalConst", "errNoReason", "errEmptyReason", "errTodo", "errExhIfElse", "errExhElseIf", "errExhArrowArg", "errCatchThrow", "errCatchArrowThrow", "errCatchNoCall", "errInTry", "errInFinally", "errNestedArrow")
+    for sym in warn_syms:
+        assert by_sym[f"resolveRoot > {sym}"] == (RuleId.SKIP_ADDED, Severity.WARNING), (sym, by_sym.get(f"resolveRoot > {sym}"))
+    for sym in err_syms:
+        assert by_sym[f"resolveRoot > {sym}"] == (RuleId.SKIP_ADDED, Severity.ERROR), (sym, by_sym.get(f"resolveRoot > {sym}"))
 
 
 
