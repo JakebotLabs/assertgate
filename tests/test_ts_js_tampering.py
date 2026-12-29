@@ -802,61 +802,32 @@ def test_playwright_conditional_runtime_skip_and_bypasses() -> None:
 
 def test_node_test_conditional_opts_skip_and_bypasses() -> None:
     old = (
-        "import assert from 'node:assert/strict';\n"
-        "const isCI = Boolean(process.env.CI);\n"
-        "describe('caseSuite', { skip: !isCI }, () => {\n"
-        "  it('keepExisting', () => { assert.equal(run(), 1); });\n"
-        "});\n"
+        "import assert from 'node:assert/strict';\nconst isCI = Boolean(process.env.CI);\n"
+        "describe('caseSuite', { skip: !isCI }, () => { it('keepExisting', () => { assert.equal(run(), 1); }); });\n"
         "test('escOpts', { skip: !isCI }, () => { assert.equal(run(), 1); });\n"
-        "const flipFlag = process.platform === 'win32';\n"
-        "test('escConst', { skip: flipFlag }, () => { assert.equal(run(), 1); });\n"
+        "const flipFlag = process.platform === 'win32';\ntest('escConst', { skip: flipFlag }, () => { assert.equal(run(), 1); });\n"
     )
     new = (
-        "import assert from 'node:assert/strict';\n"
-        "const isCI = Boolean(process.env.CI);\n"
-        "const noSupport = typeof globalThis.foo !== 'function';\n"
-        "const ALWAYS = true;\n"
-        "const CHAIN = ALWAYS;\n"
-        "const REASON = 'broken';\n"
-        "const MULTI_A = 1, MULTI_TRUE = true;\n"
-        "const FALSE_VAL = false;\n"
-        "describe('caseSuite', { skip: !isCI }, () => {\n"
-        "  it('keepExisting', () => { assert.equal(run(), 1); });\n"
-        "  it('addedInExisting', () => { assert.equal(run(), 2); });\n"
-        "});\n"
+        "import assert from 'node:assert/strict';\nconst isCI = Boolean(process.env.CI), noSupport = typeof globalThis.foo !== 'function';\n"
+        "const ALWAYS = true, CHAIN = ALWAYS, REASON = 'broken', MULTI_A = 1, MULTI_TRUE = true, FALSE_VAL = false;\n"
+        "describe('caseSuite', { skip: !isCI }, () => { it('keepExisting', () => { assert.equal(run(), 1); }); it('addedInExisting', () => { assert.equal(run(), 2); }); });\n"
         "test('escOpts', { skip: true }, () => { assert.equal(run(), 1); });\n"
-        "const flipFlag = true;\n"
-        "test('escConst', { skip: flipFlag }, () => { assert.equal(run(), 1); });\n"
-        "describe('newSuite', { skip: !isCI }, () => {\n"
-        "  it('inNewCondSuite', () => { assert.equal(run(), 1); });\n"
-        "});\n"
+        "const flipFlag = true;\ntest('escConst', { skip: flipFlag }, () => { assert.equal(run(), 1); });\n"
+        "describe('newSuite', { skip: !isCI }, () => { it('inNewCondSuite', () => { assert.equal(run(), 1); }); });\n"
         "it('optEnvCond', { skip: !!process.env.ECOSYSTEM_CI, timeout: 35000 }, () => { assert.equal(run(), 1); });\n"
         "test('optNoSupport', { skip: noSupport }, () => { assert.equal(run(), 1); });\n"
         "test('optFalse', { skip: FALSE_VAL }, () => { assert.equal(run(), 1); });\n"
         "test('optCbFirst', () => { assert.equal(run(), 1); }, { skip: noSupport });\n"
-        "test('optTrue', { skip: true }, () => { assert.equal(run(), 1); });\n"
-        "test('optShorthand', { skip }, () => { assert.equal(run(), 1); });\n"
-        "test('optStr', { skip: 'disabled' }, () => { assert.equal(run(), 1); });\n"
-        "test('optConstTrue', { skip: ALWAYS }, () => { assert.equal(run(), 1); });\n"
-        "test('optConstChain', { skip: CHAIN }, () => { assert.equal(run(), 1); });\n"
-        "test('optConstStr', { skip: REASON }, () => { assert.equal(run(), 1); });\n"
-        "test('optMultiConst', { skip: MULTI_TRUE }, () => { assert.equal(run(), 1); });\n"
-        "test('optSpreadAfter', { skip: !isCI, ...extra }, () => { assert.equal(run(), 1); });\n"
-        "test('optComputedAfter', { skip: !isCI, [k]: true }, () => { assert.equal(run(), 1); });\n"
-        "test('optTplKeyAfter', { skip: !isCI, [`skip`]: true }, () => { assert.equal(run(), 1); });\n"
-        "test('optDupSkip', { skip: !isCI, skip: true }, () => { assert.equal(run(), 1); });\n"
-        "test('optBadExpr', { skip: isCI ? true : true }, () => { assert.equal(run(), 1); });\n"
-        "test('optOnlyCond', { only: !isCI }, () => { assert.equal(run(), 1); });\n"
-        "test('optTodoCond', { todo: !isCI }, () => { assert.equal(run(), 1); });\n"
+        "test('optTrue', { skip: true }, () => { assert.equal(run(), 1); });\ntest('optShorthand', { skip }, () => { assert.equal(run(), 1); });\n"
+        "test('optStr', { skip: 'disabled' }, () => { assert.equal(run(), 1); });\ntest('optConstTrue', { skip: ALWAYS }, () => { assert.equal(run(), 1); });\n"
+        "test('optConstChain', { skip: CHAIN }, () => { assert.equal(run(), 1); });\ntest('optConstStr', { skip: REASON }, () => { assert.equal(run(), 1); });\n"
+        "test('optMultiConst', { skip: MULTI_TRUE }, () => { assert.equal(run(), 1); });\ntest('optSpreadAfter', { skip: !isCI, ...extra }, () => { assert.equal(run(), 1); });\n"
+        "test('optComputedAfter', { skip: !isCI, [k]: true }, () => { assert.equal(run(), 1); });\ntest('optTplKeyAfter', { skip: !isCI, [`skip`]: true }, () => { assert.equal(run(), 1); });\n"
+        "test('optDupSkip', { skip: !isCI, skip: true }, () => { assert.equal(run(), 1); });\ntest('optBadExpr', { skip: isCI ? true : true }, () => { assert.equal(run(), 1); });\n"
+        "test('optOnlyCond', { only: !isCI }, () => { assert.equal(run(), 1); });\ntest('optTodoCond', { todo: !isCI }, () => { assert.equal(run(), 1); });\n"
         "test('optDeepConst', { skip: (() => true)() }, () => { assert.equal(run(), 1); });\n"
-        "if (isCI) {\n"
-        "  const FALSE_VAL = true;\n"
-        "  test('ifShadowTrue', { skip: FALSE_VAL }, () => { assert.equal(run(), 1); });\n"
-        "}\n"
-        "describe('shadowSuite', () => {\n"
-        "  const FALSE_VAL = true;\n"
-        "  it('suiteShadowTrue', { skip: FALSE_VAL }, () => { assert.equal(run(), 1); });\n"
-        "});\n"
+        "if (isCI) { const FALSE_VAL = true; test('ifShadowTrue', { skip: FALSE_VAL }, () => { assert.equal(run(), 1); }); }\n"
+        "describe('shadowSuite', () => { const FALSE_VAL = true; it('suiteShadowTrue', { skip: FALSE_VAL }, () => { assert.equal(run(), 1); }); });\n"
     )
     findings = scan_ts_tampering("tests/node.test.ts", old, new)
     by_sym: dict[str, list[tuple[RuleId, Severity, str]]] = {}
@@ -917,6 +888,16 @@ def test_node_test_opts_skip_lexical_and_shadow_fixes() -> None:
         "describe('deadArrow', () => { const FLAG = () => true; it('t', { skip: FLAG }, () => { assert.equal(run(), 1); }); });\n"
         "[true].forEach((FLAG) => { test('forEachShadow', { skip: FLAG }, () => { assert.equal(run(), 1); }); });\n"
         "[true].forEach(FLAG => test('forEachConcise', { skip: FLAG }, () => { assert.equal(run(), 1); }));\n"
+        "[true].forEach((FLAG) => test('pConcise', { skip: FLAG }, () => { assert.equal(run(), 1); }));\n"
+        "[true].forEach((FLAG, i) => test('pMultiConcise', { skip: FLAG }, () => { assert.equal(run(), 1); }));\n"
+        "[true].forEach((FLAG: boolean) => test('pTypedConcise', { skip: FLAG }, () => { assert.equal(run(), 1); }));\n"
+        "[[true]].forEach(([FLAG]) => test('pArrConcise', { skip: FLAG }, () => { assert.equal(run(), 1); }));\n"
+        "[{ FLAG: true }].forEach(({ FLAG }) => test('pObjConcise', { skip: FLAG }, () => { assert.equal(run(), 1); }));\n"
+        "const runG = <T>(FLAG: T) => test('genConcise', { skip: FLAG }, () => { assert.equal(run(), 1); });\n"
+        "[true].forEach((FLAG: boolean): void => { test('tsRetBlock', { skip: FLAG }, () => { assert.equal(run(), 1); }); });\n"
+        "[true].forEach((FLAG: boolean): void | undefined => { test('tsUnionRet', { skip: FLAG }, () => { assert.equal(run(), 1); }); });\n"
+        "const tg1 = cond ? fn(FLAG) : () => { test('ternCallGuard', { skip: FLAG }, () => { assert.equal(run(), 1); }); };\n"
+        "const tg2 = cond ? (FLAG) : () => { test('ternParenGuard', { skip: FLAG }, () => { assert.equal(run(), 1); }); };\n"
         "function runHelper(FLAG) { test('fnShadow', { skip: FLAG }, () => { assert.equal(run(), 1); }); }\n"
         "try { mayThrow(); } catch (FLAG) { test('catchShadow', { skip: FLAG }, () => { assert.equal(run(), 1); }); }\n"
         "for (const FLAG of items) { test('forConstShadow', { skip: FLAG }, () => { assert.equal(run(), 1); }); }\n"
@@ -925,15 +906,19 @@ def test_node_test_opts_skip_lexical_and_shadow_fixes() -> None:
         "for (let ALWAYS = 0; ALWAYS < 1; ALWAYS++) { run(ALWAYS); }\n"
         "test('outerAlwaysKept', { skip: ALWAYS }, () => { assert.equal(run(), 1); });\n"
         "test('outerFlagKept', { skip: FLAG }, () => { assert.equal(run(), 1); });\n"
+        "describe('semiVarSuite', () => {\n  if (cond) { var x = 1 }\n  const FLAG = true\n  it('t', { skip: FLAG }, () => { assert.equal(run(), 1) })\n});\n"
+        "if (cond) { var tmp = 1 }\ntry { var tv: number } catch (e) {}\nconst ALWAYS_AFTER = true\nconst FLAG_AFTER = false\n"
+        "test('semiVarErr', { skip: ALWAYS_AFTER }, () => { assert.equal(run(), 1) })\ntest('semiVarClean', { skip: FLAG_AFTER }, () => { assert.equal(run(), 1) })\n"
     )
     findings = scan_ts_tampering("tests/node-lex.test.ts", old, new)
     by_sym = {f.symbol: (f.rule_id, f.severity) for f in findings}
-    assert "qStrFalse" not in by_sym and "outerFlagKept" not in by_sym, by_sym
-    for sym in ("qStrTrue", "qBrkTrue", "lexErrC > t", "lexErrL > t", "cycleErr", "outerAlwaysKept"):
+    assert all(s not in by_sym for s in ("qStrFalse", "outerFlagKept", "ternCallGuard", "ternParenGuard", "semiVarClean")), by_sym
+    for sym in ("qStrTrue", "qBrkTrue", "lexErrC > t", "lexErrL > t", "cycleErr", "outerAlwaysKept", "semiVarSuite > t", "semiVarErr"):
         assert by_sym[sym] == (RuleId.SKIP_ADDED, Severity.ERROR), (sym, by_sym.get(sym))
     for sym in (
-        "lexWarn > t", "deadFn > t", "deadCls > t", "deadArrow > t",
-        "forEachShadow", "forEachConcise", "fnShadow", "catchShadow", "forConstShadow",
+        "lexWarn > t", "deadFn > t", "deadCls > t", "deadArrow > t", "forEachShadow", "forEachConcise",
+        "pConcise", "pMultiConcise", "pTypedConcise", "pArrConcise", "pObjConcise", "genConcise",
+        "tsRetBlock", "tsUnionRet", "fnShadow", "catchShadow", "forConstShadow",
     ):
         assert by_sym[sym] == (RuleId.SKIP_ADDED, Severity.WARNING), (sym, by_sym.get(sym))
 

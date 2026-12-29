@@ -177,7 +177,7 @@ def _skip_type(toks: list[Tok], pos: int, be: int, m: dict[int, int], is_ts: boo
     return q
 def _stmt_rhs_end(toks: list[Tok], start: int, be: int, m: dict[int, int], is_ts: bool) -> int:
     r = start
-    while r < be and toks[r].val not in (";", ",", ")") and not (r > start and toks[r].line > toks[r - 1].line and toks[r - 1].val not in (",", "(", "[", "{", ".", "?.", "=>") and toks[r].val not in (".", "?.")): r = _step(toks, r, m, is_ts)
+    while r < be and toks[r].val not in (";", ",", ")", "}") and not (r > start and toks[r].line > toks[r - 1].line and toks[r - 1].val not in (",", "(", "[", "{", ".", "?.", "=>") and toks[r].val not in (".", "?.")): r = _step(toks, r, m, is_ts)
     return r
 def _pattern_ids(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool) -> list[tuple[str, bool]]:
     if s >= e: return []
@@ -753,6 +753,20 @@ def _cb_shadow_params(toks: list[Tok], i: int, e: int, cb: tuple[int, int, int, 
     if is_ts and j < e and toks[j].val == "<" and (g := skip_generic(toks, j)) > j: j = g
     if j < e and toks[j].val == "(" and j in m and m[j] < e: return frozenset(toks[k].val for k in _param_bind_idxs(toks, j, m[j], m, is_ts))
     return frozenset(cb[3])
+_ARROW_PREV_KW = frozenset({"return", "yield", "await", "export", "default", "throw", "void", "typeof", "delete", "case", "in", "of", "instanceof", "else"})
+def _is_arrow_start(toks: list[Tok], idx: int, s: int, e: int, m: dict[int, int], is_ts: bool) -> bool:
+    t0 = toks[idx]
+    if t0.kind == "id": return _is_bare(toks, idx)
+    if (t0.val != "(" and not (is_ts and t0.val == "<")) or (idx > s and ((pv := toks[idx - 1]).val in (")", "]", "}", ".", "?.", "++", "--", ">", ">>", ">>>") or pv.kind in ("num", "str", "tpl", "regex") or (pv.kind == "id" and pv.val not in _ARROW_PREV_KW))): return False
+    g = idx if t0.val == "(" else skip_generic(toks, idx)
+    if (t0.val == "<" and g <= idx) or g >= e or toks[g].val != "(" or g not in m or m[g] + 1 >= e: return False
+    if toks[(k := m[g] + 1)].val == "=>": return True
+    if not is_ts or toks[k].val != ":" or (idx > s and toks[idx - 1].val == "?"): return False
+    k += 1
+    while k < e and toks[k].val not in (";", ",", "=", ")", "]", "}"):
+        if toks[k].val == "=>": return True
+        k = _step(toks, k, m, is_ts)
+    return False
 def _concise_end(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool) -> int:
     p = s
     while p < e and toks[p].val not in (";", ",", ")", "]", "}"): p = _step(toks, p, m, is_ts)
@@ -780,7 +794,7 @@ def _skip_const_scope(toks: list[Tok], s: int, e: int, m: dict[int, int], rm: di
                 for nm, _ in _pattern_ids(toks, k, p_end, m, is_ts):
                     decls.add(nm); c_cnt[nm] += 1 if t.val == "const" and depth == 0 else 2
                     if depth == 0 and t.val in ("const", "let") and nm not in uninit_lex: uninit_lex[nm] = k
-                q = _skip_type(toks, p_end, e, m, is_ts, ("=", ";", ","))
+                q = _skip_type(toks, p_end, e, m, is_ts, ("=", ";", ",", "}"))
                 last_re = re_ = _stmt_rhs_end(toks, q + 1, e, m, is_ts) if q + 1 < e and toks[q].val == "=" else q
                 if t.val == "const" and depth == 0 and not is_pat and q + 1 < e and toks[q].val == "=" and (rhs := toks[q + 1 : re_]) and _extract_cb(toks, q + 1, re_, m, is_ts, True) is None and not any(x.val in _ASSERT_IDS for x in rhs if x.kind == "id"):
                     c_cands.append((k, toks[k].val, rhs))
@@ -826,7 +840,7 @@ def _collect_tests(toks: list[Tok], m: dict[int, int], is_ts: bool, reasoned: se
                         if (b0 := m[fp0] + 1) < e:
                             if toks[b0].val == "{" and b0 in m and m[b0] < e: _walk(b0 + 1, m[b0], prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, f_sh, for_ctx); idx = m[b0] + 1; continue
                             ne = _skip_stmt_body(toks, b0, e, m, is_ts); _walk(b0, ne, prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, f_sh, for_ctx); idx = ne; continue
-                    if bare0 and (cb := _extract_cb(toks, idx, e, m, is_ts, True)) is not None:
+                    if _is_arrow_start(toks, idx, s, e, m, is_ts) and (cb := _extract_cb(toks, idx, e, m, is_ts, True)) is not None:
                         c_sh = _cb_shadow_params(toks, idx, e, cb, m, is_ts)
                         if cb[0] > 0 and toks[cb[0] - 1].val == "=>": ce = _concise_end(toks, cb[0], cb[1], m, is_ts); _walk(cb[0], ce, prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, c_sh, for_ctx); idx = ce; continue
                         _walk(cb[0], cb[1], prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, c_sh, for_ctx); idx = cb[2]; continue
