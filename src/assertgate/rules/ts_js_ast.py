@@ -2,7 +2,7 @@
 from __future__ import annotations
 import posixpath
 from assertgate.models import Finding, RuleId, Severity
-from assertgate.rules.ts_js_lexer import Tok, _SRC_EXT_RE, is_ts_path, match_delims, norm_mod_stem, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str
+from assertgate.rules.ts_js_lexer import Comment, Tok, _SRC_EXT_RE, is_ts_path, match_delims, norm_mod_stem, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str
 _TEST_ROOTS, _SUITE_ROOTS, _TEST_MODS = frozenset({"it", "test"}), frozenset({"describe", "suite"}), frozenset({"only", "skip", "concurrent", "sequential", "fails", "each", "for", "runIf", "skipIf", "todo"})
 _SUITE_MODS, _CALL_MODS = _TEST_MODS | {"parallel", "serial"}, frozenset({"each", "for", "runIf", "skipIf"})
 _MOCK_MATCHERS = frozenset({"toHaveBeenCalled", "toHaveBeenCalledTimes", "toHaveBeenCalledWith", "toHaveBeenCalledOnce", "toHaveBeenCalledExactlyOnceWith", "toHaveBeenCalledLastWith", "toHaveBeenNthCalledWith", "toHaveBeenCalledBefore", "toHaveBeenCalledAfter", "toHaveReturned", "toHaveReturnedTimes", "toHaveReturnedWith", "toHaveLastReturnedWith", "toHaveNthReturnedWith", "toBeCalled", "toBeCalledTimes", "toBeCalledWith", "lastCalledWith", "nthCalledWith"})
@@ -395,8 +395,10 @@ def _analyze_body(toks: list[Tok], start: int, end: int, m: dict[int, int], is_t
             if t.kind == "id" and t.val == "sinon" and _is_bare(toks, i) and i + 4 < e and toks[i + 1].val == "." and toks[i + 2].val == "assert" and toks[i + 3].val == "." and toks[i + 4].val in _SINON_CALLS: mock_n += 1; i += 5; continue
             i += 1
     return mock_n, real_n, hollow
-def _test_line_spans(path: str, source: str) -> dict[str, list[tuple[int, int]]]:
-    toks, _ = tokenize_ts(source); m, is_ts = match_delims(toks), is_ts_path(path); spans: dict[str, list[tuple[int, int]]] = {}
+def _test_line_spans(path: str, source: str, *, _parsed: tuple[list[Tok], list[Comment], dict[int, int]] | None = None) -> dict[str, list[tuple[int, int]]]:
+    if _parsed is None: toks, _ = tokenize_ts(source); m = match_delims(toks)
+    else: toks, _, m = _parsed
+    is_ts = is_ts_path(path); spans: dict[str, list[tuple[int, int]]] = {}
     def _walk(s: int, e: int, prefix: tuple[str, ...]) -> None:
         idx = s
         while idx < e:
@@ -405,8 +407,10 @@ def _test_line_spans(path: str, source: str) -> dict[str, list[tuple[int, int]]]
             if kind == "suite": _walk(bs, be, (*prefix, name))
             else: spans.setdefault(" > ".join((*prefix, name)), []).append((hdr_ln, end_ln))
     _walk(0, len(toks), ()); return spans
-def _ts_mock_context(path: str, source: str) -> tuple[set[int], dict[int, list[tuple[int, int]]]]:
-    toks, _ = tokenize_ts(source); m, is_ts = match_delims(toks), is_ts_path(path)
+def _ts_mock_context(path: str, source: str, *, _parsed: tuple[list[Tok], list[Comment], dict[int, int]] | None = None) -> tuple[set[int], dict[int, list[tuple[int, int]]]]:
+    if _parsed is None: toks, _ = tokenize_ts(source); m = match_delims(toks)
+    else: toks, _, m = _parsed
+    is_ts = is_ts_path(path)
     _, _, det_spans, mock_spans = _collect_imports_and_mocks(toks, m, is_ts, posixpath.dirname(path.replace("\\", "/")))
     return {ln for s, e in det_spans for ln in range(s, e + 1)}, mock_spans
 def _skip_fn_type(toks: list[Tok], q: int, e: int, m: dict[int, int], is_ts: bool) -> int:
@@ -609,9 +613,11 @@ def _eval_helper_asserts(toks: list[Tok], s: int, e: int, m: dict[int, int], is_
         if is_ret: break
         se = _stmt_end(toks, i, e, m, is_ts); i = e if _has_early_exit(toks, i, se, m, is_ts) else max(i + 1, se + (se < e and toks[se].val == ";"))
     seen_s: set[int] = set(); [(_add_h(sl[1], False, sl[3]) if sl[0] == "h" else None) for sl in pend.values() if not sl[2] and id(sl) not in seen_s and seen_s.add(id(sl)) is None]; return (real_n, mock_n, throws_n, taut_n)
-def scan_ts_theater(path: str, source: str) -> list[Finding]:
+def scan_ts_theater(path: str, source: str, *, _parsed: tuple[list[Tok], list[Comment], dict[int, int]] | None = None) -> list[Finding]:
     """Flag mock-only theater, hollow assertions, SUT mocks, and unreasoned allows in TS/JS tests."""
-    toks, comments = tokenize_ts(source); m, is_ts, sut_stem = match_delims(toks), is_ts_path(path), norm_mod_stem(path)
+    if _parsed is None: toks, comments = tokenize_ts(source); m = match_delims(toks)
+    else: toks, comments, m = _parsed
+    is_ts, sut_stem = is_ts_path(path), norm_mod_stem(path)
     findings, reasoned, only_reasoned = scan_ts_allows(path, comments); local_imports, mocked, _, _ = _collect_imports_and_mocks(toks, m, is_ts, posixpath.dirname(path.replace("\\", "/")))
     mocked_local, emitted_sut = {key for _, spec, key, _ in mocked if spec.startswith(_LOCAL_PREF) and key}, set()
     for ln, spec, key, stem in mocked:

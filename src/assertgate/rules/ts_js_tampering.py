@@ -4,7 +4,7 @@ from collections import Counter
 import math, re
 from assertgate.models import Finding, RuleId, Severity
 from assertgate.rules.ts_js_ast import _ASSERT_EQ, _ASSERT_IDS, _CALL_MODS, _DECL_PREV, _EQ_MATCHERS, _H_TYPE, _MOCK_MATCHERS, _SINON_CALLS, _SUITE_MODS, _SUITE_ROOTS, _TEST_MODS, _TEST_ROOTS, _arg_bounds, _assert_globals_mutated, _collect_outer_helpers, _eval_helper_asserts, _extract_cb, _file_mutated_names, _is_allowed, _is_bare, _is_chained_expect, _is_hollow_eq, _is_hollow_expect, _is_mock_expr, _is_truthy, _lit_val, _non_suite_end, _parse_num, _skip_tpl, _step, _supertest_roots, _unwrap
-from assertgate.rules.ts_js_lexer import Tok, is_ts_path, match_delims, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str
+from assertgate.rules.ts_js_lexer import Comment, Tok, is_ts_path, match_delims, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str
 _SKIP_TEST_A, _SKIP_SUITE_A, _SKIP_MODS, _OPT_KEYS = frozenset({"xit", "xtest", "fit", "ftest"}), frozenset({"xdescribe", "xsuite", "fdescribe", "fsuite"}), frozenset({"skip", "only", "fixme", "todo"}), frozenset({"skip", "only", "todo"})
 _STRONG_M = frozenset({"toBe", "toEqual", "toStrictEqual", "toMatchObject", "toHaveLength", "toHaveProperty", "toHaveText", "toHaveValue", "toBeNull", "toBeUndefined", "toBeNaN", "toBeEmpty", "toMatchSnapshot", "toMatchInlineSnapshot"})
 _NULL_M, _THROWS_M = {"toBeNull": "L:null:None", "toBeUndefined": "L:undef:None"}, frozenset({"toThrow", "toThrowError", "toThrowErrorMatchingSnapshot", "toThrowErrorMatchingInlineSnapshot"})
@@ -710,9 +710,17 @@ def _exit_hits(toks: list[Tok], m: dict[int, int], is_ts: bool, spans: list[tupl
             k += 1
         return al
     _scan(0, len(toks), (), base); return hits
-def _scan_ts_tampering_moves(path: str, old_src: str, new_src: str) -> tuple[list[Finding], list[tuple], list[tuple]]:
+def _scan_ts_tampering_moves(
+    path: str, old_src: str, new_src: str, *,
+    _old_parsed: tuple[list[Tok], list[Comment], dict[int, int]] | None = None,
+    _new_parsed: tuple[list[Tok], list[Comment], dict[int, int]] | None = None,
+) -> tuple[list[Finding], list[tuple], list[tuple]]:
     """Scan TS/JS test tampering and return (findings, deleted_moves, added_moves)."""
-    otoks, ocms = tokenize_ts(old_src); ntoks, ncms = tokenize_ts(new_src); om, nm, is_ts = match_delims(otoks), match_delims(ntoks), is_ts_path(path)
+    if _old_parsed is None: otoks, ocms = tokenize_ts(old_src); om = match_delims(otoks)
+    else: otoks, ocms, om = _old_parsed
+    if _new_parsed is None: ntoks, ncms = tokenize_ts(new_src); nm = match_delims(ntoks)
+    else: ntoks, ncms, nm = _new_parsed
+    is_ts = is_ts_path(path)
     old_un, old_r, old_or = scan_ts_allows(path, ocms); new_un, new_r, new_or = scan_ts_allows(path, ncms)
     (old_t, old_cs, old_meta, old_th), (new_t, _, new_meta, new_th) = _collect_tests(otoks, om, is_ts, old_r, old_or), _collect_tests(ntoks, nm, is_ts, new_r, new_or)
     old_st, new_st = _supertest_roots(otoks, om, is_ts), _supertest_roots(ntoks, nm, is_ts)

@@ -2,7 +2,7 @@
 from __future__ import annotations
 import argparse, hashlib, json, os, posixpath, re, subprocess, sys, tomllib
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from assertgate import __version__
 from assertgate.cloud_client import CloudClientError, build_receipt_payload, fetch_holdout_policy, post_signed_receipt
@@ -18,7 +18,7 @@ from assertgate.rules import (
 from assertgate.rules.python_ast import _scan_python_theater_with_sites as _py_theater_sites, _test_line_spans as _py_test_spans
 from assertgate.rules.python_tampering import _scan_python_tampering_moves
 from assertgate.rules.ts_js_ast import _test_line_spans as _ts_test_spans, _ts_mock_context as _ts_mock_ctx
-from assertgate.rules.ts_js_lexer import _SRC_EXT_RE, _TEST_EXT_RE
+from assertgate.rules.ts_js_lexer import _SRC_EXT_RE, _TEST_EXT_RE, match_delims, tokenize_ts
 from assertgate.rules.ts_js_tampering import _scan_ts_tampering_moves
 
 MAX_FILE_BYTES = 2_000_000
@@ -175,16 +175,19 @@ def _mapped_span(eq_map: dict[int, int], nsp: tuple[int, int] | None) -> tuple[i
 def _filter_preexisting_theater(
     df: DiffFile, old_p: str, old_t: str, new_p: str, new_t: str, is_py: bool, same_lang: bool, new_findings: list[Finding],
     new_sites: Mapping[int, tuple[int, int]] | None = None,
+    ts_parsed: Callable[[str], tuple[list, list, dict[int, int]]] | None = None,
 ) -> list[Finding]:
     kept = [f for f in new_findings if is_py or f.rule_id != RuleId.UNREASONED_ALLOW]
     if not same_lang or not old_t or not kept: return kept
     if (eq_map := _equal_line_map(df, old_t, new_t)) is None: return kept
     try:
-        old_th, old_sites = _py_theater_sites(old_p, old_t) if is_py else (scan_ts_theater(old_p, old_t), {})
-        old_spans = _py_test_spans(old_t, old_p) if is_py else _ts_test_spans(old_p, old_t)
-        new_spans = _py_test_spans(new_t, new_p) if is_py else _ts_test_spans(new_p, new_t)
+        old_pr = None if (is_py or ts_parsed is None) else ts_parsed(old_t)
+        new_pr = None if (is_py or ts_parsed is None) else ts_parsed(new_t)
+        old_th, old_sites = _py_theater_sites(old_p, old_t) if is_py else (scan_ts_theater(old_p, old_t, _parsed=old_pr), {})
+        old_spans = _py_test_spans(old_t, old_p) if is_py else _ts_test_spans(old_p, old_t, _parsed=old_pr)
+        new_spans = _py_test_spans(new_t, new_p) if is_py else _ts_test_spans(new_p, new_t, _parsed=new_pr)
         if is_py: old_det_lines, old_mock_spans, new_det_lines, new_mock_spans = set(), {}, set(), {}
-        else: old_det_lines, old_mock_spans = _ts_mock_ctx(old_p, old_t); new_det_lines, new_mock_spans = _ts_mock_ctx(new_p, new_t)
+        else: old_det_lines, old_mock_spans = _ts_mock_ctx(old_p, old_t, _parsed=old_pr); new_det_lines, new_mock_spans = _ts_mock_ctx(new_p, new_t, _parsed=new_pr)
     except (SyntaxError, ValueError):
         return kept
     all_mocks_unchanged = (not is_py) and all(eq_map.get(ln) is not None for ln in new_det_lines) and {eq_map[ln] for ln in new_det_lines} == old_det_lines
@@ -302,11 +305,24 @@ def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: S
             report.findings.extend(found)
             if moves is not None: (moves[0].extend(d_m), moves[1].extend(a_m)) if old_py else (moves[2].extend(d_m), moves[3].extend(a_m))
         if df.status != "deleted" and new_test:
-            theater_fn, move_fn = (scan_python_theater, _scan_python_tampering_moves) if new_py else (scan_ts_theater, _scan_ts_tampering_moves)
             same_lang = old_test and ((old_py and new_py) or (old_ts and new_ts))
-            new_th, new_sites = _py_theater_sites(new_p, new_t) if (new_py and same_lang) else (theater_fn(new_p, new_t), None)
-            report.findings.extend(_filter_preexisting_theater(df, old_p, old_t, new_p, new_t, new_py, same_lang, new_th, new_sites))
-            found, d_m, a_m = _scan_python_tampering_moves(new_p, old_t if same_lang else "", new_t, autouse_ruled_out=autouse_ruled_out) if new_py else move_fn(new_p, old_t if same_lang else "", new_t)
+            if new_py:
+                new_th, new_sites = _py_theater_sites(new_p, new_t) if same_lang else (scan_python_theater(new_p, new_t), None)
+                report.findings.extend(_filter_preexisting_theater(df, old_p, old_t, new_p, new_t, True, same_lang, new_th, new_sites))
+                found, d_m, a_m = _scan_python_tampering_moves(new_p, old_t if same_lang else "", new_t, autouse_ruled_out=autouse_ruled_out)
+            else:
+                ts_cache: dict[str, tuple[list, list, dict[int, int]]] = {}
+                def _ts_parsed(src: str) -> tuple[list, list, dict[int, int]]:
+                    if (hit := ts_cache.get(src)) is None:
+                        toks, cms = tokenize_ts(src)
+                        hit = (toks, cms, match_delims(toks))
+                        ts_cache[src] = hit
+                    return hit
+                new_pr = _ts_parsed(new_t)
+                new_th = scan_ts_theater(new_p, new_t, _parsed=new_pr)
+                report.findings.extend(_filter_preexisting_theater(df, old_p, old_t, new_p, new_t, False, same_lang, new_th, None, _ts_parsed))
+                old_pr = _ts_parsed(old_t) if same_lang else None
+                found, d_m, a_m = _scan_ts_tampering_moves(new_p, old_t if same_lang else "", new_t, _old_parsed=old_pr, _new_parsed=new_pr)
             report.findings.extend(found)
             if moves is not None: (moves[0].extend(d_m), moves[1].extend(a_m)) if new_py else (moves[2].extend(d_m), moves[3].extend(a_m))
         elif df.status != "deleted" and (new_py or new_ts) and not _is_src_excluded(new_p):

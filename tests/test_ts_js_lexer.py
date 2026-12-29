@@ -31,3 +31,28 @@ def test_jsx_tsx_subtrees_and_split_args() -> None:
     cases = ("render(<>Hello, world</>, root)", "render(<div title=\"a, b\">It's https://x.dev, (ok a/b</div>, root)", "render(<Table<Record<string, number>> items={[1, 2]} />, root)", "render(<UI.Box><svg:text>a, b</svg:text>, {fn(1, 2)}</UI.Box>, root)", "render(<Foo<Bar>>a, b</Foo>, root)", "render(<Comp icon=<Icon a='1, 2' /> disabled/>, root)", "render(<div>{ok ? <span>A, B</span> : <p>C, D</p>}</div>, root)", "render(<div>{`a, ${<span>b, c</span>}`}</div>, root)", r"render(<div>{/<\/span>/.test(x)}a, b</div>, root)", "render(<Wrapper>{/* assertgate: allow ok */}{fn(1, 2)}</Wrapper>, root)"); assert [len(_args(c, True)) for c in cases] == [2] * len(cases)
     toks, cms = tokenize_ts("export default <div>{/* assertgate: allow valid reason */}a // not cm, b</div>; // theater: allow\nconst x = <span>hi</span> / 2; const y = <button onClick={() => process.exit(0)}>Go, now</button>;\n"); f, reasoned, _ = scan_ts_allows("src/a.test.tsx", cms)
     assert [(x.rule_id, x.line) for x in f] == [(RuleId.UNREASONED_ALLOW, 1)] and reasoned == {1} and len(cms) == 2 and ("op", "/") in [(t.kind, t.val) for t in toks] and [("id", "process"), ("punc", "."), ("id", "exit")] == [(t.kind, t.val) for t in toks[next(k for k, t in enumerate(toks) if t.val == "process") : next(k for k, t in enumerate(toks) if t.val == "process") + 3]] and [(t.kind, t.val) for t in tokenize_ts("const x = <string>val;")[0]][:5] == [("id", "const"), ("id", "x"), ("op", "="), ("op", "<"), ("id", "string")] and [(t.kind, t.val) for t in tokenize_ts("const f = <T,>(x: T) => x;")[0]][3:6] == [("op", "<"), ("id", "T"), ("punc", ",")] and [(t.kind, t.val) for t in tokenize_ts("const g = <T extends unknown>(x: T) => x;")[0]][3:6] == [("op", "<"), ("id", "T"), ("id", "extends")] and [t.val for t in tokenize_ts("render(<div>{/a, b/.test(x)}</div>, root)")[0] if t.kind == "regex"] == ["/a, b/"] and scan_ts_allows("a.tsx", tokenize_ts("<div\n  /* assertgate: allow attr reason */\n  id='x'\n/>")[1])[1] == {2}
+def test_multi_ops_unicode_idents_and_cached_scan_reuse(monkeypatch) -> None:
+    import assertgate.cli as cli
+    from assertgate.rules.ts_js_ast import _test_line_spans, _ts_mock_context, scan_ts_theater
+    from assertgate.rules.ts_js_lexer import _MULTI_OPS
+    from assertgate.rules.ts_js_tampering import _scan_ts_tampering_moves
+    op_src = " ".join(f"a {op} b;" for op in _MULTI_OPS)
+    toks, cms = tokenize_ts(op_src + "\nconst foo\u03b1bar = 1; const \u03b1beta = 2; const caf\u00e9_3 = foo\u03b1bar + \u03b1beta; const a = 1; // c\n")
+    assert [t.val for t in toks if t.kind == "op"] == [*_MULTI_OPS, "=", "=", "=", "+", "="]
+    assert [t.val for t in toks if t.kind == "id" and any(not ch.isascii() for ch in t.val)] == ["foo\u03b1bar", "\u03b1beta", "caf\u00e9_3", "foo\u03b1bar", "\u03b1beta"]
+    assert len(cms) == 1 and cms[0].text == " c"
+    old_s = "import { fn } from './svc';\nit('a', () => { expect(fn()).toBe(1); });\nit('b', () => { const s = vi.fn(); expect(s).toHaveBeenCalled(); });\n"
+    new_s = "import { fn } from './svc';\nit('a', () => { expect(fn()).toBe(2); });\nit('b', () => { const s = vi.fn(); expect(s).toHaveBeenCalled(); });\n"
+    op_ = (*tokenize_ts(old_s), match_delims(tokenize_ts(old_s)[0]))
+    np_ = (*tokenize_ts(new_s), match_delims(tokenize_ts(new_s)[0]))
+    assert scan_ts_theater("a.test.ts", new_s, _parsed=np_) == scan_ts_theater("a.test.ts", new_s)
+    assert _test_line_spans("a.test.ts", new_s, _parsed=np_) == _test_line_spans("a.test.ts", new_s)
+    assert _ts_mock_context("a.test.ts", new_s, _parsed=np_) == _ts_mock_context("a.test.ts", new_s)
+    assert _scan_ts_tampering_moves("a.test.ts", old_s, new_s, _old_parsed=op_, _new_parsed=np_) == _scan_ts_tampering_moves("a.test.ts", old_s, new_s)
+    calls = 0; real_tok = cli.tokenize_ts
+    def _counting_tok(s: str):
+        nonlocal calls; calls += 1; return real_tok(s)
+    monkeypatch.setattr(cli, "tokenize_ts", _counting_tok)
+    diff = "diff --git a/a.test.ts b/a.test.ts\n--- a/a.test.ts\n+++ b/a.test.ts\n@@ -1,3 +1,3 @@\n import { fn } from './svc';\n-it('a', () => { expect(fn()).toBe(1); });\n+it('a', () => { expect(fn()).toBe(2); });\n it('b', () => { const s = vi.fn(); expect(s).toHaveBeenCalled(); });\n"
+    rep = cli.run_scan(diff, base_sources={"a.test.ts": old_s}, head_sources={"a.test.ts": new_s})
+    assert calls == 2 and not rep.errors and any(f.rule_id == RuleId.ASSERTION_WEAKENED for f in rep.findings) and not any(f.rule_id == RuleId.MOCK_ONLY_THEATER for f in rep.findings)

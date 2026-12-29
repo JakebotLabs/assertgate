@@ -8,6 +8,8 @@ _MULTI_OPS = (
     ">>>=", ">>>", "<<=", ">>=", "**=", "??=", "&&=", "||=", "===", "!==", "=>", "==", "!=", "<=", ">=", "&&", "||",
     "??", "?.", "...", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "**",
 )
+_MULTI_OPS_BY_CHAR: dict[str, tuple[str, ...]] = {c: tuple(op for op in _MULTI_OPS if op[0] == c) for c in {op[0] for op in _MULTI_OPS}}
+_ASCII_IDENT_RE = re.compile(r"[A-Za-z0-9_$]+")
 _SINGLE_PUNC, _BLOCK_COND_KW = frozenset("()[]{},;:."), frozenset({"if", "while", "for", "with"})
 _REGEX_KW = frozenset({"return", "throw", "case", "in", "instanceof", "typeof", "void", "delete", "new", "yield", "await", "else", "do", "default", "extends", "break", "continue", "debugger"})
 _EXPR_PREFIX_KW, _NON_LHS_KW = (_REGEX_KW - {"else", "do", "default", "break", "continue", "debugger"}) | {"as", "satisfies", "keyof"}, _REGEX_KW | {"const", "let", "var", "using"}
@@ -55,7 +57,7 @@ def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
         while j < n:
             if source[j] in " \t\r\f\v": j += 1
             elif source[j] == "\n": j, ln, lc = j + 1, ln + 1, False
-            elif cm := _scan_cm(source, j, ln, lc, comments): j, ln = cm
+            elif source[j] == "/" and (cm := _scan_cm(source, j, ln, lc, comments)): j, ln = cm
             else: break
         return j, ln, lc
     def _try_jsx(j: int, ln: int, lc: bool) -> tuple[int, int] | None:
@@ -126,7 +128,7 @@ def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
             ch, st = source[i], i
             if ch in " \t\r\f\v": i += 1; continue
             if ch == "\n": line, i, line_code = line + 1, i + 1, False; continue
-            if cm := _scan_cm(source, i, line, line_code, comments): i, line = cm; continue
+            if ch == "/" and (cm := _scan_cm(source, i, line, line_code, comments)): i, line = cm; continue
             if ch == "<" and can_regex and (jx := _try_jsx(i, line, line_code)): i, line = jx; line_code, can_regex, stmt_pos = True, False, True; continue
             if ch == "/" and (i + 1 >= n or source[i + 1] != "=") and can_regex:
                 j, in_cls, ok = i + 1, False, False
@@ -163,8 +165,9 @@ def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
             if ch == "(": kw = _paren_kw(toks); paren_stack.append(kw); (for_hdr.append(_d()) if kw == "for" else None); _emit("punc", "(", line, st, st + 1); line_code, can_regex, stmt_pos, i = True, True, False, i + 1; continue
             if ch == ")": (for_hdr.pop() if for_hdr and for_hdr[-1][0] == len(paren_stack) else None); can_regex = (paren_stack.pop() if paren_stack else "") in _BLOCK_COND_KW; _emit("punc", ")", line, st, st + 1); line_code, stmt_pos, i = True, True, i + 1; _prune(_d()); continue
             if ch.isalpha() or ch in "_$":
-                j = i + 1
-                while j < n and (source[j].isalnum() or source[j] in "_$"): j += 1
+                j = _ASCII_IDENT_RE.match(source, i).end() if ch.isascii() else i + 1  # type: ignore[union-attr]
+                if j < n and (not ch.isascii() or not source[j].isascii()):
+                    while j < n and (source[j].isalnum() or source[j] in "_$"): j += 1
                 val, is_prop = source[i:j], bool(toks and toks[-1].val in (".", "?."))
                 if not is_prop and _at_for_hdr() and (val == "in" or (val == "of" and _is_for_of_prev(toks))): for_hdr.pop(); can_regex, stmt_pos = True, False
                 else:
@@ -182,7 +185,11 @@ def tokenize_ts(source: str) -> tuple[list[Tok], list[Comment]]:
                     if nc.isalnum() or nc == "_": j += 1; continue
                     break
                 _emit("num", source[st:j], line, st, j); line_code, can_regex, stmt_pos, i = True, False, True, j; continue
-            if matched := next((op for op in _MULTI_OPS if source.startswith(op, i)), None): _emit("op", matched, line, st, st + len(matched)); line_code, i = True, i + len(matched); eg = matched in (">>", ">>>") and _ends_generic(toks); (can_regex, stmt_pos) = (not eg, eg or matched == "=>") if matched not in ("++", "--") else (can_regex, stmt_pos); continue
+            matched = None
+            if cands := _MULTI_OPS_BY_CHAR.get(ch):
+                for op in cands:
+                    if source.startswith(op, i): matched = op; break
+            if matched is not None: _emit("op", matched, line, st, st + len(matched)); line_code, i = True, i + len(matched); eg = matched in (">>", ">>>") and _ends_generic(toks); (can_regex, stmt_pos) = (not eg, eg or matched == "=>") if matched not in ("++", "--") else (can_regex, stmt_pos); continue
             _emit("punc" if ch in _SINGLE_PUNC else "op", ch, line, st, st + 1); line_code, i = True, i + 1; (for_hdr.pop() if ch in (";", "=") and _at_for_hdr() else None)
             if ch == ";": can_regex, stmt_pos = True, True; _prune(_d(), True)
             elif ch == ":": is_t = bool(tern and tern[-1] == _d()); (tern.pop() if is_t else None); can_regex, stmt_pos = True, not (is_t or (brace_expr and brace_expr[-1]))
