@@ -212,7 +212,114 @@ def _lit_val(expr: list[Tok]) -> tuple[str, object] | None:
     t = toks[0]; return _LIT_IDS.get(t.val) if t.kind == "id" else ((("str", s) if (s := unquote_str(t)) is not None else None) if t.kind == "str" else (_parse_num(t.val) if t.kind == "num" else None))
 def _is_pure(expr: list[Tok]) -> bool: return bool(toks := _unwrap(expr)) and toks[0].kind in ("id", "num", "str") and not any(t.val in _IMPURE or (t.kind == "punc" and t.val in "(){};,") or t.kind in ("tpl", "regex", "jsx", "jsx_text") for t in toks)
 def _norm(expr: list[Tok]) -> tuple[tuple[str, str], ...]: return tuple((t.kind, t.val) for t in _unwrap(expr))
+_MIXED_OBJ_MATCHERS = frozenset({"toEqual", "toStrictEqual", "toMatchObject"})
+_WILDCARD_MATCHERS = frozenset({"anything", "any", "objectContaining", "arrayContaining", "stringContaining", "stringMatching", "not"})
+_CAST_STOP_OPS = frozenset({"?", ",", "&&", "||", "??", "==", "!=", "===", "!==", "+", "-", "*", "/", "%", "**", "=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??="})
 def _is_mock_expr(expr: list[Tok]) -> bool: return any(expr[i].val == "mock" and expr[i + 1].val == "." and expr[i + 2].kind == "id" and expr[i + 2].val in _MOCK_PROPS and expr[i - 1].val == "." for i in range(1, len(expr) - 2))
+def _has_mock_prop(expr: list[Tok]) -> bool:
+    return any(
+        (expr[i].kind == "id" and expr[i].val == "mock" and expr[i - 1].val in (".", "?."))
+        or (expr[i].kind == "str" and unquote_str(expr[i]) == "mock" and expr[i - 1].val == "[")
+        for i in range(1, len(expr))
+    )
+def _has_wildcard_expected(expr: list[Tok]) -> bool:
+    rm = {v: k for k, v in match_delims(expr).items()}
+    for i in range(1, len(expr) - 1):
+        p = expr[i]
+        if not ((p.val in (".", "?.") and expr[i + 1].kind == "id" and expr[i + 1].val in _WILDCARD_MATCHERS) or (p.val == "[" and expr[i + 1].kind == "str" and unquote_str(expr[i + 1]) in _WILDCARD_MATCHERS)): continue
+        j = i - 1
+        while j >= 0 and expr[j].val == ")": j = rm[j] if j in rm else j - 1
+        if j >= 0 and expr[j].val == "(":
+            base = _strip_ts_casts(expr[j : i], True)
+            if len(base) == 1 and base[0].kind == "id" and base[0].val == "expect": return True
+        elif j >= 0 and expr[j].kind == "id" and expr[j].val == "expect" and _is_bare(expr, j): return True
+    return False
+def _is_cast_tail(tail: list[Tok]) -> bool:
+    if not tail: return False
+    om, gd, i = match_delims(tail), 0, 0
+    while i < len(tail):
+        t = tail[i]
+        if t.val in ("(", "[", "{") and i in om: i = om[i] + 1; continue
+        if t.kind == "op" and t.val == "<": gd += 1; i += 1; continue
+        if t.kind == "op" and t.val in (">", ">>", ">>>") and gd > 0: gd = max(0, gd - len(t.val)); i += 1; continue
+        if gd == 0 and t.val in _CAST_STOP_OPS: return False
+        i += 1
+    return gd == 0
+def _strip_ts_casts(expr: list[Tok], is_ts: bool) -> list[Tok]:
+    toks = _unwrap(expr)
+    while is_ts and toks:
+        if toks[-1].kind == "op" and toks[-1].val == "!": toks = _unwrap(toks[:-1]); continue
+        om, cut, i = match_delims(toks), -1, 0
+        while i < len(toks):
+            t = toks[i]
+            if t.val in ("(", "[", "{") and i in om: i = om[i] + 1; continue
+            if t.kind == "id" and t.val in ("as", "satisfies") and _is_bare(toks, i): cut = i; break
+            i += 1
+        if cut > 0 and _is_cast_tail(toks[cut + 1 :]): toks = _unwrap(toks[:cut]); continue
+        break
+    return toks
+def _parse_plain_obj(expr: list[Tok], is_ts: bool) -> dict[str, list[Tok]] | None:
+    toks = _strip_ts_casts(expr, is_ts)
+    if len(toks) < 2 or toks[0].val != "{" or toks[-1].val != "}": return None
+    om = match_delims(toks)
+    if om.get(0) != len(toks) - 1: return None
+    out: dict[str, list[Tok]] = {}
+    if len(toks) == 2: return out
+    for item in split_args(toks, 0, len(toks) - 1, om, is_ts=is_ts):
+        if len(item) == 1 and item[0].kind == "id": key, val = item[0].val, item
+        elif len(item) >= 3 and item[1].val == ":" and (item[0].kind == "id" or (item[0].kind == "str" and unquote_str(item[0]) is not None)):
+            key, val = (item[0].val if item[0].kind == "id" else str(unquote_str(item[0]))), item[2:]
+        else: return None
+        if key == "__proto__" or key in out: return None
+        out[key] = val
+    return out
+def _parse_plain_arr(expr: list[Tok], is_ts: bool) -> list[list[Tok]] | None:
+    toks = _strip_ts_casts(expr, is_ts)
+    if len(toks) < 2 or toks[0].val != "[" or toks[-1].val != "]": return None
+    om = match_delims(toks)
+    if om.get(0) != len(toks) - 1: return None
+    if len(toks) == 2: return []
+    items, cur, i = [], [], 1
+    while i < len(toks) - 1:
+        t = toks[i]
+        if t.val == ",":
+            if not cur: return None
+            items.append(cur); cur = []; i += 1; continue
+        if not cur and t.val == "...": return None
+        if t.val in ("(", "[", "{") and i in om and om[i] < len(toks) - 1: cur.extend(toks[i : om[i] + 1]); i = om[i] + 1; continue
+        cur.append(t); i += 1
+    if cur: items.append(cur)
+    return items
+def _is_trivial_ternary(toks: list[Tok], is_ts: bool) -> bool:
+    om, q_idx, c_idx, nest, i = match_delims(toks), -1, -1, 0, 0
+    while i < len(toks):
+        t = toks[i]
+        if t.val in ("(", "[", "{") and i in om: i = om[i] + 1; continue
+        if t.val == "?":
+            if q_idx < 0: q_idx = i
+            else: nest += 1
+        elif t.val == ":" and q_idx >= 0:
+            if nest == 0: c_idx = i; break
+            nest -= 1
+        i += 1
+    if q_idx < 0 or c_idx < 0: return False
+    cond, tv, fv = _strip_ts_casts(toks[:q_idx], is_ts), _strip_ts_casts(toks[q_idx + 1 : c_idx], is_ts), _strip_ts_casts(toks[c_idx + 1 :], is_ts)
+    return _lit_val(cond) is not None or _is_hollow_eq(tv, fv)
+def _has_real_val(av: list[Tok], ev: list[Tok], is_ts: bool, prop: str, depth: int = 0) -> bool:
+    if depth > 6 or not av or not ev or _has_mock_prop(av) or _has_wildcard_expected(ev): return False
+    sa, se = _strip_ts_casts(av, is_ts), _strip_ts_casts(ev, is_ts)
+    if not sa or not se or _lit_val(sa) is not None or _is_hollow_eq(sa, se) or _is_trivial_ternary(sa, is_ts): return False
+    if sa[0].val == "{":
+        return (ao := _parse_plain_obj(sa, is_ts)) is not None and (eo := _parse_plain_obj(se, is_ts)) is not None and any(k in eo and _has_real_val(v, eo[k], is_ts, prop, depth + 1) for k, v in ao.items())
+    if sa[0].val == "[":
+        return (aa := _parse_plain_arr(sa, is_ts)) is not None and (ea := _parse_plain_arr(se, is_ts)) is not None and any(i < len(ea) and _has_real_val(v, ea[i], is_ts, prop, depth + 1) for i, v in enumerate(aa))
+    if prop == "toMatchObject" and se[0].val == "{":
+        return (eo := _parse_plain_obj(se, is_ts)) is not None and bool(eo) and any(_has_real_val(sa, ev_item, is_ts, prop, depth + 1) for ev_item in eo.values())
+    return True
+def _has_real_obj_prop(actual: list[Tok], prop: str, margs: list[list[Tok]], neg: bool, is_ts: bool, is_rr: bool) -> bool:
+    if neg or is_rr or prop not in _MIXED_OBJ_MATCHERS or len(margs) != 1: return False
+    ao, eo = _parse_plain_obj(actual, is_ts), _parse_plain_obj(margs[0], is_ts)
+    return ao is not None and eo is not None and any(k in eo and _has_real_val(v, eo[k], is_ts, prop, 1) for k, v in ao.items())
 def _is_hollow_eq(a: list[Tok], b: list[Tok], neg: bool = False) -> bool: la, lb = _lit_val(a), _lit_val(b); return ((la != lb) if neg else (la == lb)) if la is not None and lb is not None else ((not neg) and _is_pure(a) and _is_pure(b) and _norm(a) == _norm(b))
 def _is_hollow_expect(actual: list[Tok], matcher: str, margs: list[list[Tok]], neg: bool) -> bool: return _is_hollow_eq(actual, margs[0], neg) if matcher in _EQ_MATCHERS and len(margs) == 1 else (False if (la := _lit_val(actual)) is None else (checks[matcher] != neg if matcher in (checks := {"toBeTruthy": _is_truthy(la), "toBeFalsy": not _is_truthy(la), "toBeNull": la[0] == "null", "toBeUndefined": la[0] == "undef", "toBeDefined": la[0] != "undef"}) else False))
 def _skip_tpl(toks: list[Tok], i: int, m: dict[int, int]) -> int:
@@ -403,10 +510,17 @@ def _analyze_body(toks: list[Tok], start: int, end: int, m: dict[int, int], is_t
         while i < e:
             if hit := next((re_ for rs, re_ in sk if rs <= i < re_), None): i = hit; continue
             if (t := toks[i]).kind == "id" and t.val == "expect" and _is_bare(toks, i) and (j := skip_generic(toks, j0) if is_ts and (j0 := i + (3 if i + 2 < e and toks[i + 1].val == "." and toks[i + 2].val == "soft" else 1)) < e and toks[j0].val == "<" else i + (3 if i + 2 < e and toks[i + 1].val == "." and toks[i + 2].val == "soft" else 1)) < e and toks[j].val == "(" and j in m and m[j] < e:
-                actual, k, neg, matched = toks[j + 1 : m[j]], m[j] + 1, False, False
+                actual, k, neg, is_rr, matched = toks[j + 1 : m[j]], m[j] + 1, False, False, False
                 while k + 1 < e and toks[k].val == "." and toks[k + 1].kind == "id":
-                    if (prop := toks[k + 1].val) in ("not", "resolves", "rejects"): neg ^= (prop == "not"); k += 2; continue
-                    if k + 2 < e and toks[k + 2].val == "(" and k + 2 in m and m[k + 2] < e: margs, i, matched = split_args(toks, k + 2, m[k + 2], m, is_ts=is_ts), m[k + 2] + 1, True; mock_n += (is_m := prop in _MOCK_MATCHERS or _is_mock_expr(actual)); is_h = (not is_m) and _is_hollow_expect(actual, prop, margs, neg); (hollow.append(t.line), (hollow_spans.append((t.line, toks[i - 1].line)) if hollow_spans is not None else None)) if is_h else None; real_n += (not is_m and not is_h); break
+                    if (prop := toks[k + 1].val) in ("not", "resolves", "rejects"): neg ^= (prop == "not"); is_rr |= prop in ("resolves", "rejects"); k += 2; continue
+                    if k + 2 < e and toks[k + 2].val == "(" and k + 2 in m and m[k + 2] < e:
+                        margs, i, matched = split_args(toks, k + 2, m[k + 2], m, is_ts=is_ts), m[k + 2] + 1, True
+                        raw_m = prop in _MOCK_MATCHERS or _is_mock_expr(actual)
+                        mixed_r = raw_m and prop not in _MOCK_MATCHERS and _is_mock_expr(actual) and _has_real_obj_prop(actual, prop, margs, neg, is_ts, is_rr)
+                        is_h = (not raw_m) and _is_hollow_expect(actual, prop, margs, neg)
+                        mock_n += raw_m; real_n += mixed_r or ((not raw_m) and (not is_h))
+                        if is_h: hollow.append(t.line); (hollow_spans.append((t.line, toks[i - 1].line)) if hollow_spans is not None else None)
+                        break
                     k += 2
                 if matched: continue
             if _is_chained_expect(toks, i, s, e, m, rm, st_roots, is_ts):
@@ -810,7 +924,13 @@ def _eval_helper_asserts(toks: list[Tok], s: int, e: int, m: dict[int, int], is_
                 if (prop := toks[k + 1].val) in ("not", "resolves", "rejects"): neg ^= (prop == "not"); is_rej |= (prop == "rejects" and not neg); is_res |= (prop == "resolves" and not neg); k += 2; continue
                 if k + 2 < hi and toks[k + 2].val == "(" and k + 2 in m and m[k + 2] < hi:
                     margs, ep, ok = split_args(toks, k + 2, m[k + 2], m, is_ts=is_ts), _wrap_end(toks, m[k + 2] + 1, hi, tail, m, is_ts), True
-                    if ep >= 0 and (ep >= e or toks[ep].val not in _STOP_AFTER_CALL): is_m = prop in _MOCK_MATCHERS or _is_mock_expr(actual); is_h = (not is_m) and _is_hollow_expect(actual, prop, margs, neg); is_th = prop in ("toThrow", "toThrowError", "toThrowErrorMatchingSnapshot", "toThrowErrorMatchingInlineSnapshot") and not neg; cnt, sp = (int((not is_m) and (not is_h) and (not is_th)), int(is_m), int(is_rej or is_th), int((prop not in _MOCK_MATCHERS) and is_h)), (p, s, e, frames); (_add_c(cnt, sp) if (not (is_rej or is_res) or (is_async_fn and had_aw) or (is_ret and deliv)) else (pend.__setitem__(bind_nm, ["c", cnt, False, sp]) if bind_nm is not None and not had_aw and _clean_end(ep) else None))
+                    if ep >= 0 and (ep >= e or toks[ep].val not in _STOP_AFTER_CALL):
+                        raw_m = prop in _MOCK_MATCHERS or _is_mock_expr(actual)
+                        mixed_r = raw_m and prop not in _MOCK_MATCHERS and _is_mock_expr(actual) and _has_real_obj_prop(actual, prop, margs, neg, is_ts, is_rej or is_res)
+                        is_h = (not raw_m) and _is_hollow_expect(actual, prop, margs, neg)
+                        is_th = prop in ("toThrow", "toThrowError", "toThrowErrorMatchingSnapshot", "toThrowErrorMatchingInlineSnapshot") and not neg
+                        cnt, sp = (int(mixed_r or ((not raw_m) and (not is_h) and (not is_th))), int(raw_m), int(is_rej or is_th), int((prop not in _MOCK_MATCHERS) and is_h)), (p, s, e, frames)
+                        (_add_c(cnt, sp) if (not (is_rej or is_res) or (is_async_fn and had_aw) or (is_ret and deliv)) else (pend.__setitem__(bind_nm, ["c", cnt, False, sp]) if bind_nm is not None and not had_aw and _clean_end(ep) else None))
                     i = (ep + (ep < e and toks[ep].val == ";")) if ep >= 0 else m[k + 2] + 1; break
                 k += 2
             if is_ret or ok:
