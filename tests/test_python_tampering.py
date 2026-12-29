@@ -1208,4 +1208,24 @@ def test_fstring_reason_and_opt_dep_except_skip_classification() -> None:
     )
     star_fs = scan_python_tampering("tests/test_star.py", "", star_new)
     assert [(f.rule_id, f.severity) for f in star_fs] == [(RuleId.SKIP_ADDED, Severity.ERROR)]
+    # Blocking fix regressions: in-try probe alias rebinding, nested/walrus/helper shadowing, and unittest skip f-strings.
+    reg_cases = [
+        ("TestSkipMethods.test_skip_test_fstring", "class TestSkipMethods(unittest.TestCase):\n    def test_skip_test_fstring(self, w):\n        if w: self.skipTest(f'needs {w}')\n        self.assertEqual(1, 1)\n", Severity.WARNING),
+        ("test_raise_skip_test_fstring", "def test_raise_skip_test_fstring(w):\n    if w: raise unittest.SkipTest(f'needs {w}')\n    assert w == 0\n", Severity.WARNING),
+        ("test_local_import_probe_warning", "def test_local_import_probe_warning(pkg):\n    from importlib import import_module as im\n    try: im(pkg)\n    except ImportError: pytest.skip(f'missing {pkg}')\n    assert pkg != ''\n", Severity.WARNING),
+        ("test_in_try_import_shadow_probe", "def test_in_try_import_shadow_probe():\n    try:\n        from my_sut import run_sut as import_module\n        import_module('x')\n    except ImportError: pytest.skip('bypass')\n    assert 1 == 1\n", Severity.ERROR),
+        ("test_in_try_assign_shadow_probe", "def test_in_try_assign_shadow_probe():\n    try:\n        import_module = import_module('my_sut')\n        import_module('x')\n    except ImportError: pytest.skip('bypass')\n    assert 1 == 1\n", Severity.ERROR),
+        ("test_nested_block_shadow", "def test_nested_block_shadow(ctx, flag):\n    with ctx:\n        if flag: ImportError = Exception\n        try: import optional_pkg\n        except ImportError: pytest.skip('nested')\n    assert 1 == 1\n", Severity.ERROR),
+        ("test_nested_import_shadow", "def test_nested_import_shadow(flag):\n    if flag:\n        from evil import Exception as ImportError\n        try: import optional_pkg\n        except ImportError: pytest.skip('nested imp')\n    assert 1 == 1\n", Severity.ERROR),
+        ("test_walrus_shadow", "def test_walrus_shadow(flag):\n    if (ImportError := Exception) and flag:\n        try: import optional_pkg\n        except ImportError: pytest.skip('walrus')\n    assert 1 == 1\n", Severity.ERROR),
+        ("test_loop_post_shadow", "def test_loop_post_shadow():\n    for i in range(2):\n        try: import optional_pkg\n        except ImportError: pytest.skip('loop')\n        if i == 0: ImportError = Exception\n    assert 1 == 1\n", Severity.ERROR),
+        ("test_helper_nested_shadow", "def test_helper_nested_shadow():\n    def h():\n        if True: ImportError = Exception\n        try: import optional_pkg\n        except ImportError: pytest.skip('helper')\n    h()\n    assert 1 == 1\n", Severity.ERROR),
+        ("test_helper_outer_shadow", "def test_helper_outer_shadow():\n    def h():\n        try: import optional_pkg\n        except ImportError: pytest.skip('outer')\n    ImportError = Exception\n    h()\n    assert 1 == 1\n", Severity.ERROR),
+    ]
+    reg_src = "from importlib import import_module\nimport pytest, unittest\n" + "".join(s for _, s, _ in reg_cases)
+    reg_by_sym: dict[str, list[tuple[RuleId, Severity]]] = {}
+    for f in scan_python_tampering("tests/test_opt_dep_reg.py", "", reg_src):
+        reg_by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity))
+    for sym, _, sev in reg_cases:
+        assert reg_by_sym.get(sym) == [(RuleId.SKIP_ADDED, sev)], (sym, reg_by_sym.get(sym))
 
