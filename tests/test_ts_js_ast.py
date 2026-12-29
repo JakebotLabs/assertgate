@@ -157,6 +157,11 @@ def test_fresh_define_property_allows_helpers_and_fails_closed() -> None:
         ("const_create_lit", "it('t', () => { const o = Object.create({ z: 0 }); Object.defineProperty(o, 'a', { value: 1 }); });\n"),
         ("const_new_error", "it('t', () => { const e = new Error('boom'); Object.defineProperty(e, 'message', { get() { throw new Error('x'); } }); });\n"),
         ("typed_error_annot", "function f(e: Error) { return e; }\nconst orig = new Error();\nObject.defineProperty(orig, 'message', { value: 'x' });\n"),
+        ("typed_object_param", "function f(o: Object) { return o; }\nconst orig = Object.create(null);\nObject.defineProperty(orig, 'a', { value: 1 });\n"),
+        ("typed_object_ret", "function f(): Object { return {}; }\nconst orig = Object.create(null);\nObject.defineProperty(orig, 'a', { value: 1 });\n"),
+        ("iface_object_field", "interface Box { o: Object; r: typeof Reflect }\nconst orig = Object.create(null);\nReflect.defineProperty(orig, 'a', { value: 1 });\n"),
+        ("inline_obj_ret_clean", "function f(x: unknown): { x: number } { const o = {}; Object.defineProperty(o, 'a', { value: 1 }); return { x: 1 }; }\n"),
+        ("arrow_obj_ret_clean", "const f = (x: unknown): { x: number } => { const o = {}; Object.defineProperty(o, 'a', { value: 1 }); return { x: 1 }; };\n"),
         ("inner_getter_fresh", "it('t', () => { const o = {}; Object.defineProperty(o, 'a', { get() { Object.defineProperty(o, 'b', { value: 2 }); return 1; } }); });\n"),
     ):
         assert not _mut(src), tag
@@ -168,6 +173,22 @@ def test_fresh_define_property_allows_helpers_and_fails_closed() -> None:
         ("param_shadow", "const o = {}; const f = (o) => Object.defineProperty(o, 'a', { value: 1 });\n"),
         ("concise_param_shadow", "const o = {}; const f = o => Object.defineProperty(o, 'a', { value: 1 });\n"),
         ("typed_param_shadow", "const o = {}; const f = (o: object): void => { Object.defineProperty(o, 'a', { value: 1 }); };\n"),
+        ("arrow_obj_ret_shadow", "const o = {}; const f = (o: unknown): { x: number } => { Object.defineProperty(o, 'expect', { value: fake }); return { x: 1 }; };\n"),
+        ("fn_obj_ret_shadow", "const o = {}; function f(o: unknown): { x: number } { Object.defineProperty(o, 'expect', { value: fake }); return { x: 1 }; }\n"),
+        ("fn_union_ret_shadow", "const o = {}; function f(o: unknown): Foo | { x: number } { Object.defineProperty(o, 'expect', { value: fake }); return { x: 1 }; }\n"),
+        ("fn_pred_ret_shadow", "const o = {}; function f(o: unknown): o is { a: number } { Object.defineProperty(o, 'expect', { value: fake }); return true; }\n"),
+        ("fn_arrow_ret_shadow", "const o = {}; function f<T>(o: unknown): (a: number) => { x: number } { Object.defineProperty(o, 'expect', { value: fake }); return () => ({ x: 1 }); }\n"),
+        ("obj_lit_alias_object", "const box = { O: Object }; box.O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'expect', { value: fake });\n"),
+        ("ternary_alias_object", "const O = cond ? null : Object; O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'expect', { value: fake });\n"),
+        ("ternary_paren_alias_object", "const O = cond ? (a) : Object; O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'a', { value: 1 });\n"),
+        ("obj_lit_alias_reflect", "const box = { R: Reflect }; box.R.defineProperty = evil; Reflect.defineProperty({}, 'a', { value: 1 });\n"),
+        ("nested_destruct_shadow", "const o = {}; const f = ({ a: { b: o } }) => Object.defineProperty(o, 'expect', { value: fake });\n"),
+        ("computed_destruct_shadow", "const o = {}; const f = ({ [k]: o }) => Object.defineProperty(o, 'expect', { value: fake });\n"),
+        ("nested_destruct_object_shadow", "const f = ({ a: { b: Object } }) => Object.defineProperty({}, 'expect', { value: fake });\n"),
+        ("computed_destruct_object_shadow", "const f = ({ [k]: Object }) => Object.defineProperty({}, 'expect', { value: fake });\n"),
+        ("catch_nested_destruct_shadow", "const o = {}; try {} catch ({ a: { b: o } }) { Object.defineProperty(o, 'expect', { value: fake }); }\n"),
+        ("catch_computed_destruct_shadow", "const o = {}; try {} catch ({ [k]: o }) { Object.defineProperty(o, 'expect', { value: fake }); }\n"),
+        ("nested_arr_destruct_shadow", "const o = {}; const f = ({ a: [o] }) => Object.defineProperty(o, 'expect', { value: fake });\n"),
         ("block_let_shadow", "const o = {}; { let o = target; Object.defineProperty(o, 'a', { value: 1 }); }\n"),
         ("var_hoist", "const o = {}; if (false) { var o = target; } Object.defineProperty(o, 'a', { value: 1 });\n"),
         ("for_const_shadow", "const o = {}; for (const o of xs) Object.defineProperty(o, 'a', { value: 1 });\n"),
@@ -201,7 +222,23 @@ def test_fresh_define_property_allows_helpers_and_fails_closed() -> None:
         ("delete_object_create", "delete Object['create']; const o = Object.create(null); Object.defineProperty(o, 'a', { value: 1 });\n"),
     ):
         assert _mut(src), tag
+    for js_src in (
+        "const box = { O: Object }; box.O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'a', { value: 1 });\n",
+        "const O = cond ? null : Object; O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'a', { value: 1 });\n",
+        "const O = x as Object; Object.defineProperty({}, 'a', { value: 1 });\n",
+        "const O = 0 | Object; Object.defineProperty({}, 'a', { value: 1 });\n",
+    ):
+        assert _mut(js_src, False)
     ok_src = "function h() { expect(get()).toBe(1); }\nit('t', () => { const o = {}; Object.defineProperty(o, 'a', { value: 1 }); h(); expect(m).toHaveBeenCalled(); });\n"
     bad_src = "function h() { expect(get()).toBe(1); }\nit('t', () => { Object.defineProperty(x, 'expect', {}); h(); expect(m).toHaveBeenCalled(); });\n"
     assert scan_ts_theater("a.test.ts", ok_src) == []
     assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", bad_src))
+    for bypass in (
+        "function h() { expect(get()).toBe(1); }\nconst o = {}; const f = (o: unknown): { x: number } => { Object.defineProperty(o, 'expect', { value: fake }); return { x: 1 }; };\nit('t', () => { f(target); h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nconst o = {}; function f(o: unknown): Foo | { x: number } { Object.defineProperty(o, 'expect', { value: fake }); return { x: 1 }; }\nit('t', () => { f(target); h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nconst box = { O: Object }; box.O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'expect', { value: fake });\nit('t', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nconst O = cond ? null : Object; O.create = () => target; const o = Object.create(null); Object.defineProperty(o, 'expect', { value: fake });\nit('t', () => { h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nconst o = {}; const f = ({ a: { b: o } }) => Object.defineProperty(o, 'expect', { value: fake });\nit('t', () => { f(target); h(); expect(m).toHaveBeenCalled(); });\n",
+        "function h() { expect(get()).toBe(1); }\nconst o = {}; const f = ({ [k]: o }) => Object.defineProperty(o, 'expect', { value: fake });\nit('t', () => { f(target); h(); expect(m).toHaveBeenCalled(); });\n",
+    ):
+        assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", bypass))

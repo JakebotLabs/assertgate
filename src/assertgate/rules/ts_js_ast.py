@@ -18,6 +18,8 @@ _SKIP_PROP_CALLS, _MUT_PROP_CALLS, _ASSIGN_OPS, _RET_TYPE_KW, _H_TYPE = frozense
 _SAFE_OBJ_MUT_CALLS = frozenset({"defineProperty", "defineProperties", "setPrototypeOf"})
 _SAFE_FRESH_CTORS = frozenset({"Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "AggregateError"})
 _MUT_ROOT_NAMES = _SAFE_FRESH_CTORS | {"Object", "Reflect"}
+_TS_ONLY_PREV = frozenset({"as", "is", "|", "&", "<"})
+_ARROW_PREV_KW = frozenset({"async", "return", "throw", "yield", "await", "typeof", "void", "delete", "in", "of", "else", "case", "default", "export", "new", "extends", "satisfies", "as"})
 def _is_bare(toks: list[Tok], i: int) -> bool: return i == 0 or toks[i - 1].kind not in ("punc", "op") or toks[i - 1].val not in (".", "?.")
 def _is_st_spec(spec: str | None) -> bool: return bool(spec) and (spec == "supertest" or spec.startswith("supertest/"))
 def _skip_ts_ret_back(toks: list[Tok], k: int, rm: dict[int, int], is_ts: bool) -> int:
@@ -48,17 +50,20 @@ def _is_fn_hdr(toks: list[Tok], end_idx: int, rm: dict[int, int], is_ts: bool) -
     return p >= 0 and toks[p].val == ")" and p in rm and (rm[p] == 0 or toks[rm[p] - 1].val not in ("if", "while", "switch", "with", "for", "catch"))
 def _param_bind_idxs(toks: list[Tok], op: int, cp: int, m: dict[int, int], is_ts: bool) -> set[int]:
     idxs: set[int] = set()
+    if toks[op].val == "{":
+        for x, y in _arg_bounds(toks, op, cp, m, is_ts):
+            if (ea := x + (x < y and toks[x].val == "...")) >= y: continue
+            col = (m[ea] + 1) if toks[ea].val == "[" and ea in m and m[ea] < y else (ea + 1 if toks[ea].kind in ("id", "str", "num") else y)
+            if col + 1 < y and toks[col].val == ":":
+                if toks[col + 1].val in ("{", "[") and col + 1 in m and m[col + 1] < y: idxs |= _param_bind_idxs(toks, col + 1, m[col + 1], m, is_ts)
+                elif toks[col + 1].kind == "id": idxs.add(col + 1)
+            elif toks[ea].kind == "id": idxs.add(ea)
+        return idxs
     for a, b in _arg_bounds(toks, op, cp, m, is_ts):
         j = a
-        while j < b and (toks[j].val == "..." or (is_ts and toks[j].kind == "id" and toks[j].val in _CLS_MODS and j + 1 < b and toks[j + 1].kind == "id")): j += 1
+        while j < b and (toks[j].val == "..." or (toks[op].val == "(" and is_ts and toks[j].kind == "id" and toks[j].val in _CLS_MODS and j + 1 < b and toks[j + 1].kind == "id")): j += 1
         if j < b and toks[j].kind == "id": idxs.add(j)
-        elif j < b and toks[j].val == "[" and j in m and m[j] < b: idxs |= _param_bind_idxs(toks, j, m[j], m, is_ts)
-        elif j < b and toks[j].val == "{" and j in m and m[j] < b:
-            for x, y in _arg_bounds(toks, j, m[j], m, is_ts):
-                ea = x + (x < y and toks[x].val == "...")
-                if ea + 2 < y and toks[ea + 1].val == ":" and toks[ea + 2].val in ("{", "[") and (ea + 2) in m and m[ea + 2] < y: idxs |= _param_bind_idxs(toks, ea + 2, m[ea + 2], m, is_ts)
-                elif ea + 2 < y and toks[ea + 1].val == ":" and toks[ea + 2].kind == "id": idxs.add(ea + 2)
-                elif ea < y and toks[ea].kind == "id": idxs.add(ea)
+        elif j < b and toks[j].val in ("{", "[") and j in m and m[j] < b: idxs |= _param_bind_idxs(toks, j, m[j], m, is_ts)
     return idxs
 # Fail-closed Supertest root boundary: unshadowed Supertest bindings are valid ONLY when
 # every file-wide reference is the import/require binding itself or a direct nm(...) /
@@ -226,14 +231,25 @@ def _pparams(toks: list[Tok], op: int, cp: int, m: dict[int, int], is_ts: bool) 
         while j < b and (toks[j].val == "..." or (is_ts and toks[j].kind == "id" and toks[j].val in _CLS_MODS and j + 1 < b and toks[j + 1].kind == "id")): j += 1
         out.append(toks[j].val) if j < b and toks[j].kind == "id" else (out.extend((toks[ea + 2].val if ea + 2 < eb and toks[ea + 2].kind == "id" else "") if ea + 1 < eb and toks[ea + 1].val == ":" else toks[ea].val for ea, eb in ((x + (x < y and toks[x].val == "..."), y) for x, y in _arg_bounds(toks, j, m[j], m, is_ts)) if ea < eb and toks[ea].kind == "id") if j < b and toks[j].val == "{" and j in m and m[j] < b else None)
     return [x for x in out if x]
+def _skip_ts_ret_fwd(toks: list[Tok], p: int, e: int, m: dict[int, int], is_ts: bool, allow_arrow: bool = False) -> int:
+    if not (is_ts and p < e and toks[p].val == ":"): return p
+    st, p, want = p, p + 1, True
+    while p < e:
+        tv = toks[p].val
+        if tv in (";", ")", "]", "}") or (not want and (tv in ("{", ",", "=") or (allow_arrow and tv == "=>") or (p > st + 1 and toks[p].line > toks[p - 1].line and tv not in (_CONT_OPS | {"|", "&"}) and toks[p - 1].val not in (_CONT_OPS | {"|", "&"})))): break
+        if tv in ("|", "&", "?", ":", ".", "?.") or (tv == "=>" and not allow_arrow) or (toks[p].kind == "id" and toks[p].val in _RET_TYPE_KW): want, p = True, p + 1
+        elif tv not in ("{", "[", "(") or p in m: want, p = False, _step(toks, p, m, is_ts)
+        else: return e
+    return p
 def _extract_cb(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool, stop_nl: bool = False) -> tuple[int, int, int, list[str], bool] | None:
     if (i := s + (is_a := s < e and toks[s].kind == "id" and toks[s].val == "async")) >= e: return None
     if toks[i].kind == "id" and toks[i].val == "function":
         j = i + 1 + (i + 1 < e and toks[i + 1].val == "*"); j += j < e and toks[j].kind == "id"; j = skip_generic(toks, j) if is_ts and j < e and toks[j].val == "<" else j
         if j >= e or toks[j].val != "(" or j not in m or m[j] >= e: return None
         k, ps = m[j] + 1, _pparams(toks, j, m[j], m, is_ts)
-        k, want = (k + 1, True) if is_ts and k < e and toks[k].val == ":" else (k, None)
-        while k < e and (toks[k].val != ";" and not (not want and (toks[k].val == "{" or (toks[k].line > toks[k - 1].line and toks[k].val not in (_CONT_OPS | {"|", "&"})))) if want is not None else toks[k].val != "{"): want, k = ((True, k + 1) if toks[k].val in ("|", "&", "?", ":", "=>", ".", "?.") or (toks[k].kind == "id" and toks[k].val in _RET_TYPE_KW) else ((False, _step(toks, k, m, is_ts)) if toks[k].val not in ("{", "[", "(") or k in m else (False, e))) if want is not None else (None, _step(toks, k, m, is_ts))
+        if is_ts and k < e and toks[k].val == ":": k = _skip_ts_ret_fwd(toks, k, e, m, is_ts, False)
+        else:
+            while k < e and toks[k].val != "{": k = _step(toks, k, m, is_ts)
         return (k + 1, m[k], m[k] + 1, ps, is_a) if k < e and toks[k].val == "{" and k in m else None
     g = i if toks[i].val == "(" and i in m and m[i] < e else (skip_generic(toks, i) if is_ts and toks[i].val == "<" and (t := skip_generic(toks, i)) > i and t < e and toks[t].val == "(" and t in m and m[t] < e else -1)
     k, ps = (m[g] + 1, _pparams(toks, g, m[g], m, is_ts)) if g >= 0 else ((i + 1, [toks[i].val]) if toks[i].kind == "id" and i + 1 < e and toks[i + 1].val == "=>" else (-1, []))
@@ -453,8 +469,31 @@ def _has_early_exit(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: b
     return False
 def _pat_ids(toks: list[Tok], a: int, b: int) -> set[str]:
     return {toks[j].val for j in range(a, b + 1) if toks[j].kind == "id" and (j == b or toks[j + 1].val != ":")}
+def _is_ts_type_colon(toks: list[Tok], c_idx: int, m: dict[int, int], rm: dict[int, int], is_ts: bool) -> bool:
+    if not is_ts or c_idx <= 0 or toks[c_idx].val != ":": return False
+    d, k = 0, c_idx - 1
+    while k >= 0:
+        tk = toks[k]
+        if tk.kind == "punc" and tk.val in "})]": d += 1
+        elif tk.kind == "punc" and tk.val in "{([":
+            if d == 0: break
+            d -= 1
+        elif d == 0 and tk.kind == "op" and tk.val == "?" and k < c_idx - 1: return False
+        elif d == 0 and tk.val in (";", "=", "=>"): break
+        k -= 1
+    if toks[c_idx - 1].val == ")" and (c_idx - 1) in rm:
+        pv = toks[rm[c_idx - 1] - 1].val if rm[c_idx - 1] > 0 else ""
+        return pv not in _CTRL_KW and pv != "case"
+    is_fn_p = k >= 0 and toks[k].val == "(" and k in m and ((toks[k - 1].val if k > 0 else "") == "catch" or ((toks[k - 1].val if k > 0 else "") not in _CTRL_KW and m[k] + 1 < len(toks) and toks[m[k] + 1].val in ("=>", "{", ":")))
+    if toks[c_idx - 1].val in ("}", "]") and (c_idx - 1) in rm:
+        po = rm[c_idx - 1]
+        return (po > 0 and toks[po - 1].kind == "id" and toks[po - 1].val in ("const", "let", "var") and _is_bare(toks, po - 1)) or (is_fn_p and (po == k + 1 or toks[po - 1].val in (",", "...")))
+    id_i = c_idx - 2 if toks[c_idx - 1].val == "?" and c_idx >= 2 else c_idx - 1
+    if id_i < 0 or toks[id_i].kind != "id": return False
+    if (id_i > 0 and toks[id_i - 1].kind == "id" and toks[id_i - 1].val in ("const", "let", "var") and _is_bare(toks, id_i - 1)) or (is_fn_p and (id_i == k + 1 or toks[id_i - 1].val in ("(", ",", "...") or (toks[id_i - 1].kind == "id" and toks[id_i - 1].val in _CLS_MODS))): return True
+    return k >= 0 and toks[k].val == "{" and k in m and ((k >= 2 and toks[k - 1].kind == "id" and toks[k - 2].kind == "id" and toks[k - 2].val == "interface") or (k >= 3 and toks[k - 1].val == "=" and toks[k - 2].kind == "id" and toks[k - 3].kind == "id" and toks[k - 3].val == "type") or (k >= 1 and toks[k - 1].val == ":" and _is_ts_type_colon(toks, k - 1, m, rm, is_ts)))
 def _mut_roots_unsafe(toks: list[Tok], m: dict[int, int], is_ts: bool) -> set[str]:
-    bad: set[str] = set(); n, i = len(toks), 0
+    bad: set[str] = set(); rm, n, i = {v: k for k, v in m.items()}, len(toks), 0
     while i < n:
         t = toks[i]; bare = t.kind == "id" and _is_bare(toks, i)
         if bare and t.val == "import" and i + 1 < n and toks[i + 1].val not in ("(", ".") and toks[i + 1].kind != "str":
@@ -478,7 +517,8 @@ def _mut_roots_unsafe(toks: list[Tok], m: dict[int, int], is_ts: bool) -> set[st
             if ni < n and toks[ni].kind == "id" and toks[ni].val in _MUT_ROOT_NAMES: bad.add(toks[ni].val)
         elif bare and t.val in _MUT_ROOT_NAMES:
             prev, nxt_v = (toks[i - 1].val if i > 0 else ""), (toks[i + 1].val if i + 1 < n else "")
-            if prev in ("delete", "++", "--") or nxt_v in (_ASSIGN_OPS | {"++", "--", "of", "in"}) or (i + 1 < n and toks[i + 1].val == "=>" and prev != ".") or (t.val in ("Object", "Reflect") and nxt_v not in (".", "?.") and prev not in (":", "extends", "as", "|", "&", "<", "instanceof", "typeof", "is")): bad.add(t.val)
+            type_ok = prev in ("instanceof", "typeof", "extends") or (is_ts and (prev in _TS_ONLY_PREV or (prev == ":" and _is_ts_type_colon(toks, i - 1, m, rm, is_ts))))
+            if prev in ("delete", "++", "--") or nxt_v in (_ASSIGN_OPS | {"++", "--", "of", "in"}) or (i + 1 < n and toks[i + 1].val == "=>" and prev != ".") or (t.val in ("Object", "Reflect") and nxt_v not in (".", "?.") and not type_ok): bad.add(t.val)
             elif i + 1 < n and toks[i + 1].val in (".", "?."):
                 j = i + 1
                 while j < n:
@@ -507,19 +547,24 @@ def _is_fresh_expr(toks: list[Tok], a: int, b: int, m: dict[int, int], is_ts: bo
         if toks[a].val == "new" and a + 1 < b and toks[a + 1].kind == "id" and toks[a + 1].val in _SAFE_FRESH_CTORS and toks[a + 1].val not in bad_roots:
             return b - a == 2 or (a + 2 < b and toks[a + 2].val == "(" and m.get(a + 2) == b - 1)
     return False
-def _fn_body_after_paren(toks: list[Tok], cp: int, e: int, m: dict[int, int], is_ts: bool) -> tuple[int, int, bool] | None:
-    p = cp + 1
-    if p >= e: return None
-    if is_ts and toks[p].val == ":":
-        p += 1
-        while p < e and toks[p].val not in ("=>", "{", ";", ",") and not (p > cp + 2 and toks[p].line > toks[p - 1].line and toks[p - 1].val not in (_CONT_OPS | {"|", "&"}) and toks[p].val not in (_CONT_OPS | {"|", "&"})): p = _step(toks, p, m, is_ts)
-        if p >= e: return None
+def _can_be_arrow(toks: list[Tok], op: int) -> bool:
+    q = op - 1
+    if q >= 0 and toks[q].kind == "op" and toks[q].val in (">", ">>", ">>>"):
+        gd, bd, q = len(toks[q].val), 0, q - 1
+        while q >= 0 and gd > 0:
+            tv = toks[q].val
+            if toks[q].kind == "punc" and tv in "})]": bd += 1
+            elif toks[q].kind == "punc" and tv in "{([":
+                if bd == 0: break
+                bd -= 1
+            elif bd == 0 and toks[q].kind == "op": gd += len(tv) if tv in (">", ">>", ">>>") else (-1 if tv == "<" else 0)
+            q -= 1
+    return q < 0 or not (toks[q].val in ("]", "*") or (toks[q].kind == "id" and toks[q].val not in _ARROW_PREV_KW))
+def _fn_body_after_paren(toks: list[Tok], op: int, cp: int, e: int, m: dict[int, int], is_ts: bool) -> tuple[int, int, bool] | None:
+    if (p := _skip_ts_ret_fwd(toks, cp + 1, e, m, is_ts, _can_be_arrow(toks, op))) >= e: return None
     if toks[p].val == "=>":
-        bs = p + 1
-        if bs < e and toks[bs].val == "{" and bs in m and m[bs] < e: return bs + 1, m[bs], True
-        return bs, _stmt_end(toks, bs, e, m, is_ts, True), False
-    if toks[p].val == "{" and p in m and m[p] < e: return p + 1, m[p], True
-    return None
+        return (p + 2, m[p + 1], True) if (bs := p + 1) < e and toks[bs].val == "{" and bs in m and m[bs] < e else (bs, _stmt_end(toks, bs, e, m, is_ts, True), False)
+    return (p + 1, m[p], True) if toks[p].val == "{" and p in m and m[p] < e else None
 def _safe_obj_mut_sites(toks: list[Tok], m: dict[int, int], is_ts: bool, bad_roots: set[str]) -> set[int]:
     n, var_names, reassigned, c_ids, safe = len(toks), set(), set(), set(), set(); ci = 0
     while ci < n:
@@ -569,7 +614,7 @@ def _safe_obj_mut_sites(toks: list[Tok], m: dict[int, int], is_ts: bool, bad_roo
                 be = _stmt_end(toks, bs, e, m, is_ts, True); _scan(bs, be, benv); k = be; continue
             if t.val == "(" and k in m and m[k] < e:
                 prev = toks[k - 1].val if k > 0 else ""
-                if prev not in _CTRL_KW and (fb := _fn_body_after_paren(toks, m[k], e, m, is_ts)) is not None:
+                if prev not in _CTRL_KW and (fb := _fn_body_after_paren(toks, k, m[k], e, m, is_ts)) is not None:
                     benv = {**env, **{toks[pi].val: False for pi in _param_bind_idxs(toks, k, m[k], m, is_ts)}}
                     _scan(fb[0], fb[1], benv); k = fb[1] + int(fb[2]); continue
             if t.kind == "id" and t.val in _SAFE_OBJ_MUT_CALLS and k >= 2 and toks[k - 1].val == "." and toks[k - 2].val in ("Object", "Reflect") and _is_bare(toks, k - 2) and toks[k - 2].val not in bad_roots and k + 1 < e and toks[k + 1].val == "(" and k + 1 in m and m[k + 1] < e:
