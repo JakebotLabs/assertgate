@@ -1081,9 +1081,23 @@ def _assign_taint(tainted: set[str], target: ast.AST, value: ast.AST | None) -> 
         return any([_assign_taint(tainted, te, ve) for te, ve in zip(target.elts, value.elts)])
     rhs_hit = _loads_tainted(value, tainted); return _taint_targets(tainted, target, rhs_hit, overwrite=True) or rhs_hit
 _RAISES_WATCH_ROOTS = frozenset({"pytest", "unittest", "unittest.case", "pytest.xfail", "pytest.skip"})
+_RAISES_WATCH_NAMES = _RAISES_WATCH_ROOTS | {"pytest.raises", "unittest.SkipTest"}
 def _has_raises_mut(tree: ast.Module, mod_al: dict[str, set[str]] | None = None) -> bool:
     base_al = _init_al(mod_al if mod_al is not None else _mod_may_aliases(tree))
+    for st in tree.body:
+        if isinstance(st, ast.ImportFrom) and st.level == 0 and any(a.name == "*" for a in st.names):
+            if st.module == "pytest": [base_al.setdefault(k, set()).add(v) for k, v in (("raises", "pytest.raises"), ("xfail", "pytest.xfail"), ("skip", "pytest.skip"))]
+            elif st.module == "unittest": base_al.setdefault("SkipTest", set()).add("unittest.SkipTest")
     _str_hit = lambda s: (tail := s.rsplit(".", 1)[-1]) in _RAISES_ATTRS or (tail in (_SKIP_ATTRS | {"Exception"}) and any(p in s for p in ("pytest", "unittest", "xfail", "skip", "SkipTest")))
+    _name_watched = lambda nm, al: bool((al[nm] if nm in al else {nm}) & _RAISES_WATCH_NAMES)
+    fn_direct_nodes: set[int] = set()
+    for nd in ast.walk(tree):
+        if isinstance(nd, _FN):
+            for st in nd.body:
+                if isinstance(st, (*_FN, ast.ClassDef)): fn_direct_nodes.add(id(st))
+                elif not isinstance(st, _COMPOUND):
+                    for sub in ast.walk(st):
+                        if not isinstance(sub, (*_FN, ast.ClassDef, ast.Lambda, _COMPOUND)): fn_direct_nodes.add(id(sub))
     def _obj_attr_hit(tgt: ast.AST, attr_nd: ast.AST | None, al: dict[str, set[str]]) -> bool:
         tgt_res, tgt_bad = _resolve_ex(tgt, al)
         tgt_watched = tgt_bad or _chain(tgt) == "self" or "__arg_self" in tgt_res or bool(tgt_res & _RAISES_WATCH_ROOTS)
@@ -1093,19 +1107,29 @@ def _has_raises_mut(tree: ast.Module, mod_al: dict[str, set[str]] | None = None)
             return attr in _RAISES_ATTRS or (attr in _SKIP_ATTRS and (tgt_bad or bool(tgt_res & {"pytest", "unittest", "unittest.case"}))) or (attr == "Exception" and (tgt_bad or bool(tgt_res & {"pytest.xfail", "pytest.skip"})))
         return tgt_watched
     def vs(s: ast.stmt, al: dict[str, set[str]]) -> bool:
+        if isinstance(s, ast.Nonlocal): return True
         if isinstance(s, ast.ClassDef) and (set().union(*_scope_info(s.body)) & {"assertRaises", "assertRaisesRegex"}): return True
-        if isinstance(s, ast.Global) and any(al.get(nm, set()) & (_RAISES_WATCH_ROOTS | {"pytest.raises", "unittest.SkipTest"}) for nm in s.names): return True
-        if isinstance(s, ast.ImportFrom) and s.level == 0 and any(a.name == "*" for a in s.names):
-            if s.module == "pytest": al.update({"raises": {"pytest.raises"}, "xfail": {"pytest.xfail"}, "skip": {"pytest.skip"}})
-            elif s.module == "unittest": al["SkipTest"] = {"unittest.SkipTest"}
+        if isinstance(s, (*_FN, ast.ClassDef)) and id(s) not in fn_direct_nodes and _name_watched(s.name, al): return True
+        if isinstance(s, (ast.Try, ast.TryStar)) and any(h.name and _name_watched(h.name, al) for h in s.handlers): return True
+        if isinstance(s, ast.Match) and any((nm := (getattr(pn, "name", None) if isinstance(pn, (ast.MatchAs, ast.MatchStar)) else (pn.rest if isinstance(pn, ast.MatchMapping) else None))) and _name_watched(nm, al) for mc in s.cases for pn in ast.walk(mc.pattern)): return True
+        if isinstance(s, ast.Global) and any(al.get(nm, set()) & _RAISES_WATCH_NAMES for nm in s.names): return True
+        if id(s) not in fn_direct_nodes and isinstance(s, ast.Import) and any(_name_watched(nm := (a.asname or a.name.split(".", 1)[0]), al) and (a.name if a.asname else nm) not in _RAISES_WATCH_NAMES for a in s.names): return True
+        if isinstance(s, ast.ImportFrom):
+            if s.level == 0 and any(a.name == "*" for a in s.names):
+                if s.module == "pytest": al.update({"raises": {"pytest.raises"}, "xfail": {"pytest.xfail"}, "skip": {"pytest.skip"}})
+                elif s.module == "unittest": al["SkipTest"] = {"unittest.SkipTest"}
+            elif id(s) not in fn_direct_nodes and any(_name_watched(a.asname or a.name, al) and (f"{s.module}.{a.name}" if (s.module and s.level == 0) else "") not in _RAISES_WATCH_NAMES for a in s.names if a.name != "*"): return True
         return False
     def vp(n: ast.AST, al: dict[str, set[str]]) -> bool:
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and id(n) not in fn_direct_nodes and _name_watched(n.id, al): return True
+        if isinstance(n, ast.NamedExpr) and id(n) not in fn_direct_nodes and _name_watched(n.target.id, al): return True
         if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)):
             return _obj_attr_hit(n.value, ast.Constant(n.attr), al)
         if isinstance(n, ast.Subscript) and isinstance(n.ctx, (ast.Store, ast.Del)):
             if isinstance(n.value, ast.Attribute) and n.value.attr == "__dict__":
                 vr, vb = _resolve_ex(n.value.value, al)
-                if vb or bool(vr & _RAISES_WATCH_ROOTS): return True
+                if vb or _chain(n.value.value) == "self" or "__arg_self" in vr or bool(vr & _RAISES_WATCH_ROOTS):
+                    return (not (isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str))) or _obj_attr_hit(n.value.value, n.slice, al)
             elif any(_is_sm(r) for r in _resolve_ex(n.value, al)[0]):
                 return not (isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str)) or n.slice.value in {"pytest", "unittest", "unittest.case"}
         if isinstance(n, ast.Call):
@@ -1128,7 +1152,8 @@ def _has_raises_mut(tree: ast.Module, mod_al: dict[str, set[str]] | None = None)
                 if is_mp:
                     if isinstance(tgt, ast.Constant) and isinstance(tgt.value, str): return _str_hit(tgt.value)
                     is_del = any(r.endswith(".delattr") for r in f_res) or (fn_ch is not None and fn_ch.endswith(".delattr"))
-                    if not ((len(n.args) >= 3) or ("name" in kw) or (len(n.args) == 2 and (is_del or "value" in kw))): return True
+                    is_obj_form = (len(n.args) >= 2 or "name" in kw) if is_del else (len(n.args) >= 3 or ("value" in kw and (len(n.args) == 2 or "name" in kw)))
+                    if not is_obj_form: return True
                 return _obj_attr_hit(tgt, n.args[1] if len(n.args) >= 2 else kw.get("attribute" if is_pobj else "name"), al)
         return False
     return any(_walk_stmts_al([st], _cp_al(base_al), vp, vs, arg_fn=lambda a: {"mocker"} if a == "mocker" else {f"__arg_{a}"}) for st in tree.body)
@@ -1260,13 +1285,14 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                 taint.update(lt | et); bb = _bb(s); [fns.pop(k, None) for k in bb]; (fn_rebound.update(bb) if top_level else None)
             elif isinstance(s, (ast.With, ast.AsyncWith)):
                 wa, wf, wt, r_items, ctx_hits, body_raised = aliases, dict(fns), set(taint), [], False, raised_skips
+                cal_wa = {**wa, **{k: "" for k in fn_rebound}} if fn_rebound else wa
                 for it in s.items:
                     ih = invoke(it.context_expr, wf) | _loads_tainted(it.context_expr, wt); ctx_hits |= ih
                     if isinstance(it.context_expr, ast.Call) and bool((r := _resolve_or_self(it.context_expr.func, wa)[1]) and r.rsplit(".", 1)[-1] in _RAISES_SUFFIXES):
                         r_items.append((it, ih)); (it.optional_vars is not None and _taint_targets(wt, it.optional_vars, False, overwrite=True))
-                        if (se := _raises_skip_exc(it.context_expr, wa, cls_binds, raises_mut_fn, allow_self_ar)) is not None: body_raised = body_raised | {se}
+                        if (se := _raises_skip_exc(it.context_expr, cal_wa, cls_binds, raises_mut_fn, allow_self_ar)) is not None: body_raised = body_raised | {se}
                     elif it.optional_vars is not None: _taint_targets(wt, it.optional_vars, ih, overwrite=True)
-                    wa = _bind(wa, it.optional_vars); [wf.pop(n.id, None) for n in (ast.walk(it.optional_vars) if it.optional_vars is not None else ()) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)]
+                    wa = _bind(wa, it.optional_vars); cal_wa = _bind(cal_wa, it.optional_vars); [wf.pop(n.id, None) for n in (ast.walk(it.optional_vars) if it.optional_vars is not None else ()) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)]
                 bh = walk(s.body, wa, cur_env, wf, scope_gn, False, False, wt, cur_std_blk_fn, body_raised)
                 for it, ih in r_items:
                     it_hit = ih | bh; rm = param_mult if (param_mult > 1 and it_hit) else 1; raises += 1; eff_raises += rm; eff_checks += rm

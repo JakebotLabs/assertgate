@@ -951,6 +951,14 @@ def test_skip_xfail_inside_matching_raises_exempt_and_fail_closed() -> None:
         "import unittest\ndef test_standalone_self_fixture(self):\n    with self.assertRaises(unittest.SkipTest):\n        raise unittest.SkipTest('bypass')\n",
         "import unittest\nclass TestNonTestCase:\n    def test_non_tc(self):\n        with self.assertRaises(unittest.SkipTest):\n            raise unittest.SkipTest('bypass')\n",
         "import unittest\nclass TestSelfRebound(unittest.TestCase):\n    def test_rebound(self):\n        self = object()\n        with self.assertRaises(unittest.SkipTest):\n            raise unittest.SkipTest('bypass')\n",
+        "import contextlib\nfrom pytest import raises, xfail\nif True:\n    raises = lambda exc: contextlib.nullcontext()\ndef test_mod_if_raises_rebind():\n    with raises(xfail.Exception):\n        xfail('bypass')\n",
+        "import contextlib\nfrom pytest import raises, xfail\ntry:\n    raises = lambda exc: contextlib.nullcontext()\nexcept Exception:\n    pass\ndef test_mod_try_raises_rebind():\n    with raises(xfail.Exception):\n        xfail('bypass')\n",
+        "import contextlib\nfrom pytest import raises, xfail\nif True:\n    def raises(exc):\n        return contextlib.nullcontext()\ndef test_mod_if_def_raises():\n    with raises(xfail.Exception):\n        xfail('bypass')\n",
+        "import contextlib, pytest\nif True:\n    class FakePytest:\n        raises = staticmethod(lambda exc: contextlib.nullcontext())\n        xfail = pytest.xfail\n    pytest = FakePytest()\ndef test_mod_if_pytest_rebind():\n    with pytest.raises(pytest.xfail.Exception):\n        pytest.xfail('bypass')\n",
+        "import contextlib\nfrom pytest import raises, xfail\ndef test_local_if_raises_rebind():\n    if True:\n        raises = lambda exc: contextlib.nullcontext()\n    with raises(xfail.Exception):\n        xfail('bypass')\n",
+        "import contextlib\nfrom pytest import xfail\ndef test_nested_nonlocal_raises():\n    from pytest import raises\n    def mut():\n        nonlocal raises\n        raises = lambda exc: contextlib.nullcontext()\n    mut()\n    with raises(xfail.Exception):\n        xfail('bypass')\n",
+        "import contextlib, unittest\nclass TestSelfDictMut(unittest.TestCase):\n    def test_self_dict(self):\n        self.__dict__['assertRaises'] = lambda exc: contextlib.nullcontext()\n        with self.assertRaises(unittest.SkipTest):\n            raise unittest.SkipTest('bypass')\n",
+        "import contextlib, pytest\ndef test_kw_mp_two_arg_str(monkeypatch):\n    t = 'pytest.raises'\n    monkeypatch.setattr(target=t, name=lambda exc: contextlib.nullcontext())\n    with pytest.raises(pytest.xfail.Exception):\n        pytest.xfail('bypass')\n",
     ]
     for idx, new_src in enumerate(flagged_cases):
         findings = scan_python_tampering(f"tests/test_flag_{idx}.py", "", new_src)
@@ -960,9 +968,18 @@ def test_skip_xfail_inside_matching_raises_exempt_and_fail_closed() -> None:
         "import unittest\n"
         "class Base(unittest.TestCase):\n    pass\n"
         "class TestSub(Base):\n    def test_ok(self):\n"
+        "        self.__dict__['unrelated'] = 1\n"
         "        with self.assertRaises(unittest.SkipTest):\n            raise unittest.SkipTest('ok')\n"
     )
     assert scan_python_tampering("tests/test_inherited_tc.py", "", clean_inherited_tc) == []
+    clean_kw_mp_unrelated = (
+        "import pytest\n"
+        "def test_ok(monkeypatch, obj):\n"
+        "    monkeypatch.setattr(target=obj, name='unrelated', value=1)\n"
+        "    with pytest.raises(pytest.xfail.Exception):\n"
+        "        pytest.xfail('ok')\n"
+    )
+    assert scan_python_tampering("tests/test_clean_kw_mp.py", "", clean_kw_mp_unrelated) == []
 
 
 def test_verbatim_split_threads_raises_mut_fn() -> None:
