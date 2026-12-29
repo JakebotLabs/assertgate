@@ -581,36 +581,44 @@ def _is_wrapped_lit_obj(u: list[Tok]) -> bool:
             d -= 1
             if d == 0: return idx == len(u) - 1 and t.val == end_ch
     return False
-def _eval_skip_cond(expr: list[Tok]) -> bool | None:
+def _eval_skip_cond(expr: list[Tok]) -> str:
     u = _unwrap(expr)
-    if not u: return True
+    if not u: return "bad"
     d = 0
     for t in u:
         if t.kind == "punc" and t.val in "([{": d += 1
-        elif t.kind == "punc" and t.val in ")]}": d -= 1
-        elif d == 0 and t.kind in ("op", "punc") and t.val in _SKIP_BAD_D0: return True
-    if d != 0: return True
-    if not (or_parts := _split_d0(u, frozenset({"||"}))): return True
+        elif t.kind == "punc" and t.val in ")]}":
+            d -= 1
+            if d < 0: return "bad"
+        elif d == 0 and t.kind in ("op", "punc") and t.val in _SKIP_BAD_D0: return "bad"
+    if d != 0: return "bad"
+    if not (or_parts := _split_d0(u, frozenset({"||"}))): return "bad"
     if len(or_parts) > 1:
         vals = [_eval_skip_cond(p) for _, p in or_parts]
-        return True if any(v is True for v in vals) else (False if all(v is False for v in vals) else None)
+        if "bad" in vals: return "bad"
+        return "true" if "true" in vals else ("false" if all(v == "false" for v in vals) else "cond")
     if len(and_parts := _split_d0(u, frozenset({"&&"}))) > 1:
         vals = [_eval_skip_cond(p) for _, p in and_parts]
-        return False if any(v is False for v in vals) else (True if all(v is True for v in vals) else None)
+        if "bad" in vals: return "bad"
+        return "false" if "false" in vals else ("true" if all(v == "true" for v in vals) else "cond")
     if len(eq_parts := _split_d0(u, _SKIP_EQ_OPS)) == 2:
         lhs, (op, rhs) = eq_parts[0][1], eq_parts[1]
+        if not lhs or not rhs: return "bad"
         neg, la, lb = op in ("!==", "!="), _lit_val(lhs), _lit_val(rhs)
-        if la is not None and lb is not None and (la[0] == lb[0] or op in ("===", "!==")): return (la != lb) if neg else (la == lb)
-        if not neg and _is_hollow_eq(lhs, rhs): return True
-        return None
+        if la is not None and lb is not None and (la[0] == lb[0] or (la[0] in ("num", "negzero") and lb[0] in ("num", "negzero")) or op in ("===", "!==")):
+            eq_res = _lit_eq(la, lb)
+            return ("false" if eq_res else "true") if neg else ("true" if eq_res else "false")
+        if not neg and _is_hollow_eq(lhs, rhs): return "true"
+        return "cond"
     if u[0].kind == "op" and u[0].val == "!" and len(u) >= 2:
-        return None if (inner := _eval_skip_cond(u[1:])) is None else (not inner)
+        inner = _eval_skip_cond(u[1:])
+        return "false" if inner == "true" else ("true" if inner == "false" else inner)
     if len(u) >= 3 and u[0].kind == "id" and u[0].val == "Boolean" and u[1].kind == "punc" and u[1].val == "(" and u[-1].kind == "punc" and u[-1].val == ")":
         inner_toks = _unwrap(u[1:])
-        if inner_toks is not u[1:]: return False if not inner_toks else _eval_skip_cond(inner_toks)
-    if (lv := _lit_val(u)) is not None: return _is_truthy(lv)
-    if (len(u) == 1 and u[0].kind in ("str", "tpl")) or _is_wrapped_lit_obj(u): return True
-    return None
+        if inner_toks is not u[1:]: return "false" if not inner_toks else _eval_skip_cond(inner_toks)
+    if (lv := _lit_val(u)) is not None: return "true" if _is_truthy(lv) else "false"
+    if (len(u) == 1 and u[0].kind in ("str", "tpl")) or _is_wrapped_lit_obj(u): return "true"
+    return "cond"
 def _is_nonempty_str_arg(expr: list[Tok]) -> bool:
     u = _unwrap(expr)
     return len(u) == 1 and (s := unquote_str(u[0])) is not None and bool(s.strip())
@@ -618,7 +626,7 @@ def _rt_skip_counts(recv: str, meth: str, args: list[list[Tok]], eff_fn) -> tupl
     if not args: return 1, 1
     if recv == "test" and meth in ("skip", "fixme") and len(args) == 2 and _is_nonempty_str_arg(args[1]):
         ev = _eval_skip_cond(eff_fn(args[0]))
-        return (0, 0) if ev is False else ((1, 0) if ev is None else (1, 1))
+        return (0, 0) if ev == "false" else ((1, 0) if ev == "cond" else (1, 1))
     hit = int((len(args[0]) == 1 and unquote_str(args[0][0]) is not None) or (lv := _lit_val(args[0])) is None or _is_truthy(lv))
     return hit, hit
 def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool, extra_env: dict[str, list[Tok]] | None = None, only_set: set[int] | None = None, call_env: dict[str, list[Tok]] | None = None, st_roots: dict[str, int] | None = None):

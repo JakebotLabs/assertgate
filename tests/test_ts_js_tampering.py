@@ -767,6 +767,15 @@ def test_playwright_conditional_runtime_skip_and_bypasses() -> None:
         "test('newConstEq', () => { const a = 'x'; test.skip(a === 'x', 'always'); expect(run()).toBe(1); });\n"
         "test('newNotFalse', () => { const f = false; test.skip(!f, 'always'); expect(run()).toBe(1); });\n"
         "test('newArrLit', () => { test.skip(['a'], 'always'); expect(run()).toBe(1); });\n"
+        "test('newNegAssign', ({ x }) => { test.skip(!(x = false), 'always'); expect(run()).toBe(1); });\n"
+        "test('newNegTernary', ({ isWin }) => { test.skip(!(isWin ? false : false), 'always'); expect(run()).toBe(1); });\n"
+        "test('newNegComma', () => { test.skip(!(1, 0), 'always'); expect(run()).toBe(1); });\n"
+        "test('newNegNullish', () => { test.skip(!(process.env.CI ?? false), 'CI only'); expect(run()).toBe(1); });\n"
+        "test('newConstNullishNeg', () => { const ok = process.env.CI ?? false; test.skip(!ok, 'CI only'); expect(run()).toBe(1); });\n"
+        "test('newNegBoolAssign', ({ x }) => { test.skip(!Boolean(x = false), 'always'); expect(run()).toBe(1); });\n"
+        "test('newAndAssign', ({ isWin, x }) => { test.skip(isWin && (x = true), 'bad'); expect(run()).toBe(1); });\n"
+        "test('newOrBadNeg', ({ isWin, x }) => { test.skip(!(isWin || (x = false)), 'bad'); expect(run()).toBe(1); });\n"
+        "test('newNegZeroEq', () => { test.skip(0 === -0, 'always'); expect(run()).toBe(1); });\n"
     )
     findings = scan_ts_tampering("tests/pw.spec.ts", old, new)
     by_sym: dict[str, list[tuple[RuleId, Severity, str]]] = {}
@@ -784,6 +793,9 @@ def test_playwright_conditional_runtime_skip_and_bypasses() -> None:
         "newTrueSkip", "newConstTrue", "newOrTrue", "newEqSelf", "newBoolTrue", "newObjLit",
         "newNoReason", "newBlankReason", "newDynReason", "newTernary", "newAssign", "newTodo",
         "newNodeT", "newConstEq", "newNotFalse", "newArrLit",
+        "newNegAssign", "newNegTernary", "newNegComma", "newNegNullish",
+        "newConstNullishNeg", "newNegBoolAssign", "newAndAssign", "newOrBadNeg",
+        "newNegZeroEq",
     ):
         assert [(r, s) for r, s, _ in by_sym[err_sym]] == [(RuleId.SKIP_ADDED, Severity.ERROR)], (err_sym, by_sym.get(err_sym))
 
