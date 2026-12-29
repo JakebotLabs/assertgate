@@ -19,7 +19,7 @@ _SAFE_OBJ_MUT_CALLS = frozenset({"defineProperty", "defineProperties", "setProto
 _SAFE_FRESH_CTORS = frozenset({"Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "AggregateError"})
 _MUT_ROOT_NAMES = _SAFE_FRESH_CTORS | {"Object", "Reflect"}
 _TS_ONLY_PREV = frozenset({"as", "is", "|", "&", "<"})
-_ARROW_PREV_KW = frozenset({"async", "return", "throw", "yield", "await", "typeof", "void", "delete", "in", "of", "else", "case", "default", "export", "new", "extends", "satisfies", "as"})
+_ARROW_PREV_KW = frozenset({"async", "return", "throw", "yield", "of", "else", "case"})
 def _is_bare(toks: list[Tok], i: int) -> bool: return i == 0 or toks[i - 1].kind not in ("punc", "op") or toks[i - 1].val not in (".", "?.")
 def _is_st_spec(spec: str | None) -> bool: return bool(spec) and (spec == "supertest" or spec.startswith("supertest/"))
 def _skip_ts_ret_back(toks: list[Tok], k: int, rm: dict[int, int], is_ts: bool) -> int:
@@ -233,11 +233,20 @@ def _pparams(toks: list[Tok], op: int, cp: int, m: dict[int, int], is_ts: bool) 
     return [x for x in out if x]
 def _skip_ts_ret_fwd(toks: list[Tok], p: int, e: int, m: dict[int, int], is_ts: bool, allow_arrow: bool = False) -> int:
     if not (is_ts and p < e and toks[p].val == ":"): return p
-    st, p, want = p, p + 1, True
+    st, p, want, gd = p, p + 1, True, 0
     while p < e:
         tv = toks[p].val
-        if tv in (";", ")", "]", "}") or (not want and (tv in ("{", ",", "=") or (allow_arrow and tv == "=>") or (p > st + 1 and toks[p].line > toks[p - 1].line and tv not in (_CONT_OPS | {"|", "&"}) and toks[p - 1].val not in (_CONT_OPS | {"|", "&"})))): break
-        if tv in ("|", "&", "?", ":", ".", "?.") or (tv == "=>" and not allow_arrow) or (toks[p].kind == "id" and toks[p].val in _RET_TYPE_KW): want, p = True, p + 1
+        if gd > 0:
+            if tv in ("{", "[", "("):
+                if p not in m: return e
+                p = m[p] + 1
+            elif tv in (")", "]", "}", ";"): break
+            elif toks[p].kind == "op" and tv == "<": gd += 1; p += 1
+            elif toks[p].kind == "op" and tv in (">", ">>", ">>>"): gd = max(0, gd - len(tv)); want = gd > 0; p += 1
+            else: p += 1
+        elif tv in (";", ")", "]", "}") or (not want and (tv in ("{", ",", "=") or (allow_arrow and tv == "=>") or (p > st + 1 and toks[p].line > toks[p - 1].line and tv not in (_CONT_OPS | {"|", "&"}) and toks[p - 1].val not in (_CONT_OPS | {"|", "&"})))): break
+        elif toks[p].kind == "op" and tv == "<": gd, p = 1, p + 1
+        elif tv in ("|", "&", "?", ":", ".", "?.") or (tv == "=>" and not allow_arrow) or (toks[p].kind == "id" and toks[p].val in _RET_TYPE_KW): want, p = True, p + 1
         elif tv not in ("{", "[", "(") or p in m: want, p = False, _step(toks, p, m, is_ts)
         else: return e
     return p
@@ -469,9 +478,19 @@ def _has_early_exit(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: b
     return False
 def _pat_ids(toks: list[Tok], a: int, b: int) -> set[str]:
     return {toks[j].val for j in range(a, b + 1) if toks[j].kind == "id" and (j == b or toks[j + 1].val != ":")}
+def _encl_brace(toks: list[Tok], k: int) -> int:
+    d = 0
+    while k >= 0:
+        tk = toks[k]
+        if tk.kind == "punc" and tk.val in "})]": d += 1
+        elif tk.kind == "punc" and tk.val in "{([":
+            if d == 0: return k
+            d -= 1
+        k -= 1
+    return -1
 def _is_ts_type_colon(toks: list[Tok], c_idx: int, m: dict[int, int], rm: dict[int, int], is_ts: bool) -> bool:
     if not is_ts or c_idx <= 0 or toks[c_idx].val != ":": return False
-    d, k = 0, c_idx - 1
+    d, k, n = 0, c_idx - 1, len(toks)
     while k >= 0:
         tk = toks[k]
         if tk.kind == "punc" and tk.val in "})]": d += 1
@@ -481,17 +500,25 @@ def _is_ts_type_colon(toks: list[Tok], c_idx: int, m: dict[int, int], rm: dict[i
         elif d == 0 and tk.kind == "op" and tk.val == "?" and k < c_idx - 1: return False
         elif d == 0 and tk.val in (";", "=", "=>"): break
         k -= 1
+    def _is_tb() -> bool:
+        eb = k if k >= 0 and toks[k].val == "{" else _encl_brace(toks, k)
+        return eb >= 0 and toks[eb].val == "{" and eb in m and ((eb >= 2 and toks[eb - 1].kind == "id" and toks[eb - 2].kind == "id" and toks[eb - 2].val == "interface") or (eb >= 3 and toks[eb - 1].val == "=" and toks[eb - 2].kind == "id" and toks[eb - 3].kind == "id" and toks[eb - 3].val == "type") or (eb >= 1 and toks[eb - 1].val == ":" and _is_ts_type_colon(toks, eb - 1, m, rm, is_ts)))
     if toks[c_idx - 1].val == ")" and (c_idx - 1) in rm:
-        pv = toks[rm[c_idx - 1] - 1].val if rm[c_idx - 1] > 0 else ""
-        return pv not in _CTRL_KW and pv != "case"
-    is_fn_p = k >= 0 and toks[k].val == "(" and k in m and ((toks[k - 1].val if k > 0 else "") == "catch" or ((toks[k - 1].val if k > 0 else "") not in _CTRL_KW and m[k] + 1 < len(toks) and toks[m[k] + 1].val in ("=>", "{", ":")))
+        lp = rm[c_idx - 1]
+        if lp > 0 and (toks[lp - 1].val in _CTRL_KW or toks[lp - 1].val == "case"): return False
+        if _can_be_arrow(toks, lp) and (ea := _skip_ts_ret_fwd(toks, c_idx, n, m, is_ts, True)) < n and toks[ea].val == "=>": return True
+        q, er = _prev_before_generic(toks, lp), _skip_ts_ret_fwd(toks, c_idx, n, m, is_ts, False)
+        is_fn_kw = q >= 0 and toks[q].kind == "id" and ((toks[q].val == "function" and _is_bare(toks, q)) or (q > 0 and toks[q - 1].kind == "id" and _is_bare(toks, q - 1) and toks[q - 1].val in ("function", "declare", "abstract")) or (q >= 2 and toks[q - 1].val == "*" and toks[q - 2].kind == "id" and toks[q - 2].val == "function" and _is_bare(toks, q - 2)))
+        hdr_ok = is_fn_kw or ((k < 0 or toks[k].val in (";", "{")) and ((lp > 0 and toks[lp - 1].val in ("{", ";", ",", "<", "]")) or (q >= 0 and toks[q].kind == "id" and toks[q].val not in _CTRL_KW and toks[q].val != "case" and (q == 0 or toks[q - 1].val not in (".", "?.")))))
+        return hdr_ok and ((er < n and toks[er].val == "{") or ((is_fn_kw or _is_tb()) and (er >= n or toks[er].val in (";", ",", "}") or toks[er].line > toks[er - 1].line)))
+    is_fn_p = k >= 0 and toks[k].val == "(" and k in m and ((toks[k - 1].val if k > 0 else "") == "catch" or ((toks[k - 1].val if k > 0 else "") not in _CTRL_KW and m[k] + 1 < n and toks[m[k] + 1].val in ("=>", "{", ":")))
     if toks[c_idx - 1].val in ("}", "]") and (c_idx - 1) in rm:
         po = rm[c_idx - 1]
         return (po > 0 and toks[po - 1].kind == "id" and toks[po - 1].val in ("const", "let", "var") and _is_bare(toks, po - 1)) or (is_fn_p and (po == k + 1 or toks[po - 1].val in (",", "...")))
     id_i = c_idx - 2 if toks[c_idx - 1].val == "?" and c_idx >= 2 else c_idx - 1
     if id_i < 0 or toks[id_i].kind != "id": return False
     if (id_i > 0 and toks[id_i - 1].kind == "id" and toks[id_i - 1].val in ("const", "let", "var") and _is_bare(toks, id_i - 1)) or (is_fn_p and (id_i == k + 1 or toks[id_i - 1].val in ("(", ",", "...") or (toks[id_i - 1].kind == "id" and toks[id_i - 1].val in _CLS_MODS))): return True
-    return k >= 0 and toks[k].val == "{" and k in m and ((k >= 2 and toks[k - 1].kind == "id" and toks[k - 2].kind == "id" and toks[k - 2].val == "interface") or (k >= 3 and toks[k - 1].val == "=" and toks[k - 2].kind == "id" and toks[k - 3].kind == "id" and toks[k - 3].val == "type") or (k >= 1 and toks[k - 1].val == ":" and _is_ts_type_colon(toks, k - 1, m, rm, is_ts)))
+    return _is_tb()
 def _mut_roots_unsafe(toks: list[Tok], m: dict[int, int], is_ts: bool) -> set[str]:
     bad: set[str] = set(); rm, n, i = {v: k for k, v in m.items()}, len(toks), 0
     while i < n:
@@ -547,7 +574,7 @@ def _is_fresh_expr(toks: list[Tok], a: int, b: int, m: dict[int, int], is_ts: bo
         if toks[a].val == "new" and a + 1 < b and toks[a + 1].kind == "id" and toks[a + 1].val in _SAFE_FRESH_CTORS and toks[a + 1].val not in bad_roots:
             return b - a == 2 or (a + 2 < b and toks[a + 2].val == "(" and m.get(a + 2) == b - 1)
     return False
-def _can_be_arrow(toks: list[Tok], op: int) -> bool:
+def _prev_before_generic(toks: list[Tok], op: int) -> int:
     q = op - 1
     if q >= 0 and toks[q].kind == "op" and toks[q].val in (">", ">>", ">>>"):
         gd, bd, q = len(toks[q].val), 0, q - 1
@@ -559,7 +586,10 @@ def _can_be_arrow(toks: list[Tok], op: int) -> bool:
                 bd -= 1
             elif bd == 0 and toks[q].kind == "op": gd += len(tv) if tv in (">", ">>", ">>>") else (-1 if tv == "<" else 0)
             q -= 1
-    return q < 0 or not (toks[q].val in ("]", "*") or (toks[q].kind == "id" and toks[q].val not in _ARROW_PREV_KW))
+    return q
+def _can_be_arrow(toks: list[Tok], op: int) -> bool:
+    q = _prev_before_generic(toks, op)
+    return q < 0 or not (toks[q].val in ("]", "*") or (toks[q].kind == "id" and toks[q].val not in _ARROW_PREV_KW and not (toks[q].val == "default" and q > 0 and toks[q - 1].kind == "id" and toks[q - 1].val == "export" and _is_bare(toks, q - 1))))
 def _fn_body_after_paren(toks: list[Tok], op: int, cp: int, e: int, m: dict[int, int], is_ts: bool) -> tuple[int, int, bool] | None:
     if (p := _skip_ts_ret_fwd(toks, cp + 1, e, m, is_ts, _can_be_arrow(toks, op))) >= e: return None
     if toks[p].val == "=>":
