@@ -937,8 +937,63 @@ def test_skip_xfail_inside_matching_raises_exempt_and_fail_closed() -> None:
         "import pytest\ndef test_dyn_mp(monkeypatch, attr):\n    monkeypatch.setattr(pytest, attr, lambda exc: None)\n    with pytest.raises(pytest.xfail.Exception):\n        pytest.xfail('dyn')\n",
         "import pytest\nfrom unittest.mock import patch\ndef test_patch_exc():\n    with patch.object(pytest.xfail, 'Exception', ValueError):\n        with pytest.raises(pytest.xfail.Exception):\n            pytest.xfail('exc')\n",
         "from pytest import raises, xfail\ndef test_alias_patch_exc(monkeypatch):\n    monkeypatch.setattr(xfail, 'Exception', ValueError)\n    with raises(xfail.Exception):\n        xfail('exc')\n",
+        "from pytest import raises, xfail\nxfail.Exception = ValueError\ndef test_from_import_attr_mut():\n    with raises(xfail.Exception):\n        xfail('exc')\n",
+        "import pytest as pt\npt.xfail.Exception = ValueError\ndef test_alias_mod_exc_mut():\n    with pt.raises(pt.xfail.Exception):\n        pt.xfail('exc')\n",
+        "import pytest as pt\npt.xfail = lambda msg: None\ndef test_alias_mod_xfail_mut():\n    with pt.raises(pt.xfail.Exception):\n        pt.xfail('exc')\n",
+        "import unittest as ut\nut.SkipTest = ValueError\ndef test_alias_unittest_skiptest_mut():\n    with ut.TestCase().assertRaises(ut.SkipTest):\n        raise ut.SkipTest('exc')\n",
+        "import pytest as pt\nfrom unittest.mock import patch\ndef test_alias_patch_obj_mut():\n    with patch.object(pt.xfail, 'Exception', ValueError):\n        with pt.raises(pt.xfail.Exception):\n            pt.xfail('exc')\n",
+        "import pytest\nfrom unittest.mock import patch\ndef test_kw_patch_obj_mut():\n    with patch.object(target=pytest.xfail, attribute='Exception', new=ValueError):\n        with pytest.raises(pytest.xfail.Exception):\n            pytest.xfail('exc')\n",
+        "import pytest\ndef test_kw_mp_setattr_exc_mut(monkeypatch):\n    monkeypatch.setattr(target=pytest.xfail, name='Exception', value=ValueError)\n    with pytest.raises(pytest.xfail.Exception):\n        pytest.xfail('exc')\n",
+        "import pytest\ndef test_kw_mp_setattr_dyn_mut(monkeypatch, attr):\n    monkeypatch.setattr(target=pytest, name=attr, value=lambda exc: None)\n    with pytest.raises(pytest.xfail.Exception):\n        pytest.xfail('exc')\n",
         "import unittest\nclass TestOverride(unittest.TestCase):\n    def assertRaises(self, exc):\n        return None\n    def test_ov(self):\n        with self.assertRaises(unittest.SkipTest):\n            raise unittest.SkipTest('ov')\n",
+        "import unittest\nclass Base(unittest.TestCase):\n    def assertRaises(self, exc):\n        return None\nclass TestSub(Base):\n    def test_ov(self):\n        with self.assertRaises(unittest.SkipTest):\n            raise unittest.SkipTest('ov')\n",
+        "import unittest\nclass Base(unittest.TestCase):\n    assertRaises = lambda self, exc: None\nclass TestSub(Base):\n    def test_ov(self):\n        with self.assertRaises(unittest.SkipTest):\n            raise unittest.SkipTest('ov')\n",
+        "import unittest\ndef test_standalone_self_fixture(self):\n    with self.assertRaises(unittest.SkipTest):\n        raise unittest.SkipTest('bypass')\n",
+        "import unittest\nclass TestNonTestCase:\n    def test_non_tc(self):\n        with self.assertRaises(unittest.SkipTest):\n            raise unittest.SkipTest('bypass')\n",
+        "import unittest\nclass TestSelfRebound(unittest.TestCase):\n    def test_rebound(self):\n        self = object()\n        with self.assertRaises(unittest.SkipTest):\n            raise unittest.SkipTest('bypass')\n",
     ]
     for idx, new_src in enumerate(flagged_cases):
         findings = scan_python_tampering(f"tests/test_flag_{idx}.py", "", new_src)
         assert any(f.rule_id == RuleId.SKIP_ADDED and f.severity == Severity.ERROR for f in findings), f"flagged case {idx}: {findings}"
+
+    clean_inherited_tc = (
+        "import unittest\n"
+        "class Base(unittest.TestCase):\n    pass\n"
+        "class TestSub(Base):\n    def test_ok(self):\n"
+        "        with self.assertRaises(unittest.SkipTest):\n            raise unittest.SkipTest('ok')\n"
+    )
+    assert scan_python_tampering("tests/test_inherited_tc.py", "", clean_inherited_tc) == []
+
+
+def test_verbatim_split_threads_raises_mut_fn() -> None:
+    from assertgate.rules.python_tampering import _scan_python_tampering_moves
+    old_mut = (
+        "import pytest\n"
+        "def helper():\n    pytest.raises = lambda exc: None\n"
+        "def test_a():\n    assert 1 == 1\n"
+        "    with pytest.raises(pytest.xfail.Exception):\n        pytest.xfail('x')\n"
+    )
+    new_mut = (
+        "import pytest\n"
+        "def helper():\n    pytest.raises = lambda exc: None\n"
+        "def test_a():\n    assert 1 == 1\n"
+        "def test_b():\n"
+        "    with pytest.raises(pytest.xfail.Exception):\n        pytest.xfail('x')\n"
+    )
+    findings, _, _ = _scan_python_tampering_moves("tests/test_split_mut.py", old_mut, new_mut, autouse_ruled_out=True)
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.symbol == "test_a" for f in findings)
+    assert any(f.rule_id == RuleId.SKIP_ADDED and f.symbol == "test_b" for f in findings)
+
+    old_clean = (
+        "import pytest\n"
+        "def test_a():\n    assert 1 == 1\n"
+        "    with pytest.raises(pytest.xfail.Exception):\n        pytest.xfail('x')\n"
+    )
+    new_clean = (
+        "import pytest\n"
+        "def test_a():\n    assert 1 == 1\n"
+        "def test_b():\n"
+        "    with pytest.raises(pytest.xfail.Exception):\n        pytest.xfail('x')\n"
+    )
+    clean_findings, _, _ = _scan_python_tampering_moves("tests/test_split_clean.py", old_clean, new_clean, autouse_ruled_out=True)
+    assert clean_findings == []
