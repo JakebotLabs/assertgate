@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import Counter
 import math, re
 from assertgate.models import Finding, RuleId, Severity
-from assertgate.rules.ts_js_ast import _ASSERT_EQ, _ASSERT_IDS, _CALL_MODS, _DECL_PREV, _EQ_MATCHERS, _H_TYPE, _MOCK_MATCHERS, _SINON_CALLS, _SUITE_MODS, _SUITE_ROOTS, _TEST_MODS, _TEST_ROOTS, _arg_bounds, _assert_globals_mutated, _collect_outer_helpers, _eval_helper_asserts, _extract_cb, _file_mutated_names, _is_allowed, _is_bare, _is_chained_expect, _is_hollow_eq, _is_hollow_expect, _is_mock_expr, _is_truthy, _lit_val, _non_suite_end, _parse_num, _skip_tpl, _step, _supertest_roots, _unwrap
+from assertgate.rules.ts_js_ast import _ASSERT_EQ, _ASSERT_IDS, _CALL_MODS, _DECL_PREV, _EQ_MATCHERS, _H_TYPE, _MOCK_MATCHERS, _SINON_CALLS, _SUITE_MODS, _SUITE_ROOTS, _TEST_MODS, _TEST_ROOTS, _arg_bounds, _assert_globals_mutated, _collect_outer_helpers, _eval_helper_asserts, _extract_cb, _file_mutated_names, _is_allowed, _is_bare, _is_chained_expect, _is_hollow_eq, _is_hollow_expect, _is_mock_expr, _is_truthy, _lit_val, _non_suite_end, _param_bind_idxs, _parse_num, _skip_stmt_body, _skip_tpl, _skip_ts_ret_back, _step, _supertest_roots, _unwrap, _walk_decls
 from assertgate.rules.ts_js_lexer import Comment, Tok, is_ts_path, match_delims, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str
 _SKIP_TEST_A, _SKIP_SUITE_A, _SKIP_MODS, _OPT_KEYS = frozenset({"xit", "xtest", "fit", "ftest"}), frozenset({"xdescribe", "xsuite", "fdescribe", "fsuite"}), frozenset({"skip", "only", "fixme", "todo"}), frozenset({"skip", "only", "todo"})
 _STRONG_M = frozenset({"toBe", "toEqual", "toStrictEqual", "toMatchObject", "toHaveLength", "toHaveProperty", "toHaveText", "toHaveValue", "toBeNull", "toBeUndefined", "toBeNaN", "toBeEmpty", "toMatchSnapshot", "toMatchInlineSnapshot"})
@@ -82,15 +82,52 @@ def _mod_skip_info(mod: str, toks: list[Tok], s: int, e: int, m: dict[int, int],
     if mod not in ("skipIf", "runIf") or s >= e or toks[s].val != "(" or s not in m or not (args := split_args(toks, s, m[s], m, is_ts=is_ts)): return 0, None
     if (lv := _lit_val(args[0])) is not None: return int(_is_truthy(lv) if mod == "skipIf" else not _is_truthy(lv)), None
     return 1, (mod, tuple((x.kind, x.val) for x in _unwrap(args[0])))
-def _opts_skip(toks: list[Tok], a: int, b: int, m: dict[int, int], is_ts: bool) -> int:
-    if a >= b or toks[a].val != "{" or a not in m or m[a] != b - 1: return 0
-    hits = 0
+_SkipEnv = dict[str, tuple[list[Tok], int] | None]
+_CLASS_FN_EXPR_PREV = frozenset({"=", "(", "[", ",", ":", "?", "&&", "||", "??", "=>", "return", "throw", "yield", "await", "new", "typeof", "void", "!", "+", "-"}) | _NON_DECL
+def _resolve_skip_env(expr: list[Tok], env: _SkipEnv, uninit_lex: dict[str, int] | None = None, decl_pos: int = -1) -> tuple[list[Tok], int] | None:
+    if not env and not uninit_lex:
+        return None if len(expr) > 128 else (expr, 0)
+    out: list[Tok] = []
+    max_d = budget = 0
+    for idx, t in enumerate(expr):
+        if t.kind == "id" and _is_bare(expr, idx) and not (idx + 1 < len(expr) and expr[idx + 1].val == ":" and (idx == 0 or expr[idx - 1].val in ("{", ","))):
+            if t.val in env:
+                ent = env[t.val]
+                if ent is None or (nd := ent[1] + 1) > 4: return None
+                max_d = max(max_d, nd); rep = ent[0]
+                wrapped = rep if _is_simple_await_operand(rep) else [Tok("punc", "(", t.line, t.pos), *rep, Tok("punc", ")", t.line, t.pos)]
+                budget += len(wrapped)
+                if budget > 128: return None
+                out.extend(wrapped); continue
+            if uninit_lex is not None and uninit_lex.get(t.val, -1) >= decl_pos: return None
+        budget += 1
+        if budget > 128: return None
+        out.append(t)
+    return out, max_d
+def _opts_skip(toks: list[Tok], a: int, b: int, m: dict[int, int], is_ts: bool, const_env: _SkipEnv | None = None) -> tuple[int, int, list[tuple[str, tuple[tuple[str, str], ...]]]]:
+    if a >= b or toks[a].val != "{" or a not in m or m[a] != b - 1: return 0, 0, []
+    skips = uncond = 0; conds: list[tuple[str, tuple[tuple[str, str], ...]]] = []; cond_seen = False
     for ea, eb in _arg_bounds(toks, a, m[a], m, is_ts):
         if ea >= eb: continue
-        key, ke = (toks[ea].val, ea + 1) if toks[ea].kind == "id" and toks[ea].val in _OPT_KEYS else ((unquote_str(toks[ea]), ea + 1) if toks[ea].kind == "str" and unquote_str(toks[ea]) in _OPT_KEYS else ((unquote_str(toks[ea + 1]), ea + 3) if toks[ea].val == "[" and ea in m and m[ea] == ea + 2 and unquote_str(toks[ea + 1]) in _OPT_KEYS else (None, ea)))
-        if key is not None: hits += 1 if ke == eb else (int((lv := _lit_val(toks[ke + 1 : eb])) is None or _is_truthy(lv)) if toks[ke].val == ":" and ke + 1 < eb else 0)
-    return hits
-def _parse_tcall(toks: list[Tok], i: int, m: dict[int, int], is_ts: bool):
+        if cond_seen and (toks[ea].val == "..." or (toks[ea].val == "[" and not (ea in m and m[ea] == ea + 2 and toks[ea + 1].kind == "str" and unquote_str(toks[ea + 1]) is not None))):
+            return skips, skips, []
+        key, ke = (toks[ea].val, ea + 1) if toks[ea].kind == "id" and toks[ea].val in _OPT_KEYS else ((unquote_str(toks[ea]), ea + 1) if toks[ea].kind == "str" and unquote_str(toks[ea]) in _OPT_KEYS else ((unquote_str(toks[ea + 1]), ea + 3) if toks[ea].val == "[" and ea in m and m[ea] == ea + 2 and toks[ea + 1].kind == "str" and unquote_str(toks[ea + 1]) in _OPT_KEYS else (None, ea)))
+        if key is None: continue
+        if ke == eb: skips += 1; uncond += 1
+        elif toks[ke].val == ":" and ke + 1 < eb:
+            val = toks[ke + 1 : eb]
+            if key == "skip":
+                res = _resolve_skip_env(val, const_env or {})
+                eff = None if res is None else res[0]
+                ev = "bad" if eff is None else _eval_skip_cond(eff)
+                if ev == "false": continue
+                skips += 1
+                if ev == "cond" and eff is not None:
+                    cond_seen = True; conds.append(("skip", tuple((x.kind, x.val) for x in _unwrap(eff))))
+                else: uncond += 1
+            elif (lv := _lit_val(val)) is None or _is_truthy(lv): skips += 1; uncond += 1
+    return skips, uncond, conds
+def _parse_tcall(toks: list[Tok], i: int, m: dict[int, int], is_ts: bool, const_env: _SkipEnv | None = None):
     t = toks[i]
     if t.kind != "id" or t.val not in (_TEST_ROOTS | _SUITE_ROOTS | _SKIP_TEST_A | _SKIP_SUITE_A) or (i > 0 and toks[i - 1].val in _DECL_PREV): return None
     is_suite, uncond_sk, j, mods = t.val in (_SUITE_ROOTS | _SKIP_SUITE_A), int(t.val in (_SKIP_TEST_A | _SKIP_SUITE_A)), i + 1, []
@@ -106,10 +143,10 @@ def _parse_tcall(toks: list[Tok], i: int, m: dict[int, int], is_ts: bool):
     if j >= len(toks) or toks[j].val != "(" or j not in m or not (args := _arg_bounds(toks, j, m[j], m, is_ts)): return None
     kind, csig = ("suite" if is_suite else "test"), tuple(conds)
     if len(args) == 1 and (cb := _extract_cb(toks, *args[0], m, is_ts)): return (kind, "<anonymous>", (cb[0], cb[1]), m[j] + 1, skips, t.line, csig, uncond_sk, (cb[4], tuple(cb[3])))
-    if len(args) == 2 and (cb := _extract_cb(toks, *args[1], m, is_ts)): osk = _opts_skip(toks, *args[0], m, is_ts); return (kind, _label(toks, *args[0]), (cb[0], cb[1]), m[j] + 1, skips + osk, t.line, csig, uncond_sk + osk, (cb[4], tuple(cb[3])))
+    if len(args) == 2 and (cb := _extract_cb(toks, *args[1], m, is_ts)): osk, ousk, oconds = _opts_skip(toks, *args[0], m, is_ts, const_env); return (kind, _label(toks, *args[0]), (cb[0], cb[1]), m[j] + 1, skips + osk, t.line, (*csig, *oconds), uncond_sk + ousk, (cb[4], tuple(cb[3])))
     if len(args) >= 3:
         for ci, oi in ((1, 2), (2, 1)):
-            if (cb := _extract_cb(toks, *args[ci], m, is_ts)): osk = _opts_skip(toks, *args[oi], m, is_ts); return (kind, _label(toks, *args[0]), (cb[0], cb[1]), m[j] + 1, skips + osk, t.line, csig, uncond_sk + osk, (cb[4], tuple(cb[3])))
+            if (cb := _extract_cb(toks, *args[ci], m, is_ts)): osk, ousk, oconds = _opts_skip(toks, *args[oi], m, is_ts, const_env); return (kind, _label(toks, *args[0]), (cb[0], cb[1]), m[j] + 1, skips + osk, t.line, (*csig, *oconds), uncond_sk + ousk, (cb[4], tuple(cb[3])))
     return None
 def _dead_spans(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool) -> list[tuple[int, int]]:
     decls, i = [], bs
@@ -140,7 +177,7 @@ def _skip_type(toks: list[Tok], pos: int, be: int, m: dict[int, int], is_ts: boo
     return q
 def _stmt_rhs_end(toks: list[Tok], start: int, be: int, m: dict[int, int], is_ts: bool) -> int:
     r = start
-    while r < be and toks[r].val not in (";", ",", ")") and not (r > start and toks[r].line > toks[r - 1].line and toks[r - 1].val not in (",", "(", "[", "{", ".", "?.", "=>") and toks[r].val not in (".", "?.")): r = _step(toks, r, m, is_ts)
+    while r < be and toks[r].val not in (";", ",", ")", "}") and not (r > start and toks[r].line > toks[r - 1].line and toks[r - 1].val not in (",", "(", "[", "{", ".", "?.", "=>") and toks[r].val not in (".", "?.")): r = _step(toks, r, m, is_ts)
     return r
 def _pattern_ids(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool) -> list[tuple[str, bool]]:
     if s >= e: return []
@@ -585,11 +622,12 @@ def _eval_skip_cond(expr: list[Tok]) -> str:
     u = _unwrap(expr)
     if not u: return "bad"
     d = 0
-    for t in u:
+    for idx, t in enumerate(u):
         if t.kind == "punc" and t.val in "([{": d += 1
         elif t.kind == "punc" and t.val in ")]}":
             d -= 1
             if d < 0: return "bad"
+        elif (t.kind == "op" and t.val == "=>") or (t.kind == "id" and t.val == "function" and _is_bare(u, idx)): return "bad"
         elif d == 0 and t.kind in ("op", "punc") and t.val in _SKIP_BAD_D0: return "bad"
     if d != 0: return "bad"
     if not (or_parts := _split_d0(u, frozenset({"||"}))): return "bad"
@@ -697,15 +735,120 @@ def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: b
         if t.kind == "id" and t.val == "sinon" and _is_bare(toks, i) and i + 4 < be and toks[i + 1].val == "." and toks[i + 2].val == "assert" and toks[i + 3].val == "." and toks[i + 4].val in _SINON_CALLS: asserts += (only_set is None); i += 5; continue
         i += 1
     return asserts, raises, strong, slines, weak, skips, taut, equiv_res, res_alt_of, obj_meta, non_obj, mc_meta, nth_meta, uncond_skips
+def _fn_body_params(toks: list[Tok], i: int, s: int, e: int, m: dict[int, int], rm: dict[int, int], is_ts: bool) -> list[str] | None:
+    if i <= s or toks[i].val != "{" or i not in m or m[i] >= e: return None
+    if toks[i - 1].val == "=>":
+        p = _skip_ts_ret_back(toks, i - 2, rm, is_ts)
+        if p >= s and toks[p].val == ")" and p in rm: return [toks[k].val for k in _param_bind_idxs(toks, rm[p], p, m, is_ts)]
+        return [toks[p].val] if p >= s and toks[p].kind == "id" else []
+    p = (i - 1) if toks[i - 1].val == ")" and (i - 1) in rm else _skip_ts_ret_back(toks, i - 1, rm, is_ts)
+    if p < s or toks[p].val != ")" or p not in rm: return None
+    lp = rm[p]; pv = toks[lp - 1].val if lp > s else ""
+    if pv in ("if", "while", "switch", "with", "for", "catch", "case") or (pv == "await" and lp >= s + 2 and toks[lp - 2].val == "for"): return None
+    return [toks[k].val for k in _param_bind_idxs(toks, lp, p, m, is_ts)]
+def _cb_shadow_params(toks: list[Tok], i: int, e: int, cb: tuple[int, int, int, list[str], bool], m: dict[int, int], is_ts: bool) -> frozenset[str]:
+    j = i + (toks[i].kind == "id" and toks[i].val == "async")
+    if j < e and toks[j].kind == "id" and toks[j].val == "function":
+        j += 1 + (j + 1 < e and toks[j + 1].val == "*"); j += j < e and toks[j].kind == "id"
+    if is_ts and j < e and toks[j].val == "<" and (g := skip_generic(toks, j)) > j: j = g
+    if j < e and toks[j].val == "(" and j in m and m[j] < e: return frozenset(toks[k].val for k in _param_bind_idxs(toks, j, m[j], m, is_ts))
+    return frozenset(cb[3])
+_ARROW_PREV_KW = frozenset({"return", "yield", "await", "export", "default", "throw", "void", "typeof", "delete", "case", "in", "of", "instanceof", "else"})
+def _is_arrow_start(toks: list[Tok], idx: int, s: int, e: int, m: dict[int, int], is_ts: bool) -> bool:
+    t0 = toks[idx]
+    if t0.kind == "id": return _is_bare(toks, idx)
+    if (t0.val != "(" and not (is_ts and t0.val == "<")) or (idx > s and ((pv := toks[idx - 1]).val in (")", "]", "}", ".", "?.", "++", "--", ">", ">>", ">>>") or pv.kind in ("num", "str", "tpl", "regex") or (pv.kind == "id" and pv.val not in _ARROW_PREV_KW))): return False
+    g = idx if t0.val == "(" else skip_generic(toks, idx)
+    if (t0.val == "<" and g <= idx) or g >= e or toks[g].val != "(" or g not in m or m[g] + 1 >= e: return False
+    if toks[(k := m[g] + 1)].val == "=>": return True
+    if not is_ts or toks[k].val != ":" or (idx > s and toks[idx - 1].val == "?"): return False
+    k += 1
+    while k < e and toks[k].val not in (";", ",", "=", ")", "]", "}"):
+        if toks[k].val == "=>": return True
+        k = _step(toks, k, m, is_ts)
+    return False
+def _concise_end(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool) -> int:
+    p = s
+    while p < e and toks[p].val not in (";", ",", ")", "]", "}"): p = _step(toks, p, m, is_ts)
+    return p
+def _skip_const_scope(toks: list[Tok], s: int, e: int, m: dict[int, int], rm: dict[int, int], is_ts: bool, outer_env: _SkipEnv, shadow: frozenset[str]) -> tuple[bool, _SkipEnv, list[tuple[int, str, list[Tok]]], dict[str, int]]:
+    if not any((t.kind == "id" and t.val == "skip") or (t.kind == "str" and unquote_str(t) == "skip") for t in toks[s:e]): return False, {}, [], {}
+    decls: set[str] = set(); c_cnt: Counter[str] = Counter(); c_cands: list[tuple[int, str, list[Tok]]] = []; uninit_lex: dict[str, int] = {}; depth = 0; i = s
+    while i < e:
+        t = toks[i]
+        if t.val == "{" and _fn_body_params(toks, i, s, e, m, rm, is_ts) is not None: i = m[i] + 1; continue
+        bare = t.kind == "id" and _is_bare(toks, i)
+        if bare and t.val == "for":
+            p = i + 1 + (i + 1 < e and toks[i + 1].kind == "id" and toks[i + 1].val == "await")
+            if p < e and toks[p].val == "(" and p in m and m[p] < e:
+                if p + 1 < m[p] and toks[p + 1].kind == "id" and toks[p + 1].val == "var" and _is_bare(toks, p + 1):
+                    for a, b, _, _ in _walk_decls(toks, p + 1, m[p], m, is_ts)[0]:
+                        for nm, _ in _pattern_ids(toks, a, a + 1 if a == b else b + 1, m, is_ts): decls.add(nm); c_cnt[nm] += 2
+                i = m[p] + 1; continue
+        if bare and ((depth == 0 and t.val in ("const", "let", "var")) or (depth > 0 and t.val == "var")) and i + 1 < e and not (t.val == "const" and i > s and toks[i - 1].kind == "id" and toks[i - 1].val == "as") and toks[i + 1].val != ":":
+            k = i + 1; last_re = i + 1
+            while k < e:
+                is_pat = toks[k].val in ("{", "[") and k in m and m[k] < e
+                if not is_pat and toks[k].kind != "id": break
+                p_end = m[k] + 1 if is_pat else k + 1
+                for nm, _ in _pattern_ids(toks, k, p_end, m, is_ts):
+                    decls.add(nm); c_cnt[nm] += 1 if t.val == "const" and depth == 0 else 2
+                    if depth == 0 and t.val in ("const", "let") and nm not in uninit_lex: uninit_lex[nm] = k
+                q = _skip_type(toks, p_end, e, m, is_ts, ("=", ";", ",", "}"))
+                last_re = re_ = _stmt_rhs_end(toks, q + 1, e, m, is_ts) if q + 1 < e and toks[q].val == "=" else q
+                if t.val == "const" and depth == 0 and not is_pat and q + 1 < e and toks[q].val == "=" and (rhs := toks[q + 1 : re_]) and _extract_cb(toks, q + 1, re_, m, is_ts, True) is None and not any(x.val in _ASSERT_IDS for x in rhs if x.kind == "id"):
+                    c_cands.append((k, toks[k].val, rhs))
+                if re_ < e and toks[re_].val == ",": k = re_ + 1; continue
+                break
+            i = max(i + 1, last_re + (last_re < e and toks[last_re].val == ";")); continue
+        if bare and t.val == "class":
+            if depth == 0 and (i == s or toks[i - 1].val in (";", "{", "}", "export", "default") or (toks[i - 1].line < t.line and toks[i - 1].val not in _CLASS_FN_EXPR_PREV)) and i + 1 < e and toks[i + 1].kind == "id" and toks[i + 1].val not in ("extends", "implements"):
+                decls.add(toks[i + 1].val); c_cnt[toks[i + 1].val] += 2
+            k = i + 1
+            while k < e and toks[k].val not in ("{", ";"): k = _step(toks, k, m, is_ts)
+            if k < e and toks[k].val == "{" and k in m and m[k] < e: i = m[k] + 1; continue
+        if bare and t.val == "function":
+            j = i - 1 if i > s and toks[i - 1].kind == "id" and toks[i - 1].val == "async" and _is_bare(toks, i - 1) else i
+            ni = i + 1 + (i + 1 < e and toks[i + 1].val == "*")
+            if depth == 0 and (j == s or toks[j - 1].val in (";", "{", "}", "export", "default", "else") or (toks[j - 1].line < toks[j].line and toks[j - 1].val not in _CLASS_FN_EXPR_PREV)) and ni < e and toks[ni].kind == "id":
+                decls.add(toks[ni].val); c_cnt[toks[ni].val] += 2
+            if (cb := _extract_cb(toks, i, e, m, is_ts)) is not None: i = cb[2]; continue
+        depth += (1 if t.val == "{" else -1) if t.kind == "punc" and t.val in ("{", "}") else 0; i += 1
+    bad = {nm for nm, cnt in c_cnt.items() if cnt > 1} | shadow
+    cur_env = {k: v for k, v in outer_env.items() if k not in decls and k not in shadow}
+    return True, cur_env, [(di, nm, rhs) for di, nm, rhs in c_cands if nm not in bad], uninit_lex
 def _collect_tests(toks: list[Tok], m: dict[int, int], is_ts: bool, reasoned: set[int], only_reasoned: set[int]):
-    out, counts, cond_suites, meta, th_map = {}, Counter(), {}, {}, {}; blk_h = _assert_globals_mutated(toks, m, is_ts); fmut = set() if blk_h else _file_mutated_names(toks, m, is_ts); top_h = _collect_outer_helpers(toks, 0, len(toks), m, is_ts, None, fmut, blk_h)
-    def _walk(s: int, e: int, prefix: tuple[str, ...], inh_skip: int, inh_cond: _CondSig, inh_uncond_sk: int, outer_h: _H_TYPE, for_ctx: _ForCtx | None = None) -> None:
-        idx = s
+    out, counts, cond_suites, meta, th_map = {}, Counter(), {}, {}, {}; rm = {v: k for k, v in m.items()}; blk_h = _assert_globals_mutated(toks, m, is_ts); fmut = set() if blk_h else _file_mutated_names(toks, m, is_ts); top_h = _collect_outer_helpers(toks, 0, len(toks), m, is_ts, None, fmut, blk_h)
+    def _walk(s: int, e: int, prefix: tuple[str, ...], inh_skip: int, inh_cond: _CondSig, inh_uncond_sk: int, outer_h: _H_TYPE, outer_env: _SkipEnv, shadow: frozenset[str] = frozenset(), for_ctx: _ForCtx | None = None) -> None:
+        has_skip, cur_env, c_items, uninit_lex = _skip_const_scope(toks, s, e, m, rm, is_ts, outer_env, shadow); c_pos = 0; idx = s
         while idx < e:
+            while c_pos < len(c_items) and c_items[c_pos][0] < idx: cdi, cnm, crhs = c_items[c_pos]; cur_env[cnm] = _resolve_skip_env(crhs, cur_env, uninit_lex, cdi); c_pos += 1
             if for_ctx is None and (fp := _parse_for_of(toks, idx, e, m, is_ts)) is not None:
                 fctx, fbs, fbe, idx = fp
-                _walk(fbs, fbe, prefix, inh_skip, inh_cond, inh_uncond_sk, {k: (None if k == fctx[0] else v) for k, v in outer_h.items()} if fctx[0] in outer_h else outer_h, fctx); continue
-            if (p := _parse_tcall(toks, idx, m, is_ts)) is None: ((_walk(idx + 1, ne, prefix, inh_skip, inh_cond, inh_uncond_sk, {}, for_ctx), (idx := ne)) if outer_h and (ne := _non_suite_end(toks, idx, e, m, is_ts)) is not None else (idx := idx + 1)); continue
+                _walk(fbs, fbe, prefix, inh_skip, inh_cond, inh_uncond_sk, {k: (None if k == fctx[0] else v) for k, v in outer_h.items()} if fctx[0] in outer_h else outer_h, cur_env, frozenset({fctx[0]}), fctx); continue
+            if (p := _parse_tcall(toks, idx, m, is_ts, cur_env)) is None:
+                if outer_h or has_skip:
+                    t0 = toks[idx]; bare0 = t0.kind == "id" and _is_bare(toks, idx)
+                    if bare0 and t0.val == "catch":
+                        b0, c_sh = idx + 1, set()
+                        if b0 < e and toks[b0].val == "(" and b0 in m and m[b0] < e:
+                            pe = _skip_type(toks, b0 + 2, m[b0], m, is_ts, (")",)) if b0 + 1 < m[b0] and toks[b0 + 1].kind == "id" else (m[b0] + 1 if b0 + 1 < m[b0] and toks[b0 + 1].val in ("{", "[") and (b0 + 1) in m and m[b0 + 1] < m[b0] else b0 + 1)
+                            c_sh = {nm for nm, _ in _pattern_ids(toks, b0 + 1, pe, m, is_ts)}; b0 = m[b0] + 1
+                        if b0 < e and toks[b0].val == "{" and b0 in m and m[b0] < e: _walk(b0 + 1, m[b0], prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, frozenset(c_sh), for_ctx); idx = m[b0] + 1; continue
+                    if bare0 and t0.val == "for" and (fp0 := idx + 1 + (idx + 1 < e and toks[idx + 1].kind == "id" and toks[idx + 1].val == "await")) < e and toks[fp0].val == "(" and fp0 in m and m[fp0] < e:
+                        f_sh = frozenset(nm for a, b, _, _ in (_walk_decls(toks, fp0 + 1, m[fp0], m, is_ts)[0] if fp0 + 1 < m[fp0] and toks[fp0 + 1].kind == "id" and toks[fp0 + 1].val in ("const", "let") else ()) for nm, _ in _pattern_ids(toks, a, a + 1 if a == b else b + 1, m, is_ts))
+                        if (b0 := m[fp0] + 1) < e:
+                            if toks[b0].val == "{" and b0 in m and m[b0] < e: _walk(b0 + 1, m[b0], prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, f_sh, for_ctx); idx = m[b0] + 1; continue
+                            ne = _skip_stmt_body(toks, b0, e, m, is_ts); _walk(b0, ne, prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, f_sh, for_ctx); idx = ne; continue
+                    if _is_arrow_start(toks, idx, s, e, m, is_ts) and (cb := _extract_cb(toks, idx, e, m, is_ts, True)) is not None:
+                        c_sh = _cb_shadow_params(toks, idx, e, cb, m, is_ts)
+                        if cb[0] > 0 and toks[cb[0] - 1].val == "=>": ce = _concise_end(toks, cb[0], cb[1], m, is_ts); _walk(cb[0], ce, prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, c_sh, for_ctx); idx = ce; continue
+                        _walk(cb[0], cb[1], prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, c_sh, for_ctx); idx = cb[2]; continue
+                    if (fps := _fn_body_params(toks, idx, s, e, m, rm, is_ts)) is not None:
+                        _walk(idx + 1, m[idx], prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, frozenset(fps), for_ctx); idx = m[idx] + 1; continue
+                    if (ne := _non_suite_end(toks, idx, e, m, is_ts)) is not None:
+                        _walk(idx + 1, ne, prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, frozenset(), for_ctx); idx = ne; continue
+                idx += 1; continue
             hdr_idx = idx; kind, name, (bs, be), idx, own_skip, hdr_ln, own_cond, own_uncond_sk, cb_meta = p
             hdr_ok = _is_allowed(hdr_ln, reasoned, only_reasoned); own_eff = 0 if hdr_ok else own_skip; eff_skip = inh_skip + own_eff
             own_u_eff = 0 if hdr_ok else own_uncond_sk; eff_u_sk = inh_uncond_sk + own_u_eff
@@ -714,7 +857,7 @@ def _collect_tests(toks: list[Tok], m: dict[int, int], is_ts: bool, reasoned: se
                 eff_c = () if eff_u else (*inh_cond, *(() if hdr_ok else own_cond))
                 val = (eff_skip, eff_c) if not eff_u and eff_c else None
                 cond_suites[cur_p] = val if cur_p not in cond_suites else (val if cond_suites[cur_p] == val else None)
-                _walk(bs, be, cur_p, eff_skip, eff_c, eff_u_sk, _collect_outer_helpers(toks, bs, be, m, is_ts, outer_h, fmut, blk_h, cb_meta[1]))
+                _walk(bs, be, cur_p, eff_skip, eff_c, eff_u_sk, _collect_outer_helpers(toks, bs, be, m, is_ts, outer_h, fmut, blk_h, cb_meta[1]), cur_env, frozenset(cb_meta[1]))
             else:
                 base = " > ".join((*prefix, name)); counts[base] += 1
                 qn = base if counts[base] == 1 else f"{base}#{counts[base]}"
@@ -722,7 +865,7 @@ def _collect_tests(toks: list[Tok], m: dict[int, int], is_ts: bool, reasoned: se
                 out[qn] = ((bs, be), eff_skip, hdr_ok, tuple((t.kind, t.val) for t in toks[bs:be]), hdr_ln, prefix, inh_skip, inh_cond, bool(inh_uncond_sk), own_eff, eff_u_sk, own_u_eff, own_csig)
                 th_map[qn] = (outer_h, hdr_idx, cb_meta)
                 if (ti := _tcall_title_params(toks, hdr_idx, m, is_ts)) is not None: meta[qn] = (ti, for_ctx if (hdr_idx == s or toks[hdr_idx - 1].val in (";", "}")) else None)
-    _walk(0, len(toks), (), 0, (), 0, top_h); return out, cond_suites, meta, th_map
+    _walk(0, len(toks), (), 0, (), 0, top_h, {}); return out, cond_suites, meta, th_map
 def _cond_suite_inherited(old_suites: dict[tuple[str, ...], tuple[int, _CondSig] | None], prefix: tuple[str, ...], inh_skip: int, inh_cond: _CondSig, inh_uncond: bool) -> bool:
     return bool(inh_skip and not inh_uncond and inh_cond) and any(old_suites.get(prefix[:k]) == (inh_skip, inh_cond) for k in range(1, len(prefix) + 1))
 def _exit_hits(toks: list[Tok], m: dict[int, int], is_ts: bool, spans: list[tuple[str, int, int]]) -> dict[_ExitKey, list[tuple[int, Counter[str], Counter[str]]]]:
