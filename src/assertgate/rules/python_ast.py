@@ -416,6 +416,20 @@ def _matches_sut(sut: str, target: str, root: str | None) -> bool:
     if len(target) < 4 or root in _STDLIB_MOCK_ROOTS: return False
     return sut[len(target) + 1:].split("_", 1)[0] in _SUT_NEXT_TOKENS
 
+def _is_benign_monkeypatch_setattr(n: ast.Call, is_attr: bool, obj_ch: str | None, attr: str) -> bool:
+    if any(isinstance(a, ast.Starred) for a in n.args) or any(k.arg is None for k in n.keywords):
+        return False
+    kw = {k.arg: k.value for k in n.keywords if k.arg}
+    if is_attr:
+        if len(n.args) >= 3 and "value" in kw: return False
+        val = n.args[2] if len(n.args) >= 3 else kw.get("value")
+    else:
+        if len(n.args) >= 2 and "value" in kw: return False
+        val = kw.get("value") if "value" in kw else (n.args[1] if len(n.args) == 2 else None)
+    if val is None: return False
+    if isinstance(val, ast.Constant) and type(val.value) is bool: return True
+    return bool(is_attr and obj_ch and isinstance(val, ast.Attribute) and _chain(val) == f"{obj_ch}.{attr}")
+
 def _check_sut_mock(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, path: str, *, site_spans: dict[int, tuple[int, int]] | None = None) -> list[Finding]:
     sut = fn.name.removeprefix("test_")
     if len(sut) < 3: return []
@@ -433,8 +447,9 @@ def _check_sut_mock(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, path
             is_attr = len(n.args) >= 3 or (len(n.args) == 2 and any(k.arg == "value" for k in n.keywords))
             arg = n.args[1] if is_attr else n.args[0]
             if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                obj_ch = _chain(n.args[0]) if is_attr else None
+                if _is_benign_monkeypatch_setattr(n, is_attr, obj_ch, arg.value): continue
                 if is_attr:
-                    obj_ch = _chain(n.args[0])
                     root, target = (obj_ch.split(".", 1)[0] if obj_ch else None), arg.value
                 else:
                     root, target = (arg.value.split(".", 1)[0] if "." in arg.value else None), arg.value.rsplit(".", 1)[-1]

@@ -293,6 +293,36 @@ def test_sut_mocking_in_descriptive_test_names() -> None:
     for src in clean_cases:
         assert scan_python_theater("tests/test_sut.py", src) == []
 
+def test_monkeypatch_setattr_bool_flag_and_self_restore() -> None:
+    clean_cases = [
+        "def test_modify_params_lowers_max_tokens(monkeypatch, litellm):\n    monkeypatch.setattr(litellm, 'modify_params', True)\n    assert litellm.modify_params is True\n",
+        "def test_modify_params_disables_rewrite(monkeypatch, litellm):\n    monkeypatch.setattr(litellm, 'modify_params', False, raising=False)\n    assert litellm.modify_params is False\n",
+        "def test_modify_params_kw_value(monkeypatch, litellm):\n    monkeypatch.setattr(litellm, 'modify_params', value=True)\n    assert litellm.modify_params is True\n",
+        "def test_modify_params_dotted_bool(monkeypatch):\n    monkeypatch.setattr('litellm.modify_params', True)\n    assert 1 + 1 == 2\n",
+        "def test_modify_params_dotted_kw_bool(monkeypatch):\n    monkeypatch.setattr('litellm.modify_params', value=False)\n    assert 1 + 1 == 2\n",
+        "def test_page_info_restores_attr(monkeypatch, helpers):\n    monkeypatch.setattr(helpers, 'page_info', helpers.page_info)\n    assert helpers.page_info is not None\n",
+        "def test_page_info_restores_nested_attr(monkeypatch, pkg):\n    monkeypatch.setattr(pkg.helpers, 'page_info', value=pkg.helpers.page_info)\n    assert pkg.helpers.page_info is not None\n",
+    ]
+    bad_cases = [
+        "def test_parse_row_none(monkeypatch, pkg):\n    monkeypatch.setattr(pkg, 'parse_row', None)\n    assert 1 + 1 == 2\n",
+        "def test_parse_row_int_not_bool(monkeypatch, pkg):\n    monkeypatch.setattr(pkg, 'parse_row', 1)\n    assert 1 + 1 == 2\n",
+        "def test_parse_row_str(monkeypatch, pkg):\n    monkeypatch.setattr(pkg, 'parse_row', 'fake')\n    assert 1 + 1 == 2\n",
+        "def test_parse_row_callable(monkeypatch, pkg):\n    monkeypatch.setattr(pkg, 'parse_row', lambda x: x)\n    assert 1 + 1 == 2\n",
+        "def test_parse_row_bool_var(monkeypatch, pkg, flag):\n    monkeypatch.setattr(pkg, 'parse_row', flag)\n    assert 1 + 1 == 2\n",
+        "def test_parse_row_starred(monkeypatch, pkg, extra):\n    monkeypatch.setattr(pkg, 'parse_row', True, *extra)\n    assert 1 + 1 == 2\n",
+        "def test_parse_row_kw_splat(monkeypatch, pkg, opts):\n    monkeypatch.setattr(pkg, 'parse_row', True, **opts)\n    assert 1 + 1 == 2\n",
+        "def test_parse_row_dup_value_kw(monkeypatch, pkg):\n    monkeypatch.setattr(pkg, 'parse_row', True, value=lambda x: x)\n    assert 1 + 1 == 2\n",
+        "def test_page_info_other_attr(monkeypatch, helpers):\n    monkeypatch.setattr(helpers, 'page_info', helpers.fake_page_info)\n    assert 1 + 1 == 2\n",
+        "def test_page_info_other_obj(monkeypatch, helpers, fake):\n    monkeypatch.setattr(helpers, 'page_info', fake.page_info)\n    assert 1 + 1 == 2\n",
+        "def test_page_info_dotted_self_ref(monkeypatch, helpers):\n    monkeypatch.setattr('helpers.page_info', helpers.page_info)\n    assert 1 + 1 == 2\n",
+        "def test_page_info_call_target(monkeypatch, get_helpers):\n    monkeypatch.setattr(get_helpers(), 'page_info', get_helpers().page_info)\n    assert 1 + 1 == 2\n",
+        "def test_modify_params_patch_object_bool(pkg):\n    from unittest.mock import patch\n    with patch.object(pkg, 'modify_params', True):\n        assert 1 + 1 == 2\n",
+    ]
+    for src in clean_cases:
+        assert scan_python_theater("tests/test_mp.py", src) == [], src
+    for src in bad_cases:
+        assert _rules(scan_python_theater("tests/test_mp.py", src)) == {RuleId.SUT_MOCKING}, src
+
 def test_destructive_control_flow_intersection() -> None:  # theater: allow - AST scanner test passes source strings, never runs subprocess
     shim = "s = tmp_path / 'systemctl'; s.write_text('#!/bin/sh\\n'); s.chmod(0o755); monkeypatch.setenv('PATH', str(tmp_path))"
     bad_cases = [
