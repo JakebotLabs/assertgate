@@ -175,6 +175,14 @@ def _is_hollow_assert(test: ast.AST) -> bool:
     if isinstance(test, ast.Constant): return bool(test.value)
     return isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], (ast.Eq, ast.Is)) and isinstance(test.left, _PURE_TAUTOLOGY) and isinstance(test.comparators[0], _PURE_TAUTOLOGY) and ast.dump(test.left) == ast.dump(test.comparators[0])
 
+def _is_attr_identity_check(test: ast.AST) -> bool:
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Is) and isinstance(test.left, ast.Attribute) and isinstance(test.comparators[0], ast.Attribute) and ast.dump(test.left) == ast.dump(test.comparators[0])):
+        return False
+    cur: ast.AST = test.left.value
+    while isinstance(cur, ast.Attribute):
+        cur = cur.value
+    return isinstance(cur, ast.Name)
+
 def _called_names(stmts: list[ast.stmt]) -> set[str]:
     names: set[str] = set()
     for s in stmts:
@@ -343,9 +351,13 @@ def _std_shadowed(stmts: list[ast.stmt], *, recurse_fns: bool = False, extra_exp
                     if isinstance(sub := getattr(s, attr, None), list): _walk(sub, g_filter)
     for ex in extra_exprs: _expr(ex)
     _walk(stmts); return frozenset(blk)
-def _analyze_fn_body(fn: ast.FunctionDef | ast.AsyncFunctionDef, hollow_spans: list[tuple[int, int]] | None = None, mod_aliases: dict[str, str] | None = None, std_blocked: frozenset[str] = frozenset(), extra_decs: tuple[ast.AST, ...] = ()) -> tuple[int, int, list[int]]:
+def _analyze_fn_body(fn: ast.FunctionDef | ast.AsyncFunctionDef, hollow_spans: list[tuple[int, int]] | None = None, mod_aliases: dict[str, str] | None = None, std_blocked: frozenset[str] = frozenset(), extra_decs: tuple[ast.AST, ...] = (), hollow_attr_ids: list[bool] | None = None) -> tuple[int, int, list[int]]:
     mock_n = real_n = 0; hollow_lines: list[int] = []; fn_aliases = dict(mod_aliases or {})
     _pop_fn_arg_aliases(fn_aliases, fn); fn_std_blk = std_blocked | _std_shadowed(fn.body, extra_exprs=(*fn.decorator_list, *extra_decs))
+    def _record_hollow(s: ast.stmt, is_attr_id: bool) -> None:
+        hollow_lines.append(s.lineno)
+        if hollow_spans is not None: hollow_spans.append((s.lineno, s.end_lineno or s.lineno))
+        if hollow_attr_ids is not None: hollow_attr_ids.append(is_attr_id)
     def walk_stmts(stmts: list[ast.stmt], active_calls: set[str], base_aliases: dict[str, str], cur_std_blk: frozenset[str]) -> None:
         nonlocal mock_n, real_n
         aliases = dict(base_aliases)
@@ -358,7 +370,7 @@ def _analyze_fn_body(fn: ast.FunctionDef | ast.AsyncFunctionDef, hollow_spans: l
                 continue
             elif isinstance(s, ast.Assert):
                 if _is_mock_expr(s.test): mock_n += 1
-                elif _is_hollow_assert(s.test): hollow_lines.append(s.lineno); (hollow_spans.append((s.lineno, s.end_lineno or s.lineno)) if hollow_spans is not None else None)
+                elif _is_hollow_assert(s.test): _record_hollow(s, _is_attr_identity_check(s.test))
                 else: real_n += 1
             elif isinstance(s, (ast.With, ast.AsyncWith)):
                 real_n += sum(1 for item in s.items if isinstance(item.context_expr, ast.Call) and (ch := _chain(item.context_expr.func)) and ch.rsplit(".", 1)[-1] in _RAISES_SUFFIXES)
@@ -376,16 +388,14 @@ def _analyze_fn_body(fn: ast.FunctionDef | ast.AsyncFunctionDef, hollow_spans: l
                     if len(s.value.args) > idx and not (isinstance(s.value.args[idx], ast.Constant) and s.value.args[idx].value is None):
                         real_n += 1
                 elif ch.startswith("self.assert"):
-                    if leaf == "assertTrue" and s.value.args and isinstance(s.value.args[0], ast.Constant) and bool(s.value.args[0].value): hollow_lines.append(s.lineno); (hollow_spans.append((s.lineno, s.end_lineno or s.lineno)) if hollow_spans is not None else None)
+                    if leaf == "assertTrue" and s.value.args and isinstance(s.value.args[0], ast.Constant) and bool(s.value.args[0].value): _record_hollow(s, False)
                     elif any(_is_mock_expr(op) for op in _unittest_assert_operands(leaf, s.value)): mock_n += 1
                     else: real_n += 1
                 elif (res := _resolve_py_alias(s.value.func, aliases)) and _is_std_assert_res(res) and not _is_std_chain_blocked(ch, res, cur_std_blk):
                     vals = _std_assert_operands(s.value)
                     if len(vals) >= 2:
                         if any(_is_mock_expr(op) for op in vals[:2]): mock_n += 1
-                        elif _is_hollow_assert(ast.Compare(left=vals[0], ops=[ast.Eq()], comparators=[vals[1]])):
-                            hollow_lines.append(s.lineno)
-                            if hollow_spans is not None: hollow_spans.append((s.lineno, s.end_lineno or s.lineno))
+                        elif _is_hollow_assert(ast.Compare(left=vals[0], ops=[ast.Eq()], comparators=[vals[1]])): _record_hollow(s, False)
                         else: real_n += 1
             else:
                 if isinstance(s, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign)):
@@ -1573,11 +1583,15 @@ def _scan_python_theater_with_sites(path: str, source: str) -> tuple[list[Findin
     for qname, fn in _iter_test_fns(tree):
         if _fn_allows(fn, reasoned): continue
         hollow_spans: list[tuple[int, int]] = []
-        mock_n, real_n, hollow_lines = _analyze_fn_body(fn, hollow_spans, mod_aliases, mod_std_blk, tuple(ow.node.decorator_list) if (ow := owners.get(id(fn))) else ())
+        hollow_attr_ids: list[bool] = []
+        mock_n, real_n, hollow_lines = _analyze_fn_body(fn, hollow_spans, mod_aliases, mod_std_blk, tuple(ow.node.decorator_list) if (ow := owners.get(id(fn))) else (), hollow_attr_ids)
         if mock_n > 0 and real_n == 0:
             findings.append(Finding(RuleId.MOCK_ONLY_THEATER, Severity.ERROR, path, fn.lineno, f"mock_asserts={mock_n} real_asserts=0", qname))
-        for ln, hsp in zip(hollow_lines, hollow_spans):
-            hf = Finding(RuleId.HOLLOW_ASSERTION, Severity.ERROR, path, ln, "hollow constant or tautological assertion", qname)
+        for ln, hsp, is_attr_id in zip(hollow_lines, hollow_spans, hollow_attr_ids):
+            if is_attr_id and real_n > 0:
+                hf = Finding(RuleId.HOLLOW_ASSERTION, Severity.WARNING, path, ln, "property identity check or tautological assertion", qname)
+            else:
+                hf = Finding(RuleId.HOLLOW_ASSERTION, Severity.ERROR, path, ln, "hollow constant or tautological assertion", qname)
             findings.append(hf)
             site_spans[id(hf)] = hsp
         findings.extend(_check_sut_mock(fn, qname, path, site_spans=site_spans))
