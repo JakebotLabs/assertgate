@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import Counter
 import math, re
 from assertgate.models import Finding, RuleId, Severity
-from assertgate.rules.ts_js_ast import _ASSERT_EQ, _ASSERT_IDS, _CALL_MODS, _DECL_PREV, _EQ_MATCHERS, _H_TYPE, _MOCK_MATCHERS, _SINON_CALLS, _SUITE_MODS, _SUITE_ROOTS, _TEST_MODS, _TEST_ROOTS, _arg_bounds, _assert_globals_mutated, _collect_outer_helpers, _eval_helper_asserts, _extract_cb, _file_mutated_names, _is_allowed, _is_bare, _is_chained_expect, _is_hollow_eq, _is_hollow_expect, _is_mock_expr, _is_truthy, _lit_val, _non_suite_end, _param_bind_idxs, _parse_num, _skip_stmt_body, _skip_tpl, _skip_ts_ret_back, _step, _supertest_roots, _unwrap, _walk_decls
+from assertgate.rules.ts_js_ast import _ASSERT_EQ, _ASSERT_IDS, _CALL_MODS, _DECL_PREV, _EQ_MATCHERS, _H_TYPE, _MOCK_MATCHERS, _SINON_CALLS, _SUITE_MODS, _SUITE_ROOTS, _TEST_MODS, _TEST_ROOTS, _arg_bounds, _assert_globals_mutated, _collect_outer_helpers, _eval_helper_asserts, _extract_cb, _file_mutated_names, _is_allowed, _is_bare, _is_chained_expect, _is_hollow_eq, _is_hollow_expect, _is_mock_expr, _is_truthy, _lit_val, _non_suite_end, _param_bind_idxs, _parse_num, _skip_stmt_body, _skip_tpl, _skip_ts_ret_back, _step, _supertest_roots, _to_pass_cb, _unwrap, _walk_decls
 from assertgate.rules.ts_js_lexer import Comment, Tok, is_ts_path, match_delims, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str
 _SKIP_TEST_A, _SKIP_SUITE_A, _SKIP_MODS, _OPT_KEYS = frozenset({"xit", "xtest", "fit", "ftest"}), frozenset({"xdescribe", "xsuite", "fdescribe", "fsuite"}), frozenset({"skip", "only", "fixme", "todo"}), frozenset({"skip", "only", "todo"})
 _STRONG_M = frozenset({"toBe", "toEqual", "toStrictEqual", "toMatchObject", "toHaveLength", "toHaveProperty", "toHaveText", "toHaveValue", "toBeNull", "toBeUndefined", "toBeNaN", "toBeEmpty", "toMatchSnapshot", "toMatchInlineSnapshot"})
@@ -825,7 +825,24 @@ def _rt_skip_guard_map(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_
             i += 1
     _walk_g(bs, be, "none", outer_skip_env or {}, frozenset(cb_params))
     return guards
-def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool, extra_env: dict[str, list[Tok]] | None = None, only_set: set[int] | None = None, call_env: dict[str, list[Tok]] | None = None, st_roots: dict[str, int] | None = None, skip_env: _SkipEnv | None = None, cb_params: tuple[str, ...] = ()):
+def _cb_decl_names(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool) -> set[str]:
+    names: set[str] = set()
+    i = bs
+    while i < be:
+        t = toks[i]
+        if t.kind == "id" and _is_bare(toks, i):
+            if t.val in ("const", "let", "var"):
+                for a, b, _, _ in _walk_decls(toks, i, be, m, is_ts)[0]:
+                    if a == b: names.add(toks[a].val)
+                    else: names.update(nm for nm, _ in _pattern_ids(toks, a, b + 1, m, is_ts))
+            elif t.val in ("function", "class"):
+                ni = i + 1 + (t.val == "function" and i + 1 < be and toks[i + 1].val == "*")
+                if ni < be and toks[ni].kind == "id": names.add(toks[ni].val)
+            elif t.val == "catch" and i + 1 < be and toks[i + 1].val == "(" and i + 1 in m and m[i + 1] < be:
+                names.update(nm for nm, _ in _pattern_ids(toks, i + 2, m[i + 1], m, is_ts))
+        i += 1
+    return names
+def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool, extra_env: dict[str, list[Tok]] | None = None, only_set: set[int] | None = None, call_env: dict[str, list[Tok]] | None = None, st_roots: dict[str, int] | None = None, skip_env: _SkipEnv | None = None, cb_params: tuple[str, ...] = (), *, _depth: int = 0):
     asserts = raises = skips = uncond_skips = taut = 0; strong: Counter[_Sig] = Counter(); slines: dict[_Sig, int] = {}; weak: Counter[str] = Counter(); equiv_res: Counter[_Sig] = Counter(); res_alt_of: dict[_Sig, _Sig] = {}; obj_meta: dict[_Sig, list[_ObjMeta]] = {}; non_obj: Counter[_Sig] = Counter(); mc_meta: dict[_Sig, list[tuple[str, int, int, _ObjMap]]] = {}; nth_meta: dict[tuple[str, int], list[tuple[_ObjMap | None, ...]]] = {}; dead, i, rm = _dead_spans(toks, bs, be, m, is_ts), bs, ({v: k for k, v in m.items()} if st_roots else {})
     add_s = lambda sig, ln: (strong.__setitem__(sig, strong[sig] + 1), slines.setdefault(sig, ln))
     mutated = _collect_mutated_ids(toks, bs, be, m, is_ts); c_env = {k: v for k, v in (call_env or {}).items() if k not in mutated}; local_env: dict[str, list[Tok]] = dict(extra_env or {}); c_map = {di: (nm, rhs) for di, nm, rhs in _const_entries(toks, bs, be, m, is_ts, dead, mutated)}
@@ -851,6 +868,21 @@ def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: b
                 if k + 2 < be and toks[k + 2].val == "(" and k + 2 in m and m[k + 2] < be:
                     margs, i, matched = split_args(toks, k + 2, m[k + 2], m, is_ts=is_ts), m[k + 2] + 1, True
                     if only_set is not None and exp_idx not in only_set: break
+                    if prop == "toPass" and not neg and not is_rej and not is_res and not is_poll and only_set is None and _depth < 8 and (cb := _to_pass_cb(toks, j, m[j], m, is_ts)) is not None:
+                        cb_excl = set(cb[3]) | _collect_mutated_ids(toks, cb[0], cb[1], m, is_ts) | _cb_decl_names(toks, cb[0], cb[1], m, is_ts)
+                        cb_env = {k2: v2 for k2, v2 in local_env.items() if k2 not in cb_excl and not any(t2.kind == "id" and _is_bare(v2, idx2) and t2.val in cb_excl for idx2, t2 in enumerate(v2))}
+                        cb_c_env = {k2: v2 for k2, v2 in c_env.items() if k2 not in cb_excl and not any(t2.kind == "id" and _is_bare(v2, idx2) and t2.val in cb_excl for idx2, t2 in enumerate(v2))}
+                        cb_skip_env = {k2: v2 for k2, v2 in skip_env.items() if k2 not in cb_excl} if skip_env else None
+                        hm = _body_metrics(toks, cb[0], cb[1], m, is_ts, cb_env, None, cb_c_env, st_roots, cb_skip_env, tuple(cb[3]), _depth=_depth + 1)
+                        taut += hm[6]; skips += hm[5]; uncond_skips += hm[13]
+                        if exp_idx in deliv_expects and hm[0] + hm[1] > 0:
+                            asserts += hm[0]; raises += hm[1]
+                            strong.update(hm[2]); [slines.setdefault(k2, v2) for k2, v2 in hm[3].items()]; weak.update(hm[4])
+                            equiv_res.update(hm[7]); res_alt_of.update(hm[8])
+                            [obj_meta.setdefault(k2, []).extend(v2) for k2, v2 in hm[9].items()]; non_obj.update(hm[10])
+                            [mc_meta.setdefault(k2, []).extend(v2) for k2, v2 in hm[11].items()]
+                            [nth_meta.setdefault(k2, []).extend(v2) for k2, v2 in hm[12].items()]
+                            break
                     eff_a, eff_m = _eff(_unwrap(actual)), [_eff(a) for a in margs]; taut += int((prop not in _MOCK_MATCHERS) and _is_hollow_expect(eff_a if only_set is not None else actual, prop, eff_m if only_set is not None else margs, neg)); raises += int(is_rej or (prop in _THROWS_M and not neg))
                     if not (prop in _THROWS_M and not neg):
                         asserts += 1
