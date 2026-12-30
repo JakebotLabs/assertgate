@@ -211,3 +211,78 @@ def test_fresh_define_property_allows_helpers_and_fails_closed() -> None:
         "function h() { expect(get()).toBe(1); }\nconst o = {}; const f = ({ [k]: o }) => Object.defineProperty(o, 'expect', { value: fake });\nit('t', () => { f(target); h(); expect(m).toHaveBeenCalled(); });\n",
     ):
         assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", bypass))
+
+
+def test_ts_mixed_mock_and_real_object_expect() -> None:
+    clean = (
+        "it('checks meta and warn', async () => {\n"
+        "  const onWarn = vi.fn();\n"
+        "  const result = await run(onWarn);\n"
+        "  expect({ warned: onWarn.mock.calls, meta: result.ok ? undefined : result.failure.meta }).toEqual({\n"
+        "    warned: [['w']],\n"
+        "    meta: { sqlState: '42P07', failingSpace: 'app' },\n"
+        "  });\n"
+        "});\n"
+    )
+    clean_ok = "it('ok and warn', () => { expect({ ok: res.ok, warned: w.mock.calls }).toStrictEqual({ ok: true, warned: [['a']] }); });\n"
+    clean_mo = "it('match obj', () => { expect({ ok: res.ok, warned: w.mock.calls }).toMatchObject({ ok: true, warned: [['a']] }); });\n"
+    clean_nested = "it('nested', () => { expect({ warned: w.mock.calls, out: { code: res.code } }).toEqual({ warned: [['a']], out: { code: 200 } }); });\n"
+    clean_arr = "it('arr', () => { expect({ warned: w.mock.calls, items: [res.a] }).toEqual({ warned: [['a']], items: ['x'] }); });\n"
+    clean_helper = "function h(res, w) { expect({ ok: res.ok, warned: w.mock.calls }).toEqual({ ok: true, warned: [['a']] }); }\nit('hlp', () => { h(r, spy); });\n"
+    clean_shorthand = "it('short', () => { const ok = run(); expect({ ok, warned: w.mock.calls }).toEqual({ ok: true, warned: [['a']] }); });\n"
+    clean_as_const = "it('cast', () => { expect({ ok: res.ok, warned: w.mock.calls } as const).toEqual({ ok: true, warned: [['a']] }); });\n"
+    clean_tern_as = "it('tern real as', () => { expect({ a: f.mock.calls, b: cond ? res.x as number : res.y }).toEqual({ a: [['x']], b: 1 }); });\n"
+    for src in (clean, clean_ok, clean_mo, clean_nested, clean_arr, clean_helper, clean_shorthand, clean_as_const, clean_tern_as):
+        assert scan_ts_theater("a.test.ts", src) == [], src
+    for bad in (
+        "it('only mocks', () => { expect({ a: f.mock.calls, b: g.mock.results }).toEqual({ a: [['x']], b: [] }); });\n",
+        "it('lit pad', () => { expect({ a: f.mock.calls, b: 1 }).toEqual({ a: [['x']], b: 1 }); });\n",
+        "it('lit cast', () => { expect({ a: f.mock.calls, b: 1 as number }).toEqual({ a: [['x']], b: 1 }); });\n",
+        "it('same var', () => { expect({ a: f.mock.calls, b: x }).toEqual({ a: [['x']], b: x }); });\n",
+        "it('wildcard', () => { expect({ a: f.mock.calls, b: res }).toEqual({ a: [['x']], b: expect.anything() }); });\n",
+        "it('any', () => { expect({ a: f.mock.calls, b: res }).toEqual({ a: [['x']], b: expect.any(String) }); });\n",
+        "it('empty mo', () => { expect({ a: f.mock.calls, b: res }).toMatchObject({ a: [['x']], b: {} }); });\n",
+        "it('omit mo', () => { expect({ a: f.mock.calls, b: res }).toMatchObject({ a: [['x']] }); });\n",
+        "it('spread mo', () => { expect({ a: f.mock.calls, b: res }).toMatchObject({ a: [['x']], b: { ...o } }); });\n",
+        "it('nested lit', () => { expect({ a: f.mock.calls, b: { k: 1 } }).toEqual({ a: [['x']], b: { k: 1 } }); });\n",
+        "it('empty obj', () => { expect({ a: f.mock.calls, b: {} }).toEqual({ a: [['x']], b: {} }); });\n",
+        "it('empty arr', () => { expect({ a: f.mock.calls, b: [] }).toEqual({ a: [['x']], b: [] }); });\n",
+        "it('sparse arr', () => { expect({ a: f.mock.calls, b: [, res] }).toEqual({ a: [['x']], b: [, 'y'] }); });\n",
+        "it('arr gen cast', () => { expect({ a: f.mock.calls, b: [1 as Record<string, number>] }).toEqual({ a: [['x']], b: [1] }); });\n",
+        "it('spread act', () => { expect({ ...o, a: f.mock.calls, b: res }).toEqual({ a: [['x']], b: 1 }); });\n",
+        "it('dup key', () => { expect({ a: f.mock.calls, 'a': res }).toEqual({ a: 1 }); });\n",
+        "it('getter', () => { expect({ a: f.mock.calls, get b() { return 1; } }).toEqual({ a: [['x']], b: 1 }); });\n",
+        "it('computed', () => { expect({ a: f.mock.calls, [k]: res }).toEqual({ a: [['x']], k: 1 }); });\n",
+        "it('opt mock', () => { expect({ a: f.mock.calls, b: g.mock?.calls }).toEqual({ a: [['x']], b: [['y']] }); });\n",
+        "it('brkt mock', () => { expect({ a: f.mock.calls, b: g['mock']['calls'] }).toEqual({ a: [['x']], b: [['y']] }); });\n",
+        "it('cast mock', () => { expect({ a: f.mock.calls, b: (f.mock as any).calls }).toEqual({ a: [['x']], b: [['x']] }); });\n",
+        "it('paren wild', () => { expect({ a: f.mock.calls, b: res }).toEqual({ a: [['x']], b: (expect).anything() }); });\n",
+        "it('cast wild', () => { expect({ a: f.mock.calls, b: res }).toEqual({ a: [['x']], b: (expect as any).anything() }); });\n",
+        "it('negated', () => { expect({ a: f.mock.calls, b: res }).not.toEqual({ a: [['x']], b: 1 }); });\n",
+        "it('toBe', () => { expect({ a: f.mock.calls, b: res }).toBe({ a: [['x']], b: 1 }); });\n",
+        "it('resolves', () => { expect({ a: f.mock.calls, b: res }).resolves.toEqual({ a: [['x']], b: 1 }); });\n",
+        "it('not match', () => { expect({ a: f.mock.calls, b: res }).toEqual({ a: [['x']], b: expect.not.anything() }); });\n",
+        "it('non obj exp', () => { expect({ a: f.mock.calls, b: res }).toEqual(expected); });\n",
+        "it('proto key', () => { expect({ a: f.mock.calls, __proto__: res }).toEqual({ a: [['x']], __proto__: 1 }); });\n",
+        "it('tern cast', () => { expect({ a: f.mock.calls, b: 1 as number ? 1 : 1 }).toEqual({ a: [['x']], b: 1 }); });\n",
+        "it('tern same', () => { expect({ a: f.mock.calls, b: cond ? 1 : 1 }).toEqual({ a: [['x']], b: 1 }); });\n",
+        "it('tern true as', () => { expect({ a: f.mock.calls, b: true ? 1 as number : 2 }).toEqual({ a: [['x']], b: 1 }); });\n",
+        "it('tern eq as', () => { expect({ a: f.mock.calls, b: cond ? 1 as number : 1 }).toEqual({ a: [['x']], b: 1 }); });\n",
+        "it('tern id as', () => { expect({ a: f.mock.calls, b: cond ? x as any : x }).toEqual({ a: [['x']], b: 1 }); });\n",
+        "it('tern true sat', () => { expect({ a: f.mock.calls, b: true ? 1 satisfies number : 2 }).toEqual({ a: [['x']], b: 1 }); });\n",
+        "it('nest spr obj', () => { expect({ a: f.mock.calls, b: { ...o } }).toEqual({ a: [['x']], b: { k: 1 } }); });\n",
+        "it('nest spr arr', () => { expect({ a: f.mock.calls, b: [...xs] }).toEqual({ a: [['x']], b: [1] }); });\n",
+        "it('nest getter', () => { expect({ a: f.mock.calls, b: { get k() { return 1; } } }).toEqual({ a: [['x']], b: { k: 1 } }); });\n",
+        "function h(res, w) { expect({ a: w.mock.calls, b: 1 }).toEqual({ a: [['x']], b: 1 }); }\nit('hlp', () => { h(r, spy); });\n",
+    ):
+        assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", bad)), bad
+    # Mixed object expect inside test still fails when matched with only a mock call check in separate line? No,
+    # ensure a standalone toHaveBeenCalledWith keeps failing.
+    assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", "it('m', () => { expect(planFn).toHaveBeenCalledWith(expect.objectContaining({ policy: {} })); });\n"))
+    from assertgate.rules import scan_ts_tampering
+    hlp_src = "function h(res, w) { expect({ ok: res.ok, warned: w.mock.calls }).toEqual({ ok: true, warned: [['a']] }); }\nit('t', () => { h(r, spy); });\n"
+    inl_src = "it('t', () => { expect({ ok: r.ok, warned: spy.mock.calls }).toEqual({ ok: true, warned: [['a']] }); });\n"
+    two_src = "it('t', () => { expect({ ok: r.ok, warned: spy.mock.calls }).toEqual({ ok: true, warned: [['a']] }); expect(r.count).toBeGreaterThan(0); });\n"
+    assert scan_ts_tampering("a.test.ts", hlp_src, inl_src) == []
+    assert scan_ts_tampering("a.test.ts", inl_src, hlp_src) == []
+    assert _rules(scan_ts_tampering("a.test.ts", two_src, hlp_src)) == {RuleId.ASSERTION_DELETED}
