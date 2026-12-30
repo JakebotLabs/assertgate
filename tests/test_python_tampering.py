@@ -1431,4 +1431,132 @@ def test_conditional_xfail_decorator_warning_and_fail_closed() -> None:
         assert strict_by_sym[sym] == [(RuleId.SKIP_ADDED, Severity.ERROR)], (sym, strict_by_sym.get(sym))
 
 
+def test_same_kind_rewrite_precedence_and_list_wrap() -> None:
+    old = (
+        "from unittest.mock import ANY, ANY as WILD\n"
+        "import pytest\n"
+        "def test_rw_with_extra_weak(x):\n"
+        "    assert x == 1\n"
+        "def test_list_wrap_with_not_isinstance(results):\n"
+        "    assert results == [{'name': 'Someone', 'age': 23}]\n"
+        "def test_list_wrap_swapped(results):\n"
+        "    assert [{'k': 1}] == results\n"
+        "def test_only_weak_stays_error(x):\n"
+        "    assert x == 1\n"
+        "def test_gt_stays_error(x):\n"
+        "    assert x == 1\n"
+        "def test_any_stays_error(x):\n"
+        "    assert x == 1\n"
+        "def test_any_alias_stays_error(x):\n"
+        "    assert x == 1\n"
+        "def test_approx_stays_error(x):\n"
+        "    assert x == 1\n"
+        "def test_list_wrap_changed_literal_stays_error(results):\n"
+        "    assert results == [1, 2]\n"
+        "def test_list_wrap_both_sides_stays_error(a, b):\n"
+        "    assert a == b\n"
+        "def test_list_wrap_nonlist_rhs_stays_error(a, b):\n"
+        "    assert a == b\n"
+        "def test_single_rewrite_cannot_excuse_two(a, b):\n"
+        "    assert a == 1\n"
+        "    assert b == 2\n"
+        "def test_wrong_kind_stays_error(x):\n"
+        "    assert x == 1\n"
+        "def test_other_op_weak_stays_error(a, b):\n"
+        "    assert a == b\n"
+        "def test_taut_plus_weak_stays_error(x):\n"
+        "    assert x == 1\n"
+    )
+    new = (
+        "from unittest.mock import ANY, ANY as WILD\n"
+        "import pytest\n"
+        "def test_rw_with_extra_weak(x):\n"
+        "    assert x is not None\n"
+        "    assert x == 2\n"
+        "def test_list_wrap_with_not_isinstance(results):\n"
+        "    assert not isinstance(results, list)\n"
+        "    assert list(results) == [{'name': 'Someone', 'age': 23}]\n"
+        "def test_list_wrap_swapped(results):\n"
+        "    assert not isinstance(results, list)\n"
+        "    assert [{'k': 1}] == list(results)\n"
+        "def test_only_weak_stays_error(x):\n"
+        "    assert isinstance(x, int)\n"
+        "def test_gt_stays_error(x):\n"
+        "    assert x > 0\n"
+        "def test_any_stays_error(x):\n"
+        "    assert isinstance(x, int)\n"
+        "    assert x == ANY\n"
+        "def test_any_alias_stays_error(x):\n"
+        "    assert isinstance(x, int)\n"
+        "    assert x == WILD\n"
+        "def test_approx_stays_error(x):\n"
+        "    assert isinstance(x, float)\n"
+        "    assert x == pytest.approx(1)\n"
+        "def test_list_wrap_changed_literal_stays_error(results):\n"
+        "    assert not isinstance(results, list)\n"
+        "    assert list(results) == [1]\n"
+        "def test_list_wrap_both_sides_stays_error(a, b):\n"
+        "    assert not isinstance(a, list)\n"
+        "    assert list(a) == list(b)\n"
+        "def test_list_wrap_nonlist_rhs_stays_error(a, b):\n"
+        "    assert not isinstance(a, list)\n"
+        "    assert list(a) == b\n"
+        "def test_single_rewrite_cannot_excuse_two(a, b):\n"
+        "    assert isinstance(a, int)\n"
+        "    assert isinstance(b, int)\n"
+        "    assert a == b\n"
+        "def test_wrong_kind_stays_error(x):\n"
+        "    assert x is not None\n"
+        "    assert x is None\n"
+        "def test_other_op_weak_stays_error(a, b):\n"
+        "    assert b in (1, 2)\n"
+        "    assert a == 3\n"
+        "def test_taut_plus_weak_stays_error(x):\n"
+        "    assert x is not None\n"
+        "    assert x == x\n"
+    )
+    by_sym: dict[str, list[tuple[RuleId, Severity, str]]] = {}
+    for f in scan_python_tampering("tests/test_rw_prec.py", old, new):
+        by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity, f.message))
+    for warn_sym in ("test_rw_with_extra_weak", "test_list_wrap_with_not_isinstance", "test_list_wrap_swapped"):
+        assert [(r, s, m) for r, s, m in by_sym[warn_sym]] == [
+            (RuleId.ASSERTION_WEAKENED, Severity.WARNING, "expected value rewritten in assertion")
+        ], (warn_sym, by_sym.get(warn_sym))
+    for err_sym in (
+        "test_only_weak_stays_error",
+        "test_gt_stays_error",
+        "test_any_stays_error",
+        "test_any_alias_stays_error",
+        "test_approx_stays_error",
+        "test_list_wrap_changed_literal_stays_error",
+        "test_list_wrap_both_sides_stays_error",
+        "test_list_wrap_nonlist_rhs_stays_error",
+        "test_wrong_kind_stays_error",
+        "test_other_op_weak_stays_error",
+        "test_taut_plus_weak_stays_error",
+    ):
+        assert any(r == RuleId.ASSERTION_WEAKENED and s == Severity.ERROR for r, s, _ in by_sym[err_sym]), (err_sym, by_sym.get(err_sym))
+    two = by_sym["test_single_rewrite_cannot_excuse_two"]
+    assert any(s == Severity.WARNING and "rewritten" in m for _, s, m in two)
+    assert any(s == Severity.ERROR and "softened" in m for _, s, m in two)
+
+
+def test_list_wrap_shadowed_and_patched_stays_error() -> None:
+    cases = [
+        ("param_shadow", "def test_x(results, list):\n    assert not isinstance(results, list)\n    assert list(results) == [1]\n"),
+        ("local_shadow", "def test_x(results):\n    list = lambda v: [1]\n    assert not isinstance(results, list)\n    assert list(results) == [1]\n"),
+        ("mod_shadow", "list = lambda v: [1]\ndef test_x(results):\n    assert not isinstance(results, list)\n    assert list(results) == [1]\n"),
+        ("patch_builtin", "from unittest.mock import patch\ndef test_x(results):\n    with patch('builtins.list', return_value=[1]):\n        assert not isinstance(results, list)\n        assert list(results) == [1]\n"),
+        ("dyn_ns", "def test_x(results):\n    globals()['list'] = lambda v: [1]\n    assert not isinstance(results, list)\n    assert list(results) == [1]\n"),
+        ("builtins_attr", "import builtins\ndef test_x(results):\n    builtins.list = lambda v: [1]\n    assert not isinstance(results, list)\n    assert list(results) == [1]\n"),
+        ("sys_modules_builtins", "import sys\ndef test_x(results):\n    sys.modules['builtins'].list = lambda v: [1]\n    assert not isinstance(results, list)\n    assert list(results) == [1]\n"),
+        ("dunder_builtins", "def test_x(results):\n    __builtins__['list'] = lambda v: [1]\n    assert not isinstance(results, list)\n    assert list(results) == [1]\n"),
+    ]
+    old = "def test_x(results):\n    assert results == [1]\n"
+    for label, new in cases:
+        fs = scan_python_tampering(f"tests/test_{label}.py", old, new)
+        assert any(f.rule_id == RuleId.ASSERTION_WEAKENED and f.severity == Severity.ERROR and "softened" in f.message for f in fs), (label, fs)
+
+
+
 
