@@ -11,10 +11,11 @@ jobs:
   assertgate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - uses: ./
         with:
-          fail-on: none
+          preset: standard
+          fail-on: error
           fail-mode: open
