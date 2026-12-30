@@ -677,5 +677,63 @@ def test_partial_import_original_preserving_named_imports() -> None:
         assert _rules(scan_ts_theater(path, src)) == {RuleId.SUT_MOCKING}, (path, src)
 
 
+def test_node_test_planned_reachability_ok() -> None:
+    clean_cases = [
+        # Callback reachability with string literal message under t.plan(N).
+        "test('stream', (t, done) => {\n  t.plan(2);\n  stream.on('end', () => {\n    t.assert.ok('stream ended');\n  });\n  t.assert.strictEqual(res.statusCode, 205);\n  done();\n});\n",
+        # Concise arrow callback under ctx.plan(N).
+        "test('concise', (ctx) => {\n  ctx.plan(1);\n  emitter.on('done', () => ctx.assert.ok('done'));\n});\n",
+        # Named/anonymous function expression property callback under t.plan(N).
+        "test('bad url', async t => {\n  t.plan(2);\n  const opts = { onBadUrl: function (p, _, res) { t.assert.ok('called'); res.end(p); } };\n  t.assert.strictEqual(run(opts), 400);\n});\n",
+        # Method shorthand callback under t.plan(N).
+        "test('method', t => {\n  t.plan(1);\n  const h = { onEvent() { t.assert.ok('hit'); } };\n  run(h);\n});\n",
+        # Subtest t.test owns its own t.plan(2) inside an outer test without plan.
+        "test('subtests', async t => {\n  for (const [m, exp] of cases) {\n    await t.test(m, t => {\n      t.plan(2);\n      const log = { [m]: (...logged) => { t.assert.ok(true); t.assert.deepStrictEqual(logged, exp); } };\n      ctrl[m](log);\n    });\n  }\n});\n",
+        # Catch block reachability sentinel paired with t.plan(N).
+        "test('throws', t => {\n  t.plan(2);\n  try { freeze.x = 2; t.assert.fail(); } catch (err) { t.assert.ok(err instanceof TypeError); t.assert.ok(true); }\n});\n",
+        # Top-level sentinel paired with t.plan(N) and negative callback t.assert.fail.
+        "test('no log', t => {\n  t.plan(1);\n  const req = { log: { info: () => { t.assert.fail('unexpected'); } } };\n  ctrl.routeNotFound(req);\n  t.assert.ok(true, 'logger was not called');\n});\n",
+    ]
+    hollow_cases = [
+        # No t.plan(N).
+        "test('unplanned', async t => {\n  await ready();\n  t.assert.ok(true);\n});\n",
+        # Non-positive t.plan(0).
+        "test('zero', t => {\n  t.plan(0);\n  stream.on('end', () => { t.assert.ok('ended'); });\n});\n",
+        # Top-level t.assert.ok(true) with t.plan(N) and no nested t.assert.fail.
+        "test('top', t => {\n  t.plan(1);\n  computeTax(100);\n  t.assert.ok(true);\n});\n",
+        # Top-level stray t.assert.ok(true) alongside real assertion.
+        "test('stray', t => {\n  t.plan(2);\n  t.assert.strictEqual(add(1, 2), 3);\n  t.assert.ok(true);\n});\n",
+        # Plain if/else/block is not a callback or catch.
+        "test('if', t => {\n  t.plan(1);\n  if (cond) { t.assert.ok(true); }\n});\n",
+        # Conditional t.plan inside if does not count.
+        "test('cond plan', t => {\n  if (cond) t.plan(1);\n  stream.on('end', () => { t.assert.ok('ended'); });\n});\n",
+        # Subtest without its own plan does not inherit sibling subtest's plan.
+        "test('sibling', async t => {\n  await t.test('a', t => { t.plan(1); s.on('end', () => { t.assert.ok('ok'); }); });\n  await t.test('b', t => { t.assert.ok(true); });\n});\n",
+        # Shadowed receiver in callback, concise arrow, catch, or var decl fails closed.
+        "test('shadow cb', t => {\n  t.plan(1);\n  s.on('end', (t) => { t.assert.ok(true); });\n});\n",
+        "test('shadow arrow', t => {\n  t.plan(1);\n  s.on('end', (t) => t.assert.ok(true));\n});\n",
+        "test('shadow catch', t => {\n  t.plan(1);\n  try { boom(); } catch (t) { t.assert.ok(true); }\n});\n",
+        "test('shadow const', t => {\n  t.plan(1);\n  const t = fake;\n  s.on('end', () => { t.assert.ok('ended'); });\n});\n",
+        "test('shadow destruct', t => {\n  t.plan(1);\n  const { t } = env;\n  s.on('end', () => { t.assert.ok('ended'); });\n});\n",
+        "test('shadow typed', t => {\n  t.plan(1);\n  const t: any = fake;\n  s.on('end', () => { t.assert.ok('ended'); });\n});\n",
+        # IIFE is not an async callback.
+        "test('iife', t => {\n  t.plan(1);\n  (() => { t.assert.ok(true); })();\n});\n",
+        # Bare assert.ok(true) and expect(true).toBe(true) remain hollow even under t.plan.
+        "test('bare', t => {\n  t.plan(1);\n  s.on('end', () => { assert.ok(true); });\n});\n",
+        "test('expect', t => {\n  t.plan(1);\n  s.on('end', () => { expect(true).toBe(true); });\n});\n",
+    ]
+    for src in clean_cases:
+        assert scan_ts_theater("test/app.test.js", src) == [], src
+    for src in hollow_cases:
+        assert _rules(scan_ts_theater("test/app.test.js", src)) == {RuleId.HOLLOW_ASSERTION}, src
+    # Planned reachability sentinel must not count as a real assertion against mock-only checks.
+    mock_src = (
+        "test('mock', t => {\n  t.plan(1);\n  const spy = vi.fn();\n"
+        "  s.on('end', () => { t.assert.ok('ended'); });\n"
+        "  t.assert.strictEqual(spy.mock.calls.length, 1);\n});\n"
+    )
+    assert _rules(scan_ts_theater("test/app.test.js", mock_src)) == {RuleId.MOCK_ONLY_THEATER}
+
+
 
 
