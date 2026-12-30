@@ -111,13 +111,20 @@ def _cmp_taut(op: ast.cmpop, l: ast.AST, r: ast.AST, want: bool = True) -> bool:
     lok, lv = _const_val(l); rok, rv = _const_val(r)
     try: return lok and rok and bool(fn(lv, rv)) is want
     except TypeError: return False
+def _eq_is_chain(node: ast.AST) -> list[tuple[ast.Eq | ast.Is, ast.expr, ast.expr]] | None:
+    if not isinstance(node, ast.Compare) or not node.ops or not all(isinstance(op, (ast.Eq, ast.Is)) for op in node.ops): return None
+    terms = (node.left, *node.comparators)
+    return [(op, terms[i], terms[i + 1]) for i, op in enumerate(node.ops)]
 def _bool_val(node: ast.AST, want: bool = True) -> bool:
     if (cv := _const_val(node))[0]: return bool(cv[1]) is want
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not): return _bool_val(node.operand, not want)
     if isinstance(node, ast.BoolOp): return bool(node.values) and (any if isinstance(node.op, ast.Or) == want else all)(_bool_val(x, want) for x in node.values)
     if isinstance(node, ast.IfExp): return _bool_val(node.body, want) and _bool_val(node.orelse, want)
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "bool" and len(node.args) == 1 and not node.keywords: return _bool_val(node.args[0], want)
-    return _cmp_taut(node.ops[0], node.left, node.comparators[0], want) if isinstance(node, ast.Compare) and len(node.ops) == 1 else False
+    if isinstance(node, ast.Compare) and node.ops:
+        terms = (node.left, *node.comparators)
+        return (all if want else any)(_cmp_taut(op, terms[i], terms[i + 1], want) for i, op in enumerate(node.ops))
+    return False
 def _expr_ops(expr: ast.AST, env: dict[str, ast.expr] | None = None) -> list[str]:
     if isinstance(expr, ast.Compare): return [_op_sig(x, env) for x in (expr.left, *expr.comparators)]
     if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not): return _expr_ops(expr.operand, env)
@@ -644,9 +651,10 @@ def _count_assert_conjuncts(test: ast.expr) -> tuple[int, int] | None:
             for ae, be in tpairs:
                 if not _cmp_taut(ast.Eq(), ae, be) and (key := _pair_sig("eq", ae, be)) not in seen:
                     seen.add(key); chk += 1; strong += 1
-        elif isinstance(part, ast.Compare) and len(part.ops) == 1 and isinstance(part.ops[0], (ast.Eq, ast.Is)):
-            if (key := _pair_sig("eq" if isinstance(part.ops[0], ast.Eq) else "is", part.left, part.comparators[0])) not in seen:
-                seen.add(key); chk += 1; strong += 1
+        elif (chain := _eq_is_chain(part)) is not None:
+            for op, lhs, rhs in chain:
+                if not _cmp_taut(op, lhs, rhs) and (key := _pair_sig("eq" if isinstance(op, ast.Eq) else "is", lhs, rhs)) not in seen:
+                    seen.add(key); chk += 1; strong += 1
         elif (key := ("C", ast.dump(part))) not in seen:
             seen.add(key); chk += 1
     return (chk, strong) if chk > 0 else None
@@ -1338,22 +1346,25 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                         for ae, be in tpairs:
                             if not _cmp_taut(ast.Eq(), ae, be) and (key := _pair_sig("eq", ae, be)) not in seen_chk:
                                 seen_chk.add(key); rm = rmult(ast.Tuple(elts=[ae, be], ctx=ast.Load()), taint); eff_checks += rm; eff_strong += rm
-                    elif isinstance(part, ast.Compare) and len(part.ops) == 1 and isinstance(part.ops[0], (ast.Eq, ast.Is)):
-                        if (key := _pair_sig("eq" if isinstance(part.ops[0], ast.Eq) else "is", part.left, part.comparators[0])) not in seen_chk:
-                            seen_chk.add(key); rm = rmult(part, taint); eff_checks += rm; eff_strong += rm
+                    elif (chain := _eq_is_chain(part)) is not None:
+                        for op, lhs, rhs in chain:
+                            if not _cmp_taut(op, lhs, rhs) and (key := _pair_sig("eq" if isinstance(op, ast.Eq) else "is", lhs, rhs)) not in seen_chk:
+                                seen_chk.add(key); rm = rmult(ast.Compare(left=lhs, ops=[op], comparators=[rhs]), taint); eff_checks += rm; eff_strong += rm
                     elif (key := ("C", ast.dump(part))) not in seen_chk:
                         seen_chk.add(key); eff_checks += rmult(part, taint)
                 asserts += max(1, len(seen_chk)); eff_checks += int(not seen_chk)
                 for part in conjuncts:
-                    if isinstance(part, ast.Compare) and len(part.ops) == 1 and isinstance(part.ops[0], (ast.Eq, ast.Is)):
-                        is_eq = isinstance(part.ops[0], ast.Eq)
-                        for env in _row_envs(part, cur_env, param_envs):
-                            if is_eq:
-                                sl, sr = _subst_expr(part.left, env), _subst_expr(part.comparators[0], env)
-                                sig = _pair_sig("eq", sl, sr); add_s(sig, s.lineno)
-                                pair = (sl, sr); eq_pairs.setdefault(sig, []).append(pair); full_eq.append(pair)  # type: ignore[arg-type]
-                            else:
-                                sig = _pair_sig("is", part.left, part.comparators[0], env); add_s(sig, s.lineno)
+                    if (chain := _eq_is_chain(part)) is not None:
+                        for op, lhs, rhs in chain:
+                            if _cmp_taut(op, lhs, rhs): continue
+                            is_eq = isinstance(op, ast.Eq)
+                            for env in _row_envs(ast.Compare(left=lhs, ops=[op], comparators=[rhs]), cur_env, param_envs):
+                                if is_eq:
+                                    sl, sr = _subst_expr(lhs, env), _subst_expr(rhs, env)
+                                    sig = _pair_sig("eq", sl, sr); add_s(sig, s.lineno)
+                                    pair = (sl, sr); eq_pairs.setdefault(sig, []).append(pair); full_eq.append(pair)  # type: ignore[arg-type]
+                                else:
+                                    sig = _pair_sig("is", lhs, rhs, env); add_s(sig, s.lineno)
                     else: [weak.update(_expr_ops(part, env)) for env in _row_envs(part, cur_env, param_envs)]
                 if top_level: _blank_local(_namedexpr_binds(s), aliases, fns)
             elif isinstance(s, (ast.For, ast.AsyncFor)):
