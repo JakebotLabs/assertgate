@@ -611,6 +611,26 @@ def test_partial_import_original_preserving_named_imports() -> None:
             "import { db } from './db';\n"
             "vi.mock(import('./db'), async (orig) => ({ ...(await orig()), 'other': 1, }));\n",
         ),
+        (
+            "tests/order.test.ts",
+            "import { db } from './db';\n"
+            "vi.mock('./db', async (orig): Promise<Record<string, unknown>> => ({ ...(await orig()), other: 1 }));\n",
+        ),
+        (
+            "tests/order.test.ts",
+            "import { db } from './db';\n"
+            "vi.mock('./db', async (orig): Promise<Pick<Foo, 'a' | 'b'>> => ({ ...(await orig()), other: 1 }));\n",
+        ),
+        (
+            "tests/order.test.ts",
+            "import { db } from './db';\n"
+            "vi.mock('./db', async (orig): Promise<Omit<typeof import('./db'), 'x'>> => ({ ...(await orig()), other: 1 }));\n",
+        ),
+        (
+            "tests/order.test.ts",
+            "import { db } from './db';\n"
+            "vi.mock('./db', async (orig) => ({ ...await orig<Record<string, unknown>>(), getCache: () => new Map<string, number>() }));\n",
+        ),
     ]
     bad_cases = [
         # Overrides the exact named import (plain, quoted, method, getter, async, shorthand).
@@ -620,6 +640,14 @@ def test_partial_import_original_preserving_named_imports() -> None:
         ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), get db() { return null; } }));\n"),
         ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), async db() { return null; } }));\n"),
         ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), db }));\n"),
+        # Escaped quoted keys fail closed (override and __proto__ bypass guards).
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), '\\x64b': () => null }));\n"),
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), '\\u0064b': () => null }));\n"),
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), '\\x5f_proto__': { db: () => null } }));\n"),
+        # Comparison operators < and > ( across object properties must not swallow overridden/computed keys.
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), isSmall: a < b, db: () => null, isLarge: c > (0) }));\n"),
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), x: a < b, ['db']: () => null, y: c > (1) }));\n"),
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), x: a < b, db, y: c > (1) }));\n"),
         # Overrides original exported name even when aliased.
         ("tests/order.test.ts", "import { createOrder as makeOrder } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), createOrder: () => null }));\n"),
         # Computed key, extra spread, __proto__, missing spread, duplicate spread, orig passed/reused.

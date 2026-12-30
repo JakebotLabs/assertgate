@@ -1101,6 +1101,21 @@ def _is_orig_spread(toks: list[Tok], es: int, ee: int, m: dict[int, int], is_ts:
         if (q2 := skip_generic(toks, q)) == q or q2 >= eq: return False
         q = q2
     return q + 1 < eq and toks[q].val == "(" and q in m and m[q] == eq - 1 and m[q] == q + 1
+def _has_top_colon(toks: list[Tok], s: int, e: int, m: dict[int, int]) -> bool:
+    k = s
+    while k < e:
+        if k in m and toks[k].val in ("(", "[", "{"): k = m[k] + 1
+        elif toks[k].val == ":": return True
+        else: k += 1
+    return False
+def _obj_prop_bounds(toks: list[Tok], open_b: int, close_b: int, m: dict[int, int], is_ts: bool) -> list[tuple[int, int]]:
+    out, cur, i = [], open_b + 1, open_b + 1
+    while i < close_b:
+        if i in m and toks[i].val in ("(", "[", "{"): i = m[i] + 1
+        elif is_ts and toks[i].kind == "op" and toks[i].val == "<" and i < (g := skip_generic(toks, i)) <= close_b and not _has_top_colon(toks, i + 1, g, m): i = g
+        elif toks[i].kind == "punc" and toks[i].val == ",": out.append((cur, i)); cur = i = i + 1
+        else: i += 1
+    return [*out, (cur, close_b)] if cur < close_b else out
 def _preserving_orig_overrides(toks: list[Tok], a: int, b: int, m: dict[int, int], is_ts: bool) -> set[str] | None:
     a, b = _unwrap_tok_parens(toks, a, b, m)
     if a >= b or toks[a].kind != "id" or toks[a].val != "async": return None
@@ -1135,7 +1150,7 @@ def _preserving_orig_overrides(toks: list[Tok], a: int, b: int, m: dict[int, int
     p, b = _unwrap_tok_parens(toks, p + 1, b, m)
     if p >= b or toks[p].val != "{" or p not in m or m[p] != b - 1: return None
     overridden: set[str] = set(); orig_spreads = 0
-    for es, ee in _arg_bounds(toks, p, m[p], m, is_ts):
+    for es, ee in _obj_prop_bounds(toks, p, m[p], m, is_ts):
         if es >= ee: continue
         if toks[es].kind == "op" and toks[es].val == "...":
             if not _is_orig_spread(toks, es, ee, m, is_ts, orig): return None
@@ -1150,7 +1165,7 @@ def _preserving_orig_overrides(toks: list[Tok], a: int, b: int, m: dict[int, int
         if toks[ks].kind == "id": key_name = toks[ks].val
         elif toks[ks].kind == "str" and toks[ks].val[0] in ("'", '"'): key_name = unquote_str(toks[ks])
         else: return None
-        if not key_name or key_name == "__proto__": return None
+        if not key_name or "\\" in key_name or key_name == "__proto__": return None
         nxt = ks + 1
         if nxt == ee:
             if ks != es or toks[ks].kind != "id" or key_name == orig: return None
