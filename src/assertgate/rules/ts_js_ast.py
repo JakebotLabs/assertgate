@@ -478,13 +478,49 @@ def _recv_at(toks: list[Tok], r: int, s: int, rm: dict[int, int], is_ts: bool, s
         while p >= s and gd > 0: gd += (len(toks[p].val) if toks[p].kind == "op" and toks[p].val in (">", ">>", ">>>") else (-1 if toks[p].kind == "op" and toks[p].val == "<" else 0)); p -= 1
     if p > s and toks[p].kind == "id" and toks[p - 1].kind == "id" and toks[p - 1].val == "new": return [(cl, False, cl)] if (cl := _lookup(sc, toks[p].val, "c")) else []
     return [] if toks[r].kind != "id" or not _is_bare(toks, r) else (([(tc, sc["st"], tc)] if tc else []) if (nm := toks[r].val) == "this" else (([(par, sc["st"], tc)] if sc["o"] and sc["o"]["par"] and (par := _lookup(sc["o"]["s"], sc["o"]["par"], "c")) else []) if nm == "super" else ([(cl, False, cl) for cl in vs.values()] if (vs := _lookup(sc, nm, "v")) is not None else ([(cl, True, cl)] if (cl := _lookup(sc, nm, "c")) else []))))
-_CTRL_KW = frozenset({"if", "for", "while", "switch", "with"})
+_PAREN_CTRL_KW = frozenset({"if", "for", "while", "switch", "with"})
+_NON_METHOD_KW = _PAREN_CTRL_KW | frozenset({"catch", "case"})
 _METHOD_PREV = frozenset({"{", ",", ";", "}", "async", "static", "get", "set", "*", "]", "function"})
 def _is_iife_brace(toks: list[Tok], close_b: int, end: int) -> bool:
     if close_b + 1 < end and toks[close_b + 1].val == "(": return True
     return close_b + 2 < end and toks[close_b + 1].val == ")" and toks[close_b + 2].val == "("
+def _prev_non_generic(toks: list[Tok], p: int, start: int) -> int:
+    if p >= start and toks[p].kind == "op" and toks[p].val in (">", ">>", ">>>"):
+        gd = len(toks[p].val); p -= 1
+        while p >= start and gd > 0:
+            if toks[p].kind == "op" and toks[p].val in (">", ">>", ">>>"): gd += len(toks[p].val)
+            elif toks[p].kind == "op" and toks[p].val == "<": gd -= 1
+            p -= 1
+    return p
+def _is_fn_or_method_hdr(toks: list[Tok], op: int, start: int) -> bool:
+    p = _prev_non_generic(toks, op - 1, start)
+    if p >= start and toks[p].kind == "id" and toks[p].val == "function": return True
+    if p > start and toks[p].val == "*" and toks[p - 1].kind == "id" and toks[p - 1].val == "function": return True
+    return p >= start and toks[p].kind == "id" and toks[p].val not in _NON_METHOD_KW and (p == start or toks[p - 1].val in _METHOD_PREV)
+def _skip_ts_ret_hdr(toks: list[Tok], end_i: int, start: int, m: dict[int, int], rm: dict[int, int], is_ts: bool, before_arrow: bool) -> int:
+    if not is_ts or end_i < start or toks[end_i].val in (":", ";", ",", "=", "{", "=>"): return end_i
+    j, gd, target = end_i, 0, end_i + 1
+    while j >= start:
+        tv = toks[j].val
+        if tv in (";", "{", "(", "[") or (gd == 0 and tv in (",", "=")): break
+        if tv == "=>":
+            if before_arrow or gd > 0 or j - 1 < start or toks[j - 1].val != ")": break
+            j -= 1; continue
+        if tv == ":" and gd == 0:
+            if j < end_i and j - 1 >= start and toks[j - 1].val == ")" and j - 1 in rm and (lp := rm[j - 1]) >= start:
+                hdr_ok = (_can_be_arrow(toks, lp) and _is_ts_type_colon(toks, j, m, rm, is_ts)) if before_arrow else _is_fn_or_method_hdr(toks, lp, start)
+                if hdr_ok and _skip_ts_ret_fwd(toks, j, target + 1, m, is_ts, allow_arrow=before_arrow) == target:
+                    return j - 1
+            j -= 1; continue
+        if tv in (")", "]", "}"):
+            if j in rm and rm[j] >= start: j = rm[j] - 1; continue
+            break
+        if toks[j].kind == "op" and tv in (">", ">>", ">>>"): gd += len(tv)
+        elif toks[j].kind == "op" and tv == "<" and gd > 0: gd -= 1
+        j -= 1
+    return end_i
 def _arrow_params_before(toks: list[Tok], arrow_i: int, start: int, m: dict[int, int], rm: dict[int, int], is_ts: bool) -> tuple[str, ...]:
-    p = arrow_i - 1
+    p = _skip_ts_ret_hdr(toks, arrow_i - 1, start, m, rm, is_ts, True)
     if p >= start and toks[p].kind == "id": return (toks[p].val,)
     if p >= start and toks[p].val == ")" and p in rm and rm[p] >= start: return tuple(_pparams(toks, rm[p], p, m, is_ts))
     return ()
@@ -493,20 +529,12 @@ def _brace_frame(toks: list[Tok], k: int, start: int, end: int, m: dict[int, int
     if toks[k - 1].val == "=>":
         return ("block", ()) if _is_iife_brace(toks, m[k], end) else ("fn", _arrow_params_before(toks, k - 1, start, m, rm, is_ts))
     if toks[k - 1].kind == "id" and toks[k - 1].val == "catch": return ("catch", ())
-    if toks[k - 1].val == ")" and k - 1 in rm and rm[k - 1] >= start:
-        op = rm[k - 1]; ps = tuple(_pparams(toks, op, k - 1, m, is_ts)); p = op - 1
-        if is_ts and p >= start and toks[p].kind == "op" and toks[p].val in (">", ">>", ">>>"):
-            gd = len(toks[p].val); p -= 1
-            while p >= start and gd > 0:
-                if toks[p].kind == "op" and toks[p].val in (">", ">>", ">>>"): gd += len(toks[p].val)
-                elif toks[p].kind == "op" and toks[p].val == "<": gd -= 1
-                p -= 1
+    p_end = _skip_ts_ret_hdr(toks, k - 1, start, m, rm, is_ts, False)
+    if p_end >= start and toks[p_end].val == ")" and p_end in rm and rm[p_end] >= start:
+        op = rm[p_end]; ps = tuple(_pparams(toks, op, p_end, m, is_ts)); p = _prev_non_generic(toks, op - 1, start)
         if p >= start and toks[p].kind == "id" and toks[p].val == "catch": return ("catch", ps)
         if _is_iife_brace(toks, m[k], end): return ("block", ())
-        if p >= start and toks[p].kind == "id" and toks[p].val == "function": return ("fn", ps)
-        if p >= start and toks[p].val == "*" and p > start and toks[p - 1].kind == "id" and toks[p - 1].val == "function": return ("fn", ps)
-        if p >= start and toks[p].kind == "id" and toks[p].val not in _CTRL_KW:
-            if p == start or toks[p - 1].val in _METHOD_PREV: return ("fn", ps)
+        if _is_fn_or_method_hdr(toks, op, start): return ("fn", ps)
     return ("block", ())
 def _has_var_decl(toks: list[Tok], bs: int, be: int, m: dict[int, int], recv: str, stop_i: int) -> bool:
     def _pat_has(s: int, e: int, in_pat: bool = False) -> bool:
@@ -544,12 +572,12 @@ def _is_stmt_start(toks: list[Tok], p: int, bs: int, rm: dict[int, int]) -> bool
     prev = toks[p - 1]
     if prev.val in (";", "}"): return True
     if prev.val in ("else", "try", "finally", "do", "?", ":", "=>", "&&", "||", "??"): return False
-    if prev.val == ")" and p - 1 in rm and rm[p - 1] > bs and toks[rm[p - 1] - 1].kind == "id" and toks[rm[p - 1] - 1].val in _CTRL_KW: return False
+    if prev.val == ")" and p - 1 in rm and (op := rm[p - 1]) > bs and ((toks[op - 1].kind == "id" and toks[op - 1].val in _PAREN_CTRL_KW) or (op - 2 >= bs and toks[op - 1].val == "await" and toks[op - 2].val == "for")): return False
     return toks[p].line > prev.line and prev.val not in _CONT_OPS
 def _has_direct_plan(toks: list[Tok], bs: int, be: int, m: dict[int, int], rm: dict[int, int], is_ts: bool, recv: str) -> bool:
     i = bs
     while i < be:
-        if toks[i].val == "{" and i in m: i = m[i] + 1; continue
+        if toks[i].val in ("{", "(", "[") and i in m: i = m[i] + 1; continue
         if toks[i].kind == "id" and toks[i].val == recv and _is_bare(toks, i) and _is_stmt_start(toks, i, bs, rm):
             if i + 3 < be and toks[i + 1].val == "." and toks[i + 2].kind == "id" and toks[i + 2].val == "plan" and toks[i + 3].val == "(" and i + 3 in m and m[i + 3] < be:
                 pargs = split_args(toks, i + 3, m[i + 3], m, is_ts=is_ts)

@@ -715,17 +715,41 @@ def test_node_test_planned_reachability_ok() -> None:
         "test('shadow catch', t => {\n  t.plan(1);\n  try { boom(); } catch (t) { t.assert.ok(true); }\n});\n",
         "test('shadow const', t => {\n  t.plan(1);\n  const t = fake;\n  s.on('end', () => { t.assert.ok('ended'); });\n});\n",
         "test('shadow destruct', t => {\n  t.plan(1);\n  const { t } = env;\n  s.on('end', () => { t.assert.ok('ended'); });\n});\n",
-        "test('shadow typed', t => {\n  t.plan(1);\n  const t: any = fake;\n  s.on('end', () => { t.assert.ok('ended'); });\n});\n",
         # IIFE is not an async callback.
         "test('iife', t => {\n  t.plan(1);\n  (() => { t.assert.ok(true); })();\n});\n",
         # Bare assert.ok(true) and expect(true).toBe(true) remain hollow even under t.plan.
         "test('bare', t => {\n  t.plan(1);\n  s.on('end', () => { assert.ok(true); });\n});\n",
         "test('expect', t => {\n  t.plan(1);\n  s.on('end', () => { expect(true).toBe(true); });\n});\n",
     ]
+    ts_clean_cases = [
+        "test('outer', async (t: TestContext): Promise<void> => {\n  await t.test('sub', (t: TestContext): void => {\n    t.plan(1);\n    s.on('end', () => { t.assert.ok('ended'); });\n  });\n});\n",
+        "test('cb ret', (t: TestContext): void => {\n  t.plan(2);\n  const opts = { onBadUrl: function (p: string): void { t.assert.ok('called'); res.end(p); } };\n  const h = { onEvent(): void { t.assert.ok('hit'); } };\n  run(opts, h);\n});\n",
+        "test('obj ret', (t: TestContext): void => {\n  t.plan(1);\n  const h = { onEvent(): { ok: boolean } { t.assert.ok('hit'); return { ok: true }; } };\n  run(h);\n});\n",
+        "test('generic ret', (t: TestContext): void => {\n  t.plan(1);\n  const h = { async onEvent<T>(x: T): Promise<Record<string, number>> { t.assert.ok('hit'); return {}; } };\n  run(h);\n});\n",
+    ]
+    ts_hollow_cases = [
+        "test('shadow typed', (t: TestContext) => {\n  t.plan(1);\n  const t: any = fake;\n  s.on('end', () => { t.assert.ok('ended'); });\n});\n",
+        "test('ts shadow blk', (t): void => { t.plan(1); s.on('end', (t): void => { t.assert.ok(true); }); });\n",
+        "test('ts shadow conc', (t): void => { t.plan(1); s.on('end', (t): void => t.assert.ok(true)); });\n",
+        "test('sub no plan', async (t): Promise<void> => { t.plan(1); await t.test('sub', (t): void => { t.assert.ok(true); }); });\n",
+        "test('sub fail leak', async (t: TestContext) => { t.plan(1); await t.test('sub', (t: TestContext): void => { t.assert.fail('no'); }); t.assert.ok(true); });\n",
+        "test('shadow fn ret', (t: TestContext) => { t.plan(1); const opts = { onBadUrl: function (t: TestContext): void { t.assert.ok('called'); } }; run(opts); });\n",
+        "test('shadow meth ret', (t: TestContext) => { t.plan(1); const h = { onEvent(t: TestContext): void { t.assert.ok('hit'); } }; run(h); });\n",
+        "test('ternary colon', (t: TestContext) => { t.plan(1); const x = cond ? fn(t) : { a: t.assert.ok(true) }; });\n",
+        "test('case colon', (t: TestContext) => { t.plan(1); switch (x) { case (t): { t.assert.ok(true); } } });\n",
+        "test('obj arrow', (t: TestContext) => { t.plan(1); const h = { fn: (t) => { t.assert.ok(true); } }; run(h); });\n",
+        "test('obj bare arrow', (t: TestContext) => { t.plan(1); const h = { fn: t => { t.assert.ok(true); } }; run(h); });\n",
+        "test('for hdr', (t: TestContext) => { for (let i = 0; false; t.plan(1)) {} s.on('end', () => { t.assert.ok('ended'); }); });\n",
+        "test('for await', async (t: TestContext) => { for await (const x of xs)\n  t.plan(1);\ns.on('end', () => { t.assert.ok('ended'); }); });\n",
+    ]
     for src in clean_cases:
         assert scan_ts_theater("test/app.test.js", src) == [], src
     for src in hollow_cases:
         assert _rules(scan_ts_theater("test/app.test.js", src)) == {RuleId.HOLLOW_ASSERTION}, src
+    for src in ts_clean_cases:
+        assert scan_ts_theater("test/app.test.ts", src) == [], src
+    for src in ts_hollow_cases:
+        assert _rules(scan_ts_theater("test/app.test.ts", src)) == {RuleId.HOLLOW_ASSERTION}, src
     # Planned reachability sentinel must not count as a real assertion against mock-only checks.
     mock_src = (
         "test('mock', t => {\n  t.plan(1);\n  const spy = vi.fn();\n"
@@ -733,6 +757,14 @@ def test_node_test_planned_reachability_ok() -> None:
         "  t.assert.strictEqual(spy.mock.calls.length, 1);\n});\n"
     )
     assert _rules(scan_ts_theater("test/app.test.js", mock_src)) == {RuleId.MOCK_ONLY_THEATER}
+    # Preserve module-level _CTRL_KW handling for do ... while in mock_only_theater checks.
+    do_cases = [
+        "function checkReal() { expect(1 + 2).toBe(3); }\ntest('t', () => {\n  const fn = vi.fn();\n  do\n    checkReal();\n  while (false);\n  expect(fn).toHaveBeenCalled();\n});\n",
+        "function checkReal() { expect(1 + 2).toBe(3); }\ndo\n  test('t', () => { const fn = vi.fn(); checkReal(); expect(fn).toHaveBeenCalled(); });\nwhile (false);\n",
+        "do function h() { expect(1 + 2).toBe(3); } while (false);\ntest('t', () => { const fn = vi.fn(); h(); expect(fn).toHaveBeenCalled(); });\n",
+    ]
+    for src in do_cases:
+        assert _rules(scan_ts_theater("test/app.test.js", src)) == {RuleId.MOCK_ONLY_THEATER}, src
 
 
 
