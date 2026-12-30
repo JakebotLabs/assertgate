@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import ast, copy, operator
+import ast, copy, operator, re
 from collections import Counter
 from assertgate.models import Finding, RuleId, Severity
 from assertgate.rules.python_ast import _PURE_TAUTOLOGY, _RAISES_SUFFIXES, _chain, _fn_allows, _is_std_assert_res, _is_std_chain_blocked, _mod_std_aliases, _parse, _resolve_py_alias, _scan_allows, _std_assert_operands, _std_shadowed
@@ -1819,12 +1819,28 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
         if na < oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"assertions reduced: {oa} -> {na}", nq))
         if nra < ora: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"raises checks dropped: {ora} -> {nra}", nq))
         added_s, added_w, added_taut, weak_hit = ns - os_, nw - ow, nt > ot, False
+        avail_add = Counter(added_s)
         added_s_nonlit = {o: nsl[s] for s in added_s for o in s[1] if o.startswith("E:")}
-        for ms in os_ - ns:
-            if ms[0] == "eq" and "L:NoneType:None" in ms[1] and added_s[("is", ms[1])] > 0: continue
+        unmatched_ms: list[_Sig] = []
+        for ms in (os_ - ns).elements():
+            if ms[0] == "eq" and "L:NoneType:None" in ms[1] and avail_add[("is", ms[1])] > 0:
+                avail_add[("is", ms[1])] -= 1
+                continue
             if ms[0] == "eq" and _is_implied_by_strong(o_eq.get(ms, []), n_full): continue
+            unmatched_ms.append(ms)
+        asym_ex: frozenset[str] | None = None
+        list_ok: bool | None = None
+        for ms in unmatched_ms:
             ops = {o for o in ms[1] if o.startswith("E:")} or set(ms[1])
-            if ops & added_w.keys(): weak_hit = True; out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nfn.lineno, "assertion operator softened", nq))
+            if hit_w := (ops & added_w.keys()):
+                if asym_ex is None: asym_ex = _asym_extra(new_a, nfn)
+                if list_ok is None: list_ok = bool(n_full) and _list_unshadowed(new_tree, nfn, new_a, new_mr0, new_std_blk_fn(), sc_cache)
+                if (rw_s := _match_same_kind_rewrite(ms, hit_w, avail_add, asym_ex, n_full=n_full, list_ok=list_ok)) is not None:
+                    avail_add[rw_s] -= 1
+                    out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.WARNING, path, nsl.get(rw_s, nfn.lineno), "expected value rewritten in assertion", nq))
+                else:
+                    weak_hit = True
+                    out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nfn.lineno, "assertion operator softened", nq))
             elif (hit := next((o for o in ops if o in added_s_nonlit), None)) is not None: out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.WARNING, path, added_s_nonlit[hit], "expected value rewritten in assertion", nq))
             elif added_taut and not weak_hit: weak_hit = True; out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nfn.lineno, "tautological assertion added", nq))
             elif na >= oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.WARNING, path, nfn.lineno, "strong assertion removed or replaced", nq))
@@ -1843,6 +1859,68 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
         ohs = list(old_e.get(key, ())); rem = [nh for nh in nhs if (i := next((j for j, oh in enumerate(ohs) if oh[1] == nh[1] and oh[2] == nh[2]), None)) is None or ohs.pop(i) is None]
         [out.append(Finding(RuleId.EXIT_ZERO_IN_TEST, Severity.ERROR, path, nh[0], "exit(0) added or moved in test file", key[0])) for nh in rem if (i := next((j for j, oh in enumerate(ohs) if not _moved(oh, nh)), None)) is None or ohs.pop(i) is None]
     return out, del_moves, add_moves
+_ASYM_NAMES = frozenset({"ANY", "approx"})
+_ASYM_RE = re.compile(r"(?:id|attr)='(ANY|approx)'")
+def _asym_cnt(sig: _Sig, extra_names: frozenset[str] = frozenset()) -> Counter[str]:
+    out = Counter(m.group(1) for op in sig[1] for m in _ASYM_RE.finditer(op))
+    for nm in extra_names:
+        if nm in _ASYM_NAMES: continue
+        tok = f"id='{nm}'"
+        if cnt := sum(op.count(tok) for op in sig[1]): out[nm] += cnt
+    return out
+def _asym_extra(mod_a: dict[str, str], nfn: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[str]:
+    return frozenset(k for k, v in mod_a.items() if v.rsplit(".", 1)[-1] in _ASYM_NAMES) | frozenset(
+        a.asname or a.name
+        for n in ast.walk(nfn)
+        if isinstance(n, ast.ImportFrom) and n.level == 0
+        for a in n.names
+        if a.name in _ASYM_NAMES
+    )
+def _list_wrap_arg(expr: ast.AST) -> ast.expr | None:
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "list" and len(expr.args) == 1 and not expr.keywords and not isinstance(expr.args[0], ast.Starred):
+        return expr.args[0]
+    return None
+def _list_unshadowed(new_tree: ast.Module, nfn: ast.FunctionDef | ast.AsyncFunctionDef, new_a: dict[str, str], mr0: tuple[bool, set[str]], std_blk: frozenset[str], sc_cache: dict[int, tuple[set[str], set[str], set[str]]] | None) -> bool:
+    if mr0[0] or "list" in mr0[1] or "list" in new_a or "list" in std_blk or "builtins" in std_blk or "builtins.list" in std_blk: return False
+    globs, nonlocs, locs = _cached_scope(nfn, sc_cache)
+    if "list" in (globs | nonlocs | locs | _fn_args(nfn)): return False
+    if any(
+        (isinstance(n, ast.arg) and n.arg == "list")
+        or (isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.id == "list")
+        or (isinstance(n, ast.alias) and (n.asname or n.name.split(".", 1)[0]) == "list")
+        or (isinstance(n, _FN_CLS) and n.name == "list")
+        or (isinstance(n, _GLOB_NONLOC) and "list" in n.names)
+        or (isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name == "list")
+        or (isinstance(n, ast.MatchMapping) and n.rest == "list")
+        or (_TYPE_ALIAS and isinstance(n, _TYPE_ALIAS) and isinstance(n.name, ast.Name) and n.name.id == "list")
+        for n in ast.walk(nfn)
+    ):
+        return False
+    return not any(
+        _is_dyn_ns(n)
+        or (isinstance(n, ast.Name) and n.id in (_DYN_NS_NAMES | {"__builtins__"}))
+        or (isinstance(n, ast.Constant) and n.value in ("builtins.list", "builtins"))
+        or (isinstance(n, ast.alias) and (n.name == "builtins" or n.name.startswith("builtins.") or n.asname == "builtins"))
+        or (isinstance(n, ast.ImportFrom) and (n.module == "builtins" or (n.module or "").startswith("builtins.")))
+        for n in ast.walk(new_tree)
+    )
+def _match_same_kind_rewrite(ms: _Sig, hit_w: set[str], avail_add: Counter[_Sig], asym_extra: frozenset[str] = frozenset(), *, n_full: list[tuple[ast.expr, ast.expr]] = (), list_ok: bool = False) -> _Sig | None:  # type: ignore[assignment]
+    if not hit_w: return None
+    old_asym = _asym_cnt(ms, asym_extra)
+    for cand, cnt in avail_add.items():
+        if cnt > 0 and cand[0] == ms[0] and len(cand[1]) >= len(ms[1]) and len(set(cand[1])) == len(cand[1]) and hit_w <= set(cand[1]):
+            if all(v <= old_asym[k] for k, v in _asym_cnt(cand, asym_extra).items()): return cand
+    if list_ok and ms[0] == "eq":
+        for nl, nr in n_full:
+            l_arg, r_arg = _list_wrap_arg(nl), _list_wrap_arg(nr)
+            if (l_arg is None) == (r_arg is None): continue
+            arg, other = (l_arg, nr) if l_arg is not None else (r_arg, nl)
+            if arg is None or not isinstance(other, ast.List): continue
+            cand = _pair_sig("eq", nl, nr)
+            if avail_add[cand] <= 0 or not all(v <= old_asym[k] for k, v in _asym_cnt(cand, asym_extra).items()): continue
+            unwrapped = (sa, so) if (sa := _op_sig(arg)) <= (so := _op_sig(other)) else (so, sa)
+            if unwrapped == ms[1] and hit_w <= set(unwrapped): return cand
+    return None
 def scan_python_tampering(path: str, old_src: str, new_src: str, *, preset: str = "standard") -> list[Finding]:
     """Flag deleted tests/assertions, added skips, softened/rewritten checks, and exit(0)."""
     return _scan_python_tampering_moves(path, old_src, new_src, preset=preset)[0]
