@@ -436,4 +436,100 @@ def test_fresh_factory_and_node_stream_ctor_define_property() -> None:
     )
     assert scan_ts_theater("express-adapter.spec.ts", st_src) == []
 
+def test_index_test_distinct_parent_mock_is_not_sut() -> None:
+    clean_cases = [
+        (
+            "apps/server/src/router-hono/internal-rpc/index.test.ts",
+            "vi.mock('@/envs/internalRpc', () => ({ internalRpcEnv: settings }));\n"
+            "const { createInternalRpc } = await import('./index');\n"
+            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
+        ),
+        (
+            "apps/server/src/router-hono/internal-rpc/index.test.ts",
+            "vi.mock('@/envs/internalRpc/index', () => ({ internalRpcEnv: settings }));\n"
+            "import { createInternalRpc } from './index';\n"
+            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
+        ),
+        (
+            "apps/server/src/router-hono/internal-rpc/index.test.ts",
+            "vi.mock('../envs/internalRpc', () => ({ internalRpcEnv: settings }));\n"
+            "import { createInternalRpc } from '.';\n"
+            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
+        ),
+        (
+            "src/internal-rpc/__tests__/index.test.ts",
+            "vi.mock('@/envs/internalRpc', () => ({ internalRpcEnv: settings }));\n"
+            "import { createInternalRpc } from '../index';\n"
+            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
+        ),
+    ]
+    bad_cases = [
+        (
+            "apps/server/src/router-hono/internal-rpc/index.test.ts",
+            "vi.mock('./index');\n"
+            "import { createInternalRpc } from './index';\n"
+            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
+        ),
+        (
+            "apps/server/src/router-hono/internal-rpc/index.test.ts",
+            "vi.mock('../internal-rpc');\n"
+            "import { createInternalRpc } from './index';\n"
+            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
+        ),
+        (
+            "apps/server/src/router-hono/internal-rpc/index.test.ts",
+            "vi.mock('@/router-hono/internal-rpc');\n"
+            "import { createInternalRpc } from './index';\n"
+            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
+        ),
+        (
+            "apps/server/src/router-hono/internal-rpc/index.test.ts",
+            "vi.mock('~/router_hono/internalRpc/index');\n"
+            "import { createInternalRpc } from './index';\n"
+            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
+        ),
+        (
+            "apps/server/src/router-hono/internal-rpc/index.test.ts",
+            "vi.mock('@/internalRpc');\n"
+            "import { createInternalRpc } from './index';\n"
+            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
+        ),
+        (
+            "apps/server/src/router-hono/internal-rpc/index.test.ts",
+            "vi.mock('@/src/internalRpc');\n"
+            "import { createInternalRpc } from './index';\n"
+            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
+        ),
+        (
+            "apps/server/src/router-hono/internal-rpc/index.test.ts",
+            "vi.mock('@/envs/internalRpc');\n"
+            "import { helper } from './helper';\n"
+            "it('runs', () => { expect(helper()).toBeDefined(); });\n",
+        ),
+        (
+            "apps/server/src/router-hono/internal-rpc/index.test.ts",
+            "vi.mock('@/envs/internalRpc');\n"
+            "vi.mock('./index');\n"
+            "import { createInternalRpc } from './index';\n"
+            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
+        ),
+        (
+            "apps/server/src/router-hono/internal-rpc.test.ts",
+            "vi.mock('@/envs/internalRpc');\n"
+            "import { createInternalRpc } from './internal-rpc';\n"
+            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
+        ),
+        (
+            "apps/server/src/router-hono/internal-rpc/index.test.ts",
+            "vi.mock('@/envs/internalRpc');\n"
+            "import type { Rpc } from './index';\n"
+            "it('runs', () => { expect(1 + 1).toBe(2); });\n",
+        ),
+    ]
+    for path, src in clean_cases:
+        assert scan_ts_theater(path, src) == [], (path, src)
+    for path, src in bad_cases:
+        assert _rules(scan_ts_theater(path, src)) == {RuleId.SUT_MOCKING}, (path, src)
+
+
 
