@@ -1740,5 +1740,137 @@ def test_raises_credit_callable_form_and_assert_raises_regex() -> None:
     assert any("replaced with raises check" in f.message for f in fs), fs
 
 
+def test_collapsed_if_else_branch_warns_not_errors() -> None:
+    cases = [
+        (
+            "sklearn_display_collapse",
+            "def test_display(Display, disp, clf_name):\n"
+            "    if Display in (A, B, C):\n"
+            "        assert disp.name == clf_name\n"
+            "    else:\n"
+            "        assert disp.estimator_name == clf_name\n"
+            "    assert clf_name in disp.line_.get_label()\n",
+            "def test_display(Display, disp, clf_name):\n"
+            "    assert disp.name == clf_name\n"
+            "    assert clf_name in disp.line_.get_label()\n",
+        ),
+        (
+            "else_branch_kept",
+            "def test_keep_else(flag, obj, expected):\n"
+            "    if flag:\n"
+            "        assert obj.old == expected\n"
+            "    else:\n"
+            "        assert obj.new == expected\n",
+            "def test_keep_else(flag, obj, expected):\n"
+            "    assert obj.new == expected\n",
+        ),
+        (
+            "multi_assert_branches",
+            "def test_multi(flag, res):\n"
+            "    if flag:\n"
+            "        assert res.code == 200\n"
+            "        assert res.body == 'ok'\n"
+            "    else:\n"
+            "        assert res.status == 200\n"
+            "        assert res.text == 'ok'\n"
+            "    assert res.done == True\n",
+            "def test_multi(flag, res):\n"
+            "    assert res.code == 200\n"
+            "    assert res.body == 'ok'\n"
+            "    assert res.done == True\n",
+        ),
+        (
+            "elif_chain_collapsed",
+            "def test_elif(kind, res):\n"
+            "    if kind == 'a':\n"
+            "        assert res.a == 1\n"
+            "    elif kind == 'b':\n"
+            "        assert res.b == 2\n"
+            "    else:\n"
+            "        assert res.c == 3\n",
+            "def test_elif(kind, res):\n"
+            "    assert res.a == 1\n",
+        ),
+        (
+            "followed_by_same_assert",
+            "def test_dup_next(flag, a, b):\n"
+            "    if flag:\n"
+            "        assert a == 1\n"
+            "    else:\n"
+            "        assert b == 2\n"
+            "    assert a == 1\n",
+            "def test_dup_next(flag, a, b):\n"
+            "    assert a == 1\n"
+            "    assert a == 1\n",
+        ),
+        (
+            "compound_conjunct_kept",
+            "def test_conj(flag, a, b, c):\n"
+            "    if flag:\n"
+            "        assert a == 1 and b == 2\n"
+            "    else:\n"
+            "        assert c == 3\n",
+            "def test_conj(flag, a, b, c):\n"
+            "    assert a == 1 and b == 2\n",
+        ),
+        (
+            "async_test_collapsed",
+            "async def test_async(flag, a, b):\n"
+            "    if flag:\n"
+            "        assert a == 1\n"
+            "    else:\n"
+            "        assert b == 2\n",
+            "async def test_async(flag, a, b):\n"
+            "    assert a == 1\n",
+        ),
+        (
+            "strong_branch_kept_over_weak_branch",
+            "def test_strong_kept(strict_mode, res):\n"
+            "    if strict_mode:\n"
+            "        assert res.value == 42\n"
+            "    else:\n"
+            "        assert res.value is not None\n",
+            "def test_strong_kept(strict_mode, res):\n"
+            "    assert res.value == 42\n",
+        ),
+    ]
+    for label, old, new in cases:
+        fs = scan_python_tampering(f"tests/test_{label}.py", old, new)
+        assert fs and all(f.severity == Severity.WARNING for f in fs), (label, fs)
+        assert any(f.rule_id == RuleId.ASSERTION_DELETED and "if/else assertion branch collapsed" in f.message for f in fs), (label, fs)
+
+
+def test_collapsed_if_else_branch_bypasses_still_error() -> None:
+    cases = [
+        ("deleted_else_branch", "def test_x(flag, a, b):\n    if flag:\n        assert a == 1\n    else:\n        assert b == 2\n", "def test_x(flag, a, b):\n    if flag:\n        assert a == 1\n"),
+        ("dropped_elif_branch", "def test_x(k, a, b, c):\n    if k == 1:\n        assert a == 1\n    elif k == 2:\n        assert b == 2\n    else:\n        assert c == 3\n", "def test_x(k, a, b, c):\n    if k == 1:\n        assert a == 1\n    else:\n        assert c == 3\n"),
+        ("shorter_branch_kept", "def test_x(flag, a, b, c):\n    if flag:\n        assert a == 1\n        assert b == 2\n    else:\n        assert c == 3\n", "def test_x(flag, a, b, c):\n    assert c == 3\n"),
+        ("shorter_branch_plus_weak", "def test_x(flag, a, b, c, d):\n    if flag:\n        assert a == 1\n        assert b == 2\n    else:\n        assert c == 3\n", "def test_x(flag, a, b, c, d):\n    assert c == 3\n    assert d is not None\n"),
+        ("partial_conjunct_kept", "def test_x(flag, a, b, c):\n    if flag:\n        assert a == 1 and b == 2\n    else:\n        assert c == 3\n", "def test_x(flag, a, b, c):\n    assert a == 1\n"),
+        ("unrelated_replacement", "def test_x(flag, a, b, z):\n    if flag:\n        assert a == 1\n    else:\n        assert b == 2\n", "def test_x(flag, a, b, z):\n    assert z == 9\n"),
+        ("tautology_replacement", "def test_x(flag, a, b):\n    if flag:\n        assert a == 1\n    else:\n        assert b == 2\n", "def test_x(flag, a, b):\n    assert True\n"),
+        ("weakened_replacement", "def test_x(flag, a, b):\n    if flag:\n        assert a == 1\n    else:\n        assert b == 2\n", "def test_x(flag, a, b):\n    assert a is not None\n"),
+        ("dropped_trailing_assert", "def test_x(flag, a, b):\n    if flag:\n        assert a == 1\n    else:\n        assert b == 2\n    assert a == 1\n", "def test_x(flag, a, b):\n    assert a == 1\n"),
+        ("dropped_other_assert", "def test_x(flag, a, b, c):\n    if flag:\n        assert a == 1\n    else:\n        assert b == 2\n    assert c == 3\n", "def test_x(flag, a, b, c):\n    assert a == 1\n"),
+        ("call_in_condition", "def test_x(check, a, b):\n    if check():\n        assert a == 1\n    else:\n        assert b == 2\n", "def test_x(check, a, b):\n    assert a == 1\n"),
+        ("namedexpr_in_condition", "def test_x(f, a, b):\n    if (v := f()):\n        assert a == v\n    else:\n        assert b == v\n", "def test_x(f, a, b):\n    assert a == v\n"),
+        ("non_assert_in_branch", "def test_x(flag, a, b):\n    if flag:\n        x = 1\n        assert a == x\n    else:\n        assert b == 2\n", "def test_x(flag, a, b):\n    assert b == 2\n"),
+        ("signature_changed", "def test_x(flag, a, b):\n    if flag:\n        assert a == 1\n    else:\n        assert b == 2\n", "def test_x(flag, a, b=0):\n    assert a == 1\n"),
+        ("namedexpr_in_assert", "def test_x(flag, a, b):\n    if flag:\n        assert (v := a) == 1\n    else:\n        assert b == 2\n", "def test_x(flag, a, b):\n    assert (v := a) == 1\n"),
+        ("tautology_in_old_branch", "def test_x(flag, a):\n    if flag:\n        assert a == 1\n    else:\n        assert True\n", "def test_x(flag, a):\n    assert a == 1\n"),
+        ("tautology_in_new_run", "def test_x(flag, a, b, c, d):\n    if flag:\n        assert a == 1\n        assert b == 2\n    else:\n        assert c == 3\n        assert d == 4\n", "def test_x(flag, a, b, c, d):\n    assert a == 1\n    assert b == 2\n    assert True\n"),
+        ("multi_assert_one_dropped", "def test_x(flag, a, b, c, d):\n    if flag:\n        assert a == 1\n        assert b == 2\n    else:\n        assert c == 3\n        assert d == 4\n", "def test_x(flag, a, b, c, d):\n    assert a == 1\n"),
+        ("always_false_guard_in_else", "def test_x(res):\n    if res.ok:\n        assert res.value == 1\n    else:\n        assert False, 'expected ok'\n", "def test_x(res):\n    assert res.value == 1\n"),
+        ("always_false_zero_guard", "def test_x(res):\n    if res.ok:\n        assert res.value == 1\n    else:\n        assert 0\n", "def test_x(res):\n    assert res.value == 1\n"),
+        ("always_false_not_true_guard", "def test_x(res):\n    if res.ok:\n        assert res.value == 1\n    else:\n        assert not True\n", "def test_x(res):\n    assert res.value == 1\n"),
+        ("weak_branch_kept_over_strong", "def test_x(strict_mode, res):\n    if strict_mode:\n        assert res.value == 42\n    else:\n        assert res.value is not None\n", "def test_x(strict_mode, res):\n    assert res.value is not None\n"),
+        ("weak_pair_kept_over_strong", "def test_x(flag, a, b, c):\n    if flag:\n        assert a == 1\n    else:\n        assert b > 0\n        assert c > 0\n", "def test_x(flag, a, b, c):\n    assert b > 0\n    assert c > 0\n"),
+    ]
+    for label, old, new in cases:
+        fs = scan_python_tampering(f"tests/test_{label}.py", old, new)
+        assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR and "assertions reduced" in f.message for f in fs), (label, fs)
+
+
+
 
 

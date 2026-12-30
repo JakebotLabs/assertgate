@@ -1746,6 +1746,42 @@ def _find_verbatim_split(old_tree: ast.Module, new_tree: ast.Module, ofn: ast.Fu
     if not (x_nm[0] + x_nm[1] > 0 and x_nm[5] == 0 and x_nm[6] == 0): return None
     if split_pairs is not None and (not ofn.decorator_list or all(_resolve(d.func if isinstance(d, ast.Call) else d, old_a) in ("pytest.mark.asyncio", "pytest.mark.anyio") for d in ofn.decorator_list) or not _prefix_impure(new_tree, xfn, xspl[0], xspl[1], _imp_bind_map(xspl[0]), new_a, mod_bad, mut_roots)): split_pairs[id(nfn)] = (id(xfn), ast.dump(ofn))
     return xq
+_IF_TEST_FORBIDDEN = (ast.Call, ast.Await, ast.Yield, ast.YieldFrom, ast.NamedExpr, ast.Lambda)
+def _pure_assert_block(stmts: list[ast.stmt]) -> tuple[int, int, set[str]] | None:
+    if not stmts: return None
+    total_c = total_s = 0; dumps: set[str] = set()
+    for st in stmts:
+        if not isinstance(st, ast.Assert) or _bool_val(st.test, False) or any(isinstance(n, ast.NamedExpr) for n in ast.walk(st.test)): return None
+        if (cnt := _count_assert_conjuncts(st.test)) is None: return None
+        total_c += cnt[0]; total_s += cnt[1]; dumps.add(ast.dump(st.test))
+    return total_c, total_s, dumps
+def _if_else_branches(stmt: ast.If) -> list[tuple[int, int, set[str]]] | None:
+    branches: list[tuple[int, int, set[str]]] = []; cur: ast.If | None = stmt
+    while cur is not None:
+        if any(isinstance(n, _IF_TEST_FORBIDDEN) for n in ast.walk(cur.test)): return None
+        if (br := _pure_assert_block(cur.body)) is None or not cur.orelse: return None
+        branches.append(br)
+        if len(cur.orelse) == 1 and isinstance(cur.orelse[0], ast.If): cur = cur.orelse[0]
+        else:
+            if (eb := _pure_assert_block(cur.orelse)) is None: return None
+            branches.append(eb); cur = None
+    return branches if len(branches) >= 2 else None
+def _collapsed_if_else_credit(ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    if type(ofn) is not type(nfn) or ast.dump(ofn.args) != ast.dump(nfn.args): return 0
+    o_stmts, n_stmts = ofn.body, nfn.body; i = j = credit = 0
+    while i < len(o_stmts) and j < len(n_stmts):
+        if ast.dump(o_stmts[i]) == ast.dump(n_stmts[j]): i += 1; j += 1; continue
+        if not isinstance(o_stmts[i], ast.If) or (branches := _if_else_branches(o_stmts[i])) is None: return 0
+        next_dump = ast.dump(o_stmts[i + 1]) if i + 1 < len(o_stmts) else None
+        k = j
+        while k < len(n_stmts) and isinstance(n_stmts[k], ast.Assert):
+            if k > j and next_dump is not None and ast.dump(n_stmts[k]) == next_dump: break
+            k += 1
+        if (run := _pure_assert_block(n_stmts[j:k])) is None: return 0
+        max_c, max_s = max(c for c, _, _ in branches), max(s for _, s, _ in branches)
+        if run[0] < max_c or run[1] < max_s or not any(c == max_c and s == max_s and d <= run[2] for c, s, d in branches): return 0
+        credit += sum(c for c, _, _ in branches) - max_c; i += 1; j = k
+    return credit if i == len(o_stmts) and j == len(n_stmts) else 0
 def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autouse_ruled_out: bool = False, preset: str = "standard") -> tuple[list[Finding], list[tuple], list[tuple]]:
     """Scan Python test tampering and return (findings, deleted_moves, added_moves)."""
     if preset not in ("standard", "strict"): raise ValueError(f"invalid preset: {preset!r}")
@@ -1835,6 +1871,8 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
                 gained_match = min(gained_vr, max(0, new_vm - old_vm))
             if gained_vr and na + gained_vr + gained_match >= oa:
                 out.append(Finding(RuleId.ASSERTION_DELETED, Severity.WARNING, path, nfn.lineno, f"assertions replaced with raises check: {oa} -> {na} (raises: {ora} -> {nra})", nq))
+            elif (br_credit := _collapsed_if_else_credit(ofn, nfn)) > 0 and na + br_credit >= oa:
+                out.append(Finding(RuleId.ASSERTION_DELETED, Severity.WARNING, path, nfn.lineno, f"if/else assertion branch collapsed into unconditional check: {oa} -> {na}", nq))
             else:
                 out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"assertions reduced: {oa} -> {na}", nq))
         if nra < ora: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"raises checks dropped: {ora} -> {nra}", nq))
