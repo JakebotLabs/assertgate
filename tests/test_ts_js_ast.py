@@ -462,11 +462,23 @@ def test_index_test_distinct_parent_mock_is_not_sut() -> None:
             "import { createInternalRpc } from '../index';\n"
             "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
         ),
+        (
+            "apps/server/src/router-hono/internal-rpc/index.test.ts",
+            "vi.mock('@/envs/internalRpc/src/index', () => ({ internalRpcEnv: settings }));\n"
+            "import { createInternalRpc } from './index';\n"
+            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
+        ),
     ]
     bad_cases = [
         (
             "apps/server/src/router-hono/internal-rpc/index.test.ts",
             "vi.mock('./index');\n"
+            "import { createInternalRpc } from './index';\n"
+            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
+        ),
+        (
+            "apps/server/src/router-hono/internal-rpc/index.test.ts",
+            "vi.mock('./internal-rpc');\n"
             "import { createInternalRpc } from './index';\n"
             "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
         ),
@@ -479,6 +491,36 @@ def test_index_test_distinct_parent_mock_is_not_sut() -> None:
         (
             "apps/server/src/router-hono/internal-rpc/index.test.ts",
             "vi.mock('@/router-hono/internal-rpc');\n"
+            "import { createInternalRpc } from './index';\n"
+            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
+        ),
+        (
+            "apps/server/src/router-hono/internal-rpc/index.test.ts",
+            "vi.mock('@/router-hono/internal-rpc/internal-rpc');\n"
+            "import { createInternalRpc } from './index';\n"
+            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
+        ),
+        (
+            "apps/server/src/router-hono/internal-rpc/index.test.ts",
+            "vi.mock('@/router-hono/internal-rpc/src/index');\n"
+            "import { createInternalRpc } from './index';\n"
+            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
+        ),
+        (
+            "src/components/Button/index.test.tsx",
+            "vi.mock('./Button');\n"
+            "import { Button } from './index';\n"
+            "it('runs', () => { expect(1 + 1).toBe(2); });\n",
+        ),
+        (
+            "src/components/Button/index.test.tsx",
+            "vi.mock('@/components/Button/Button');\n"
+            "import { Button } from './index';\n"
+            "it('runs', () => { expect(1 + 1).toBe(2); });\n",
+        ),
+        (
+            "src/internal-rpc/index.test.ts",
+            "vi.mock('/workspace/src/internal-rpc');\n"
             "import { createInternalRpc } from './index';\n"
             "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
         ),
