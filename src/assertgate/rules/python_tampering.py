@@ -1822,8 +1822,8 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
         avail_add = Counter(added_s)
         added_s_nonlit = {o: nsl[s] for s in added_s for o in s[1] if o.startswith("E:")}
         unmatched_ms: list[_Sig] = []
-        for ms in os_ - ns:
-            if ms[0] == "eq" and "L:NoneType:None" in ms[1] and added_s[("is", ms[1])] > 0:
+        for ms in (os_ - ns).elements():
+            if ms[0] == "eq" and "L:NoneType:None" in ms[1] and avail_add[("is", ms[1])] > 0:
                 avail_add[("is", ms[1])] -= 1
                 continue
             if ms[0] == "eq" and _is_implied_by_strong(o_eq.get(ms, []), n_full): continue
@@ -1884,7 +1884,26 @@ def _list_unshadowed(new_tree: ast.Module, nfn: ast.FunctionDef | ast.AsyncFunct
     if mr0[0] or "list" in mr0[1] or "list" in new_a or "list" in std_blk or "builtins" in std_blk or "builtins.list" in std_blk: return False
     globs, nonlocs, locs = _cached_scope(nfn, sc_cache)
     if "list" in (globs | nonlocs | locs | _fn_args(nfn)): return False
-    return not any(_is_dyn_ns(n) or (isinstance(n, ast.Name) and n.id in (_DYN_NS_NAMES | {"__builtins__"})) or (isinstance(n, ast.Constant) and n.value in ("builtins.list", "builtins")) for n in ast.walk(new_tree))
+    if any(
+        (isinstance(n, ast.arg) and n.arg == "list")
+        or (isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.id == "list")
+        or (isinstance(n, ast.alias) and (n.asname or n.name.split(".", 1)[0]) == "list")
+        or (isinstance(n, _FN_CLS) and n.name == "list")
+        or (isinstance(n, _GLOB_NONLOC) and "list" in n.names)
+        or (isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name == "list")
+        or (isinstance(n, ast.MatchMapping) and n.rest == "list")
+        or (_TYPE_ALIAS and isinstance(n, _TYPE_ALIAS) and isinstance(n.name, ast.Name) and n.name.id == "list")
+        for n in ast.walk(nfn)
+    ):
+        return False
+    return not any(
+        _is_dyn_ns(n)
+        or (isinstance(n, ast.Name) and n.id in (_DYN_NS_NAMES | {"__builtins__"}))
+        or (isinstance(n, ast.Constant) and n.value in ("builtins.list", "builtins"))
+        or (isinstance(n, ast.alias) and (n.name == "builtins" or n.name.startswith("builtins.") or n.asname == "builtins"))
+        or (isinstance(n, ast.ImportFrom) and (n.module == "builtins" or (n.module or "").startswith("builtins.")))
+        for n in ast.walk(new_tree)
+    )
 def _match_same_kind_rewrite(ms: _Sig, hit_w: set[str], avail_add: Counter[_Sig], asym_extra: frozenset[str] = frozenset(), *, n_full: list[tuple[ast.expr, ast.expr]] = (), list_ok: bool = False) -> _Sig | None:  # type: ignore[assignment]
     if not hit_w: return None
     old_asym = _asym_cnt(ms, asym_extra)

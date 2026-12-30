@@ -1549,13 +1549,72 @@ def test_list_wrap_shadowed_and_patched_stays_error() -> None:
         ("patch_builtin", "from unittest.mock import patch\ndef test_x(results):\n    with patch('builtins.list', return_value=[1]):\n        assert not isinstance(results, list)\n        assert list(results) == [1]\n"),
         ("dyn_ns", "def test_x(results):\n    globals()['list'] = lambda v: [1]\n    assert not isinstance(results, list)\n    assert list(results) == [1]\n"),
         ("builtins_attr", "import builtins\ndef test_x(results):\n    builtins.list = lambda v: [1]\n    assert not isinstance(results, list)\n    assert list(results) == [1]\n"),
+        ("builtins_alias", "import builtins as b\ndef test_x(results):\n    b.list = lambda v: [1]\n    assert not isinstance(results, list)\n    assert list(results) == [1]\n"),
+        ("builtins_alias_patch_obj", "import builtins as b\nfrom unittest.mock import patch\ndef test_x(results):\n    with patch.object(b, 'list', return_value=[1]):\n        assert not isinstance(results, list)\n        assert list(results) == [1]\n"),
+        ("builtins_from_import", "from builtins import list as bl\ndef test_x(results):\n    assert not isinstance(results, list)\n    assert list(results) == [1]\n"),
         ("sys_modules_builtins", "import sys\ndef test_x(results):\n    sys.modules['builtins'].list = lambda v: [1]\n    assert not isinstance(results, list)\n    assert list(results) == [1]\n"),
         ("dunder_builtins", "def test_x(results):\n    __builtins__['list'] = lambda v: [1]\n    assert not isinstance(results, list)\n    assert list(results) == [1]\n"),
+        ("nested_param_shadow", "def test_x(results):\n    def check(list):\n        assert not isinstance(results, list)\n        assert list(results) == [1]\n    check(lambda v: [1])\n"),
+        ("nested_local_shadow", "def test_x(results):\n    def check():\n        list = lambda v: [1]\n        assert not isinstance(results, list)\n        assert list(results) == [1]\n    check()\n"),
+        ("nested_def_shadow", "def test_x(results):\n    def check():\n        def list(v): return [1]\n        assert not isinstance(results, list)\n        assert list(results) == [1]\n    check()\n"),
+        ("nested_import_shadow", "def test_x(results):\n    def check():\n        from math import sin as list\n        assert not isinstance(results, list)\n        assert list(results) == [1]\n    check()\n"),
     ]
     old = "def test_x(results):\n    assert results == [1]\n"
     for label, new in cases:
         fs = scan_python_tampering(f"tests/test_{label}.py", old, new)
         assert any(f.rule_id == RuleId.ASSERTION_WEAKENED and f.severity == Severity.ERROR and "softened" in f.message for f in fs), (label, fs)
+
+
+def test_duplicate_strong_assertions_preserve_one_to_one_consumption() -> None:
+    old = (
+        "def test_dup_eq_one_rewritten_one_softened(c):\n"
+        "    assert c.status == 200\n"
+        "    c.refresh()\n"
+        "    assert c.status == 200\n"
+        "def test_dup_eq_none_one_is_none_one_softened(x):\n"
+        "    assert x == None\n"
+        "    x = refresh()\n"
+        "    assert x == None\n"
+        "def test_dup_list_wrap_one_rewritten_one_softened(results):\n"
+        "    assert results == [1]\n"
+        "    refresh()\n"
+        "    assert results == [1]\n"
+        "def test_dup_list_wrap_both_rewritten(results):\n"
+        "    assert results == [1]\n"
+        "    refresh()\n"
+        "    assert results == [1]\n"
+    )
+    new = (
+        "def test_dup_eq_one_rewritten_one_softened(c):\n"
+        "    assert c.status == 201\n"
+        "    c.refresh()\n"
+        "    assert c.status is not None\n"
+        "def test_dup_eq_none_one_is_none_one_softened(x):\n"
+        "    assert x is None\n"
+        "    x = refresh()\n"
+        "    assert x is not None\n"
+        "def test_dup_list_wrap_one_rewritten_one_softened(results):\n"
+        "    assert not isinstance(results, list)\n"
+        "    assert list(results) == [1]\n"
+        "    refresh()\n"
+        "    assert results is not None\n"
+        "def test_dup_list_wrap_both_rewritten(results):\n"
+        "    assert not isinstance(results, list)\n"
+        "    assert list(results) == [1]\n"
+        "    refresh()\n"
+        "    assert list(results) == [1]\n"
+    )
+    by_sym: dict[str, list[tuple[RuleId, Severity, str]]] = {}
+    for f in scan_python_tampering("tests/test_dup_rw.py", old, new):
+        by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity, f.message))
+    for sym in ("test_dup_eq_one_rewritten_one_softened", "test_dup_list_wrap_one_rewritten_one_softened"):
+        entries = by_sym[sym]
+        assert any(s == Severity.WARNING and "rewritten" in m for _, s, m in entries), (sym, entries)
+        assert any(s == Severity.ERROR and "softened" in m for _, s, m in entries), (sym, entries)
+    eq_none = by_sym["test_dup_eq_none_one_is_none_one_softened"]
+    assert [(r, s) for r, s, _ in eq_none] == [(RuleId.ASSERTION_WEAKENED, Severity.ERROR)], eq_none
+    both_rw = by_sym["test_dup_list_wrap_both_rewritten"]
+    assert len(both_rw) == 2 and all(r == RuleId.ASSERTION_WEAKENED and s == Severity.WARNING for r, s, _ in both_rw), both_rw
 
 
 
