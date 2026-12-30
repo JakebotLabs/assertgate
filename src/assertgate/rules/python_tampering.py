@@ -8,7 +8,7 @@ from assertgate.models import Finding, RuleId, Severity
 from assertgate.rules.python_ast import _PURE_TAUTOLOGY, _RAISES_SUFFIXES, _chain, _fn_allows, _is_std_assert_res, _is_std_chain_blocked, _mod_std_aliases, _parse, _resolve_py_alias, _scan_allows, _std_assert_operands, _std_shadowed
 
 _SKIP_DECORATORS = frozenset({"pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail", "unittest.skip", "unittest.skipIf", "unittest.skipUnless", "unittest.expectedFailure"})
-_COND_SKIP_DECORATORS = frozenset({"pytest.mark.skipif", "unittest.skipIf", "unittest.skipUnless"})
+_COND_SKIP_DECORATORS = frozenset({"pytest.mark.skipif", "pytest.mark.xfail", "unittest.skipIf", "unittest.skipUnless"})
 _SKIP_CALLS, _EXIT_ROOTS, _Sig, _ExitKey, _ExitHit = frozenset({"pytest.skip", "pytest.xfail"}), frozenset({"sys", "os", "builtins"}), tuple[str, tuple[str, str]], tuple[str, tuple[str, ...], bool], tuple[int, Counter[str], Counter[str], int, int, Counter[str]]
 _SKIP_EXC_CALLS = {"pytest.xfail.Exception": "pytest.xfail", "pytest.skip.Exception": "pytest.skip", "unittest.SkipTest": "unittest.SkipTest"}
 _RAISES_ATTRS = frozenset({"raises", "assertRaises", "assertRaisesRegex"})
@@ -138,9 +138,12 @@ _merge_ex = lambda dst, *srcs: [dst.update({k: v for k, v in br.items() if (v in
 _skip_hits = lambda expr, aliases: sum(1 for n in ast.walk(expr) if not isinstance(n, ast.Call) and isinstance(n, (ast.Attribute, ast.Name)) and _resolve(n, aliases) in _SKIP_DECORATORS)
 def _is_reasoned_cond_skip(dec: ast.AST, aliases: dict[str, str]) -> bool:
     if not isinstance(dec, ast.Call) or (res := _resolve(dec.func, aliases)) not in _COND_SKIP_DECORATORS: return False
+    if any(isinstance(a, ast.Starred) for a in dec.args) or any(k.arg is None for k in dec.keywords): return False
     kw = {k.arg: k.value for k in dec.keywords if k.arg}
-    conds = (list(dec.args) or ([kw["condition"]] if "condition" in kw else [])) if res == "pytest.mark.skipif" else ([dec.args[0]] if dec.args else ([kw["condition"]] if "condition" in kw else []))
-    reason = kw.get("reason") if res == "pytest.mark.skipif" else (dec.args[1] if len(dec.args) > 1 else kw.get("reason"))
+    if res == "pytest.mark.xfail" and dec.args and "condition" in kw: return False
+    is_pytest_cond = res in ("pytest.mark.skipif", "pytest.mark.xfail")
+    conds = (list(dec.args) or ([kw["condition"]] if "condition" in kw else [])) if is_pytest_cond else ([dec.args[0]] if dec.args else ([kw["condition"]] if "condition" in kw else []))
+    reason = kw.get("reason") if is_pytest_cond else (dec.args[1] if len(dec.args) > 1 else kw.get("reason"))
     return bool(conds) and isinstance(reason, ast.Constant) and isinstance(reason.value, str) and bool(reason.value.strip()) and all(not _const_val(c)[0] and not _bool_val(c, True) and not _bool_val(c, False) for c in conds)
 def _is_nonempty_reason(node: ast.AST | None) -> bool:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):

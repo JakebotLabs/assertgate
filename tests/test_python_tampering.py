@@ -1352,3 +1352,83 @@ def test_chained_eq_helper_counts_non_taut_pairs():
     assert _count_assert_conjuncts(ast.parse("1 == 1 == 1", mode="eval").body) is None
 
 
+def test_conditional_xfail_decorator_warning_and_fail_closed() -> None:
+    from assertgate.models import Severity
+    old = (
+        "import importlib.util, os, platform, pytest\n"
+        "from pytest import mark as m\n"
+        "@pytest.mark.xfail(os.name == 'nt', reason='win quirk')\n"
+        "def test_escalate_bare():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.xfail(condition=os.name == 'nt', reason='win quirk')\n"
+        "def test_escalate_true():\n    assert 1 + 1 == 2\n"
+    )
+    new = (
+        "import importlib.util, os, platform, pytest\n"
+        "from pytest import mark as m\n"
+        "@pytest.mark.xfail\n"
+        "def test_escalate_bare():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.xfail(condition=True, reason='always broken')\n"
+        "def test_escalate_true():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.xfail(raises=ImportError, reason='Requires bs4.', condition=importlib.util.find_spec('bs4') is None)\n"
+        "def test_xfail_kw_cond():\n    assert 1 + 1 == 2\n"
+        "@m.xfail(platform.python_implementation() == 'GraalVM', reason='graal issue')\n"
+        "def test_xfail_pos_alias():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.parametrize('v', [pytest.param(1, marks=pytest.mark.xfail(os.name == 'nt', reason='win')), 2])\n"
+        "def test_xfail_param(v):\n    assert v in (1, 2)\n"
+        "@pytest.mark.xfail(reason='no condition')\n"
+        "def test_xfail_uncond():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.xfail(raises=ImportError, reason='no condition')\n"
+        "def test_xfail_raises_only():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.xfail(True, reason='always')\n"
+        "def test_xfail_const_true():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.xfail(False, reason='never')\n"
+        "def test_xfail_const_false():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.xfail(os.name == 'nt')\n"
+        "def test_xfail_no_reason():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.xfail(os.name == 'nt', reason='   ')\n"
+        "def test_xfail_blank_reason():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.xfail(os.name == 'nt', 'not kw reason')\n"
+        "def test_xfail_pos_reason():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.xfail(os.name == 'nt', condition=os.name == 'posix', reason='dual')\n"
+        "def test_xfail_dual_cond():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.xfail(*[os.name == 'nt'], reason='starred')\n"
+        "def test_xfail_starred():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.xfail(os.name == 'nt', reason='kw', **{})\n"
+        "def test_xfail_varkw():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.xfail(os.name == 'nt', reason='outer')\n"
+        "class TestCondXfail:\n    def test_in_cls(self):\n        assert 1 + 1 == 2\n"
+        "@pytest.mark.parametrize('v', [pytest.param(1, marks=[pytest.mark.xfail(os.name == 'nt', reason='win'), pytest.mark.skip(reason='bad')])])\n"
+        "def test_xfail_param_mixed(v):\n    assert v == 1\n"
+        "@pytest.mark.skipif(os.name == 'nt', reason='win', **{})\n"
+        "def test_skipif_varkw():\n    assert 1 + 1 == 2\n"
+    )
+    by_sym: dict[str, list[tuple[RuleId, Severity, str]]] = {}
+    for f in scan_python_tampering("tests/test_xfail_cond.py", old, new):
+        by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity, f.message))
+    for warn_sym in ("test_xfail_kw_cond", "test_xfail_pos_alias", "test_xfail_param", "TestCondXfail.test_in_cls"):
+        assert [(r, s) for r, s, _ in by_sym[warn_sym]] == [(RuleId.SKIP_ADDED, Severity.WARNING)], (warn_sym, by_sym.get(warn_sym))
+    for err_sym in (
+        "test_escalate_bare",
+        "test_escalate_true",
+        "test_xfail_uncond",
+        "test_xfail_raises_only",
+        "test_xfail_const_true",
+        "test_xfail_const_false",
+        "test_xfail_no_reason",
+        "test_xfail_blank_reason",
+        "test_xfail_pos_reason",
+        "test_xfail_dual_cond",
+        "test_xfail_starred",
+        "test_xfail_varkw",
+        "test_xfail_param_mixed",
+        "test_skipif_varkw",
+    ):
+        assert [(r, s) for r, s, _ in by_sym[err_sym]] == [(RuleId.SKIP_ADDED, Severity.ERROR)], (err_sym, by_sym.get(err_sym))
+    strict_by_sym: dict[str, list[tuple[RuleId, Severity]]] = {}
+    for f in scan_python_tampering("tests/test_xfail_cond.py", old, new, preset="strict"):
+        strict_by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity))
+    for sym in ("test_xfail_kw_cond", "test_xfail_pos_alias", "test_xfail_param", "TestCondXfail.test_in_cls"):
+        assert strict_by_sym[sym] == [(RuleId.SKIP_ADDED, Severity.ERROR)], (sym, strict_by_sym.get(sym))
+
+
+
