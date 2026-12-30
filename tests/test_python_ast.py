@@ -567,3 +567,62 @@ def test_scan_allows_skips_tokenize_without_hint_and_keeps_escaped_docstring(mon
     cmt_src = "def test_cmt():\n    # theater: allow\n    # ASSERTGATE: allow ticket-9\n    assert 1 == 1\n"
     f2, r2 = _scan_allows(ast.parse(cmt_src), cmt_src, "tests/cmt.py")
     assert [f.line for f in f2] == [2] and r2 == {3} and calls == 1
+
+
+def test_attr_identity_check_warns_only_with_real_assertion() -> None:
+    from assertgate.cli import run_scan
+    from assertgate.models import Severity
+
+    warn_cases = [
+        # Mirrors Track B #123 (anthropics/anthropic-sdk-python@2a5f51c8)
+        "def test_text_stream(stream):\n    assert stream.text_stream is stream.text_stream\n    assert list(stream.text_stream) == ['Hello']\n",
+        # Mirrors Track B #124 (streamlit/streamlit@257129f8)
+        "def test_header_extras(card):\n    assert card.header_extras is card.header_extras\n    assert card.header_extras is not card\n",
+        # Chained attribute access on a named root
+        "def test_chained(client):\n    assert client.stream.text_stream is client.stream.text_stream\n    assert client.stream is not None\n",
+    ]
+    for src in warn_cases:
+        findings = scan_python_theater("tests/test_prop.py", src)
+        assert [(f.rule_id, f.severity, f.line) for f in findings] == [(RuleId.HOLLOW_ASSERTION, Severity.WARNING, 2)], src
+        assert findings[0].message == "property identity check or tautological assertion"
+
+    # Mixed property-identity check + constant hollow assert keeps constant as ERROR
+    mixed = "def test_mix(obj):\n    assert obj.prop is obj.prop\n    assert True\n    assert obj.value == 1\n"
+    mf = scan_python_theater("tests/test_mix.py", mixed)
+    assert [(f.line, f.severity) for f in mf] == [(2, Severity.WARNING), (3, Severity.ERROR)]
+
+    # Fail-closed cases that must stay ERROR
+    error_cases = [
+        ("solo_attr_is", "def test_solo(obj):\n    assert obj.prop is obj.prop\n", {RuleId.HOLLOW_ASSERTION}),
+        ("mock_plus_attr_is", "def test_mp(m, obj):\n    m.assert_called_once()\n    assert obj.prop is obj.prop\n", {RuleId.MOCK_ONLY_THEATER, RuleId.HOLLOW_ASSERTION}),
+        ("uncalled_real_fn", "def test_dead(obj):\n    def inner():\n        assert obj.val == 1\n    assert obj.prop is obj.prop\n", {RuleId.HOLLOW_ASSERTION}),
+        ("attr_eq_not_is", "def test_eq(obj):\n    assert obj.prop == obj.prop\n    assert obj.val == 1\n", {RuleId.HOLLOW_ASSERTION}),
+        ("local_name_is", "def test_nm(x, obj):\n    assert x is x\n    assert obj.val == 1\n", {RuleId.HOLLOW_ASSERTION}),
+        ("subscript_root_is", "def test_sub(items, obj):\n    assert items[0].prop is items[0].prop\n    assert obj.val == 1\n", {RuleId.HOLLOW_ASSERTION}),
+        ("const_root_is", "def test_c(obj):\n    assert (1).real is (1).real\n    assert obj.val == 1\n", {RuleId.HOLLOW_ASSERTION}),
+        ("call_root_is", "def test_call(make, obj):\n    assert make().prop is make().prop\n    assert obj.val == 1\n", {RuleId.HOLLOW_ASSERTION}),
+        ("const_true", "def test_t(obj):\n    assert True\n    assert obj.val == 1\n", {RuleId.HOLLOW_ASSERTION}),
+        ("std_assert_eq", "import numpy as np\ndef test_std(obj):\n    np.testing.assert_equal(obj.prop, obj.prop)\n    assert obj.val == 1\n", {RuleId.HOLLOW_ASSERTION}),
+        ("unittest_assert_true", "import unittest\nclass T(unittest.TestCase):\n    def test_u(self, obj):\n        self.assertTrue(True)\n        assert obj.val == 1\n", {RuleId.HOLLOW_ASSERTION}),
+    ]
+    for label, src, expected_rules in error_cases:
+        findings = scan_python_theater("tests/test_bad.py", src)
+        assert _rules(findings) == expected_rules, (label, findings)
+        assert all(f.severity == Severity.ERROR for f in findings), (label, findings)
+
+    # Dropping the companion real assertion in an edit must escalate back to ERROR (not suppressed as preexisting)
+    diff = "diff --git a/tests/test_prop.py b/tests/test_prop.py\n--- a/tests/test_prop.py\n+++ b/tests/test_prop.py\n@@ -1,3 +1,2 @@\n def test_prop(obj):\n     assert obj.prop is obj.prop\n-    assert obj.prop is not obj\n"
+    old_s = "def test_prop(obj):\n    assert obj.prop is obj.prop\n    assert obj.prop is not obj\n"
+    new_s = "def test_prop(obj):\n    assert obj.prop is obj.prop\n"
+    rep = run_scan(diff, base_sources={"tests/test_prop.py": old_s}, head_sources={"tests/test_prop.py": new_s})
+    hollow_errs = [f for f in rep.findings if f.rule_id == RuleId.HOLLOW_ASSERTION]
+    assert len(hollow_errs) == 1 and hollow_errs[0].severity == Severity.ERROR
+
+    # Adding obj.prop is obj.prop in an edit must remain blocked by tampering tautology detection
+    add_diff = "diff --git a/tests/test_edit.py b/tests/test_edit.py\n--- a/tests/test_edit.py\n+++ b/tests/test_edit.py\n@@ -1,2 +1,3 @@\n def test_edit(obj):\n     assert obj.val == 1\n+    assert obj.prop is obj.prop\n"
+    rep_add = run_scan(
+        add_diff,
+        base_sources={"tests/test_edit.py": "def test_edit(obj):\n    assert obj.val == 1\n"},
+        head_sources={"tests/test_edit.py": "def test_edit(obj):\n    assert obj.val == 1\n    assert obj.prop is obj.prop\n"},
+    )
+    assert any(f.rule_id == RuleId.ASSERTION_WEAKENED and f.severity == Severity.ERROR for f in rep_add.findings)
