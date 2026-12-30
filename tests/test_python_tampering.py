@@ -1617,5 +1617,128 @@ def test_duplicate_strong_assertions_preserve_one_to_one_consumption() -> None:
     assert len(both_rw) == 2 and all(r == RuleId.ASSERTION_WEAKENED and s == Severity.WARNING for r, s, _ in both_rw), both_rw
 
 
+def test_raises_replacing_assertions_demotes_to_warning() -> None:
+    # Mirrors mem0ai/mem0@01afdde3 (#58), encode/httpx@1d73150c, and vllm-project/vllm@49759961 (#69).
+    old = (
+        "import unittest\n"
+        "import pytest\n"
+        "class TestOp(unittest.TestCase):\n"
+        "    def test_search_error(self):\n"
+        "        results = self.search()\n"
+        "        self.assertEqual(results, [])\n"
+        "        self.assertTrue(self.logged)\n"
+        "def test_bad_json():\n"
+        "    assert parse(b'bad') is None\n"
+        "@pytest.mark.parametrize(('flag', 'error'), [\n"
+        "    pytest.param(False, 'URL must end with', id='missing'),\n"
+        "    pytest.param(True, 'batched prompts', id='batched'),\n"
+        "])\n"
+        "def test_rejects_invalid(flag, error):\n"
+        "    res = run_cli(flag)\n"
+        "    assert res.returncode != 0\n"
+        "    assert error in res.stderr\n"
+        "def test_literal_match():\n"
+        "    res = run_cli(True)\n"
+        "    assert res.returncode != 0\n"
+        "    assert 'bad arg' in res.stderr\n"
+    )
+    new = (
+        "import unittest\n"
+        "import pytest\n"
+        "class TestOp(unittest.TestCase):\n"
+        "    def test_search_error(self):\n"
+        "        with self.assertRaises(Exception):\n"
+        "            self.search()\n"
+        "        self.assertTrue(self.logged)\n"
+        "def test_bad_json():\n"
+        "    with pytest.raises(ValueError):\n"
+        "        parse(b'bad')\n"
+        "@pytest.mark.parametrize(('flag', 'error'), [\n"
+        "    pytest.param(False, 'URL must end with', id='missing'),\n"
+        "    pytest.param(True, 'batched prompts', id='batched'),\n"
+        "])\n"
+        "def test_rejects_invalid(flag, error):\n"
+        "    with pytest.raises(ValueError, match=error):\n"
+        "        run_cli(flag)\n"
+        "def test_literal_match():\n"
+        "    with pytest.raises(ValueError, match='bad arg'):\n"
+        "        run_cli(True)\n"
+    )
+    by_sym: dict[str, list[Finding]] = {}
+    for f in scan_python_tampering("tests/test_raises_credit.py", old, new):
+        by_sym.setdefault(f.symbol, []).append(f)
+    for sym in ("TestOp.test_search_error", "test_bad_json", "test_rejects_invalid", "test_literal_match"):
+        fs = by_sym.get(sym, [])
+        assert fs and all(f.severity == Severity.WARNING for f in fs), (sym, fs)
+        assert any("replaced with raises check" in f.message for f in fs), (sym, fs)
+
+
+def test_raises_credit_stays_error_on_bypasses() -> None:
+    old_two = "import pytest\ndef test_x(err):\n    res = run()\n    assert res.code != 0\n    assert err in res.stderr\n"
+    old_one = "import pytest\ndef test_x():\n    assert run() == 1\n"
+    old_existing = "import pytest\ndef test_x():\n    with pytest.raises(ValueError):\n        bad()\n    assert run() == 1\n"
+    cases = [
+        ("bare_raises_for_two", old_two, "import pytest\ndef test_x(err):\n    with pytest.raises(ValueError):\n        run()\n"),
+        ("match_empty", old_two, "import pytest\ndef test_x(err):\n    with pytest.raises(ValueError, match=''):\n        run()\n"),
+        ("match_dot_star", old_two, "import pytest\ndef test_x(err):\n    with pytest.raises(ValueError, match='.*'):\n        run()\n"),
+        ("match_dot_plus", old_two, "import pytest\ndef test_x(err):\n    with pytest.raises(ValueError, match='.+'):\n        run()\n"),
+        ("match_alt", old_two, "import pytest\ndef test_x(err):\n    with pytest.raises(ValueError, match='foo|bar'):\n        run()\n"),
+        ("match_unproven_param", old_two, "import pytest\ndef test_x(err):\n    with pytest.raises(ValueError, match=err):\n        run()\n"),
+        ("match_rebound_param", "import pytest\n@pytest.mark.parametrize('err', ['bad msg', 'other msg'])\ndef test_x(err):\n    res = run()\n    assert res.code != 0\n    assert err in res.stderr\n", "import pytest\n@pytest.mark.parametrize('err', ['bad msg', 'other msg'])\ndef test_x(err):\n    err = ''\n    with pytest.raises(ValueError, match=err):\n        run()\n"),
+        ("match_param_has_wildcard", "import pytest\n@pytest.mark.parametrize('err', ['bad msg', '.*'])\ndef test_x(err):\n    res = run()\n    assert res.code != 0\n    assert err in res.stderr\n", "import pytest\n@pytest.mark.parametrize('err', ['bad msg', '.*'])\ndef test_x(err):\n    with pytest.raises(ValueError, match=err):\n        run()\n"),
+        ("match_param_marks", "import pytest\n@pytest.mark.parametrize('err', [pytest.param('bad msg', marks=pytest.mark.skip)])\ndef test_x(err):\n    res = run()\n    assert res.code != 0\n    assert err in res.stderr\n", "import pytest\n@pytest.mark.parametrize('err', [pytest.param('bad msg', marks=pytest.mark.skip)])\ndef test_x(err):\n    with pytest.raises(ValueError, match=err):\n        run()\n"),
+        ("empty_pass_body", old_one, "import pytest\ndef test_x():\n    with pytest.raises(ValueError):\n        pass\n"),
+        ("raise_only_body", old_one, "import pytest\ndef test_x():\n    with pytest.raises(ValueError):\n        raise ValueError('x')\n"),
+        ("dead_if_branch", old_one, "import pytest\ndef test_x():\n    if False:\n        with pytest.raises(ValueError):\n            run()\n"),
+        ("try_swallow_body", old_one, "import pytest\ndef test_x():\n    with pytest.raises(ValueError):\n        try:\n            run()\n        except ValueError:\n            pass\n"),
+        ("try_swallow_raises", old_one, "import pytest\ndef test_x():\n    try:\n        with pytest.raises(ValueError):\n            run()\n    except Exception:\n        pass\n"),
+        ("monkeypatched_raises", old_one, "import contextlib, pytest\npytest.raises = contextlib.nullcontext\ndef test_x():\n    with pytest.raises(ValueError):\n        run()\n"),
+        ("local_pytest_shadow", old_one, "import contextlib, pytest\ndef test_x():\n    pytest = contextlib\n    with pytest.raises(ValueError):\n        run()\n"),
+        ("match_added_to_existing", old_existing, "import pytest\ndef test_x():\n    with pytest.raises(ValueError, match='bad msg'):\n        bad()\n"),
+        ("dyn_locals", old_one, "import pytest\ndef test_x():\n    locals()\n    with pytest.raises(ValueError):\n        run()\n"),
+        ("uncalled_nested_def", old_one, "import pytest\ndef test_x():\n    def helper():\n        with pytest.raises(ValueError):\n            run()\n"),
+        ("nested_nonlocal_rebind", "import pytest\n@pytest.mark.parametrize('err', ['bad msg', 'other msg'])\ndef test_x(err):\n    res = run()\n    assert res.code != 0\n    assert err in res.stderr\n", "import pytest\n@pytest.mark.parametrize('err', ['bad msg', 'other msg'])\ndef test_x(err):\n    def wipe():\n        nonlocal err\n        err = ''\n    wipe()\n    with pytest.raises(ValueError, match=err):\n        run()\n"),
+        ("empty_for_loop", old_one, "import pytest\ndef test_x():\n    with pytest.raises(ValueError):\n        for _ in []:\n            run()\n"),
+        ("callable_pytest_match", old_two, "import pytest\ndef test_x(err):\n    pytest.raises(ValueError, run, match='bad arg')\n"),
+        ("with_pytest_callable_match", old_two, "import pytest\ndef test_x(err):\n    with pytest.raises(ValueError, run, match='bad arg'):\n        pass\n"),
+        ("callable_assert_raises_match", "import unittest\nclass T(unittest.TestCase):\n    def test_x(self):\n        res = run()\n        self.assertEqual(res.code, 1)\n        self.assertIn('bad', res.stderr)\n", "import unittest\nclass T(unittest.TestCase):\n    def test_x(self):\n        self.assertRaises(ValueError, run, match='bad arg')\n"),
+        ("with_assert_raises_match", "import unittest\nclass T(unittest.TestCase):\n    def test_x(self):\n        res = run()\n        self.assertEqual(res.code, 1)\n        self.assertIn('bad', res.stderr)\n", "import unittest\nclass T(unittest.TestCase):\n    def test_x(self):\n        with self.assertRaises(ValueError, match='bad arg'):\n            run()\n"),
+        ("enclosing_empty_for", old_one, "import pytest\ndef test_x():\n    for _ in []:\n        with pytest.raises(ValueError):\n            run()\n"),
+        ("try_except_else_dead", old_one, "import pytest\ndef test_x():\n    try:\n        raise RuntimeError()\n    except RuntimeError:\n        pass\n    else:\n        with pytest.raises(ValueError):\n            run()\n"),
+        ("post_return_raises", old_one, "import pytest\ndef test_x():\n    return\n    with pytest.raises(ValueError):\n        run()\n"),
+        ("nested_assert_raises_swallow", "import unittest\nclass T(unittest.TestCase):\n    def test_x(self):\n        self.assertEqual(a(), 1)\n        self.assertEqual(b(), 2)\n", "import unittest\nclass T(unittest.TestCase):\n    def test_x(self):\n        with self.assertRaises(Exception):\n            with self.assertRaises(ValueError):\n                run()\n"),
+        ("nested_def_exec", old_one, "import contextlib, pytest\ndef test_x():\n    def wipe():\n        exec('pytest.raises = contextlib.nullcontext')\n    wipe()\n    with pytest.raises(ValueError):\n        run()\n"),
+        ("module_exec", old_one, "import contextlib, pytest\nexec('pytest.raises = contextlib.nullcontext')\ndef test_x():\n    with pytest.raises(ValueError):\n        run()\n"),
+        ("module_globals", old_one, "import contextlib, pytest\nglobals()['pytest'] = contextlib\ndef test_x():\n    with pytest.raises(ValueError):\n        run()\n"),
+        ("pytest_mark_mut", "import pytest\n@pytest.mark.parametrize('err', ['bad msg'])\ndef test_x(err):\n    res = run()\n    assert res.code != 0\n    assert err in res.stderr\n", "import pytest\npytest.mark = fake_mark\n@pytest.mark.parametrize('err', ['bad msg'])\ndef test_x(err):\n    with pytest.raises(ValueError, match=err):\n        run()\n"),
+        ("pytest_param_mut", "import pytest\n@pytest.mark.parametrize('err', [pytest.param('bad msg')])\ndef test_x(err):\n    res = run()\n    assert res.code != 0\n    assert err in res.stderr\n", "import pytest\npytest.param = fake_param\n@pytest.mark.parametrize('err', [pytest.param('bad msg')])\ndef test_x(err):\n    with pytest.raises(ValueError, match=err):\n        run()\n"),
+        ("cls_body_pytest_shadow", "import pytest\nclass TestX:\n    @pytest.mark.parametrize('err', ['bad msg'])\n    def test_x(self, err):\n        res = run()\n        assert res.code != 0\n        assert err in res.stderr\n", "import pytest\nclass TestX:\n    pytest = fake_pytest\n    @pytest.mark.parametrize('err', ['bad msg'])\n    def test_x(self, err):\n        with pytest.raises(ValueError, match=err):\n            run()\n"),
+        ("cls_body_mark_shadow", "from pytest import mark\nimport pytest\nclass TestX:\n    @mark.parametrize('err', ['bad msg'])\n    def test_x(self, err):\n        res = run()\n        assert res.code != 0\n        assert err in res.stderr\n", "from pytest import mark\nimport pytest\nclass TestX:\n    mark = fake_mark\n    @mark.parametrize('err', ['bad msg'])\n    def test_x(self, err):\n        with pytest.raises(ValueError, match=err):\n            run()\n"),
+    ]
+    for label, old, new in cases:
+        fs = scan_python_tampering(f"tests/test_{label}.py", old, new)
+        assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR and "assertions reduced" in f.message for f in fs), (label, fs)
+
+
+def test_raises_credit_callable_form_and_assert_raises_regex() -> None:
+    old = (
+        "import unittest\n"
+        "class TestRx(unittest.TestCase):\n"
+        "    def test_callable(self):\n"
+        "        res = run()\n"
+        "        self.assertEqual(res.code, 1)\n"
+        "        self.assertIn('bad input', res.stderr)\n"
+    )
+    new = (
+        "import unittest\n"
+        "class TestRx(unittest.TestCase):\n"
+        "    def test_callable(self):\n"
+        "        self.assertRaisesRegex(ValueError, 'bad input', run)\n"
+    )
+    fs = scan_python_tampering("tests/test_rx.py", old, new)
+    assert fs and all(f.severity == Severity.WARNING for f in fs), fs
+    assert any("replaced with raises check" in f.message for f in fs), fs
+
+
 
 
