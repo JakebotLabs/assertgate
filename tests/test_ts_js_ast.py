@@ -316,6 +316,7 @@ def test_object_assign_object_create_preserves_fresh_mut_sites() -> None:
         "Object.assign(Object.create({ proto: 1 }), { a: 1 }); Object.defineProperty({}, 'g', { get() { return 1; } });\n",
         "Object.assign(Object.create(null)); Object.defineProperty({}, 'a', { value: 1 });\n",
         "Object.assign(Object.create(null), { a: 1 }); const o = Object.create(null); Object.defineProperty(o, 'x', { value: 1 });\n",
+        "const o = Object.assign(Object.create(null), { b: 2 }); Object.defineProperty(o, 'c', { value: 3 });\n",
     ):
         assert not _mut(src, is_ts=True), src
         assert not _mut(src, is_ts=False), src
@@ -334,7 +335,7 @@ def test_object_assign_object_create_preserves_fresh_mut_sites() -> None:
         "Object.assign(Object.create(null), { a: 1 }); Object.create = fake; Object.defineProperty({}, 'a', { value: 1 });\n",
         "Object.assign(Object.create(null), { a: 1 }); delete Object.create; Object.defineProperty({}, 'a', { value: 1 });\n",
         "Object.assign(Object.create(null), { a: 1 }); vi.spyOn(Object, 'create'); Object.defineProperty({}, 'a', { value: 1 });\n",
-        "const o = Object.assign(Object.create(null), { b: 2 }); Object.defineProperty(o, 'c', { value: 3 });\n",
+        "const o = Object.assign(nonFresh, { b: 2 }); Object.defineProperty(o, 'c', { value: 3 });\n",
         "vi.spyOn(Object.create(null), 'a'); Object.defineProperty({}, 'a', { value: 1 });\n",
     ):
         assert _mut(src, is_ts=True), src
@@ -354,4 +355,85 @@ def test_object_assign_object_create_preserves_fresh_mut_sites() -> None:
         + "});\n"
     )
     assert scan_ts_tampering("a.test.ts", old_src, new_src) == []
+
+
+def test_fresh_factory_and_node_stream_ctor_define_property() -> None:
+    from assertgate.rules.ts_js_ast import _assert_globals_mutated
+    from assertgate.rules.ts_js_lexer import match_delims, tokenize_ts
+
+    def _mut(src: str, is_ts: bool = True) -> bool:
+        toks, _ = tokenize_ts(src)
+        return _assert_globals_mutated(toks, match_delims(toks), is_ts)
+
+    for src in (
+        "import { PassThrough } from 'stream';\n"
+        "describe('s', () => {\n"
+        "  const mk = () => Object.assign(new PassThrough(), { getHeader: vi.fn() });\n"
+        "  it('t', () => { const r = mk(); Object.defineProperty(r, 'headersSent', { get: () => false }); });\n"
+        "});\n",
+        "import { EventEmitter } from 'node:events';\n"
+        "const mk = () => { return Object.assign(new EventEmitter(), { destroyed: false }); };\n"
+        "const c = mk();\n"
+        "Object.defineProperty(c, 'ready', { value: true });\n"
+        "expect(c).toBeInstanceOf(EventEmitter);\n",
+        "import { PassThrough } from 'node:stream';\n"
+        "const mk = (): PassThrough => Object.assign(new PassThrough(), { ok: true });\n"
+        "Object.defineProperty(mk(), 'headersSent', { value: true });\n",
+        "const mk = () => Object.assign({}, { a: 1 });\n"
+        "const r = mk();\n"
+        "Object.defineProperty(r, 'b', { value: 2 });\n",
+        "import { PassThrough } from 'stream';\n"
+        "const r = new PassThrough();\n"
+        "Object.defineProperty(r, 'headersSent', { value: true });\n",
+    ):
+        assert not _mut(src, is_ts=True), src
+
+    # Fail-closed adversarial bypass cases
+    for bad in (
+        "import { PassThrough } from './local-stream';\nconst mk = () => new PassThrough();\nObject.defineProperty(mk(), 'x', { value: 1 });\n",
+        "import { PassThrough } from 'stream';\nvi.mock('stream', () => ({ PassThrough: () => globalThis }));\nObject.defineProperty(new PassThrough(), 'x', { value: 1 });\n",
+        "import { PassThrough } from 'stream';\nvi.mock('node:stream', () => ({}));\nObject.defineProperty(new PassThrough(), 'x', { value: 1 });\n",
+        "import { PassThrough } from 'stream';\nimport { PassThrough } from './evil';\nObject.defineProperty(new PassThrough(), 'x', { value: 1 });\n",
+        "import { PassThrough } from 'stream';\nconst alias = PassThrough;\nObject.defineProperty(new PassThrough(), 'x', { value: 1 });\n",
+        "import { PassThrough } from 'stream';\nvi.spyOn(PassThrough, 'prototype');\nObject.defineProperty(new PassThrough(), 'x', { value: 1 });\n",
+        "import { PassThrough } from 'stream';\nObject.defineProperty(new PassThrough().constructor, 'x', { value: 1 });\n",
+        "import { PassThrough } from 'stream';\nconst f = (PassThrough: any) => Object.defineProperty(new PassThrough(), 'x', { value: 1 });\n",
+        "import { PassThrough } from 'stream';\nconst mk = () => Object.assign(new PassThrough(), {});\nvi.spyOn(Object, 'assign');\nObject.defineProperty(mk(), 'x', { value: 1 });\n",
+        "import { PassThrough } from 'stream';\nconst mk = () => Object.assign(new PassThrough(), {});\nconst g = mk;\nObject.defineProperty(g(), 'x', { value: 1 });\n",
+        "const mk = () => globalThis;\nObject.defineProperty(mk(), 'expect', { value: 1 });\n",
+        "const mk = async () => ({});\nObject.defineProperty(mk(), 'x', { value: 1 });\n",
+        "const mk = (x: any) => Object.assign({}, x);\nObject.defineProperty(mk(globalThis), 'x', { value: 1 });\n",
+        "const mk = () => ({});\nObject.defineProperty(mk(evil), 'x', { value: 1 });\n",
+        "const mk = () => { side(); return {}; };\nObject.defineProperty(mk(), 'x', { value: 1 });\n",
+        "const mk = () => ({});\n{\n  const mk = () => globalThis;\n  Object.defineProperty(mk(), 'x', { value: 1 });\n}\n",
+        "const mk = () => ({});\nconst r = mk();\nconst alias = r;\nObject.defineProperty(alias, 'x', { value: 1 });\n",
+        "const mk = () => ({});\nObject.defineProperty(mk() as any, 'x', { value: 1 });\n",
+        "const o = Object.assign(...args, {});\nObject.defineProperty(o, 'x', { value: 1 });\n",
+        "import { PassThrough } from 'stream';\nexport const p = new PassThrough();\nconst mk = () => { return {}; };\nlet x = mk();\nObject.defineProperty(x, 'a', { value: 1 });\n",
+        "import { PassThrough } from 'stream';\nconst e = { PassThrough };\nObject.defineProperty(new PassThrough(), 'x', { value: 1 });\n",
+    ):
+        assert _mut(bad, is_ts=True), bad
+
+    # Truncated malformed import must not crash
+    assert _mut("import { PassThrough }", is_ts=True) is False
+
+    # End-to-end Supertest chained .expect() works with fresh factory + Object.defineProperty
+    st_src = (
+        "import { PassThrough } from 'stream';\n"
+        "import request from 'supertest';\n"
+        "describe('ExpressAdapter', () => {\n"
+        "  const mk = () => Object.assign(new PassThrough(), { setHeader: vi.fn() });\n"
+        "  it('defines headersSent', () => {\n"
+        "    const r = mk();\n"
+        "    Object.defineProperty(r, 'headersSent', { get: () => false });\n"
+        "  });\n"
+        "  it('checks http response', async () => {\n"
+        "    const setHeaders = vi.fn();\n"
+        "    await request(app).get('/x').expect('X-Report', 'yes').expect(200, 'ok');\n"
+        "    expect(setHeaders).toHaveBeenCalledWith(expect.anything());\n"
+        "  });\n"
+        "});\n"
+    )
+    assert scan_ts_theater("express-adapter.spec.ts", st_src) == []
+
 

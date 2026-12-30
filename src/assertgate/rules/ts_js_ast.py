@@ -17,6 +17,13 @@ _ASSERT_IDS, _EARLY_EXIT_IDS, _CTRL_KW, _STOP_AFTER_CALL = frozenset({"expect", 
 _SKIP_PROP_CALLS, _MUT_PROP_CALLS, _ASSIGN_OPS, _RET_TYPE_KW, _H_TYPE = frozenset({"skip", "fixme", "todo"}), frozenset({"defineProperty", "defineProperties", "setPrototypeOf", "set"}), frozenset({"=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??=", "&=", "|=", "^=", "<<=", ">>=", ">>>="}), frozenset({"extends", "is", "asserts", "infer", "keyof", "typeof", "readonly", "unique", "new", "abstract"}), dict[str, tuple[int, int, bool, int, tuple[str, ...], dict, tuple] | None]
 _SAFE_OBJ_MUT_CALLS = frozenset({"defineProperty", "defineProperties", "setPrototypeOf"})
 _SAFE_FRESH_CTORS = frozenset({"Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "AggregateError"})
+_SAFE_NODE_CTOR_EXPORTS = {
+    "stream": frozenset({"PassThrough", "Readable", "Writable", "Duplex", "Transform"}),
+    "node:stream": frozenset({"PassThrough", "Readable", "Writable", "Duplex", "Transform"}),
+    "events": frozenset({"EventEmitter"}),
+    "node:events": frozenset({"EventEmitter"}),
+}
+_SAFE_NODE_MOCK_PREFIXES = ("stream/", "node:stream/", "events/", "node:events/")
 _MUT_ROOT_NAMES = _SAFE_FRESH_CTORS | {"Object", "Reflect"}
 _TS_ONLY_PREV = frozenset({"as", "is", "|", "&", "<"})
 _ARROW_PREV_KW = frozenset({"async", "return", "throw", "yield", "of", "else", "case"})
@@ -699,21 +706,98 @@ def _mut_roots_unsafe(toks: list[Tok], m: dict[int, int], is_ts: bool) -> set[st
                     bad.add(t.val)
         i += 1
     return bad
-def _is_fresh_expr(toks: list[Tok], a: int, b: int, m: dict[int, int], is_ts: bool, bad_roots: set[str], fresh_names: dict[str, bool] | None = None) -> bool:
+def _safe_node_ctors(toks: list[Tok], m: dict[int, int], is_ts: bool) -> set[str]:
+    mocked = _collect_imports_and_mocks(toks, m, is_ts, "")[1]
+    if any(spec in _SAFE_NODE_CTOR_EXPORTS or spec.startswith(_SAFE_NODE_MOCK_PREFIXES) for _, spec, _, _ in mocked):
+        return set()
+    rm, n, cands, dup, i = {v: k for k, v in m.items()}, len(toks), {}, set(), 0
+    while i < n:
+        t = toks[i]
+        if t.val in ("{", "(", "[") and i in m:
+            i = m[i] + 1; continue
+        if t.kind == "id" and t.val == "import" and _is_bare(toks, i):
+            if i + 4 < n and toks[i + 1].val == "{" and i + 1 in m and (cb := m[i + 1]) + 2 < n and toks[cb + 1].kind == "id" and toks[cb + 1].val == "from" and toks[cb + 2].kind == "str":
+                spec = unquote_str(toks[cb + 2])
+                allowed = _SAFE_NODE_CTOR_EXPORTS.get(spec or "")
+                k = i + 2
+                while k < cb:
+                    if toks[k].val == ",":
+                        k += 1; continue
+                    if toks[k].kind == "id" and toks[k].val == "type" and k + 1 < cb and toks[k + 1].kind == "id" and toks[k + 1].val not in ("as", ","):
+                        nm_i = k + 3 if k + 3 < cb and toks[k + 2].val == "as" else k + 1
+                        if nm_i < cb and toks[nm_i].kind == "id": dup.add(toks[nm_i].val)
+                        k = nm_i + 1; continue
+                    if toks[k].kind == "id":
+                        orig = toks[k].val
+                        loc_i = k + 2 if k + 2 < cb and toks[k + 1].val == "as" and toks[k + 2].kind == "id" else k
+                        loc = toks[loc_i].val
+                        if allowed and orig in allowed and loc not in _MUT_ROOT_NAMES and loc not in _ASSERT_IDS and loc not in cands:
+                            cands[loc] = loc_i
+                        else:
+                            dup.add(loc)
+                        k = loc_i + 1; continue
+                    k += 1
+                i = cb + 3; continue
+            j = i + 1
+            while j < n and toks[j].val not in (";", "from"):
+                if toks[j].kind == "id" and toks[j].val not in ("type", "as"): dup.add(toks[j].val)
+                j += 1
+            i = j + 1; continue
+        i += 1
+    for nm in dup: cands.pop(nm, None)
+    if not cands: return set()
+    bind_idxs = set(cands.values())
+    for i, t in enumerate(toks):
+        if not cands: break
+        bare = t.kind == "id" and _is_bare(toks, i)
+        if bare and t.val in ("const", "let", "var") and i + 1 < n:
+            for a, b, _, _ in _walk_decls(toks, i, n, m, is_ts)[0]:
+                for nm in _pat_ids(toks, a, b): cands.pop(nm, None)
+        elif t.val in ("{", "[") and i in m and m[i] + 1 < n and toks[m[i] + 1].val in (_ASSIGN_OPS | {"of", "in"}):
+            for nm in _pat_ids(toks, i + 1, m[i] - 1): cands.pop(nm, None)
+        elif t.val == "(" and i in m:
+            prev = toks[i - 1].val if i > 0 else ""
+            if prev == "catch" or (prev not in _CTRL_KW and m[i] + 1 < n and (toks[m[i] + 1].val in ("=>", "{") or (is_ts and toks[m[i] + 1].val == ":"))):
+                for pi in _param_bind_idxs(toks, i, m[i], m, is_ts): cands.pop(toks[pi].val, None)
+        elif bare and t.val in ("function", "class"):
+            ni = i + 1 + (t.val == "function" and i + 1 < n and toks[i + 1].val == "*")
+            if ni < n and toks[ni].kind == "id": cands.pop(toks[ni].val, None)
+        elif bare and t.val in cands and i not in bind_idxs:
+            prev, nxt_v = (toks[i - 1].val if i > 0 else ""), (toks[i + 1].val if i + 1 < n else "")
+            if prev in ("{", ",") and nxt_v == ":": continue
+            ok_new = prev == "new" and ((i + 1 in m and (m[i + 1] + 1 >= n or toks[m[i + 1] + 1].val not in (".", "?.", "["))) if nxt_v == "(" else nxt_v not in (".", "?.", "["))
+            ok_type = prev in ("instanceof", "typeof", "extends") or (is_ts and (prev in _TS_ONLY_PREV or (prev == ":" and _is_ts_type_colon(toks, i - 1, m, rm, is_ts))))
+            ok_inst = i >= 3 and prev == "(" and toks[i - 2].val == "toBeInstanceOf" and toks[i - 3].val == "." and nxt_v == ")"
+            if not (ok_new or ok_type or ok_inst): cands.pop(t.val, None)
+    return set(cands)
+def _is_fresh_expr(toks: list[Tok], a: int, b: int, m: dict[int, int], is_ts: bool, bad_roots: set[str], fresh_names: dict[str, bool] | None = None, safe_node_ctors: set[str] | None = None, fresh_factories: dict[str, bool] | None = None) -> bool:
     while a < b and toks[a].val == "(" and a in m and m[a] == b - 1: a += 1; b -= 1
     if a >= b: return False
     if toks[a].val in ("{", "[") and a in m and m[a] == b - 1: return True
     if fresh_names is not None and b - a == 1 and toks[a].kind == "id": return bool(fresh_names.get(toks[a].val))
     if toks[a].kind == "id" and _is_bare(toks, a):
-        if toks[a].val == "Object" and "Object" not in bad_roots and a + 3 < b and toks[a + 1].val == "." and toks[a + 2].val == "create" and toks[a + 3].val == "(" and m.get(a + 3) == b - 1:
+        if fresh_factories is not None and b - a == 3 and toks[a + 1].val == "(" and m.get(a + 1) == b - 1 and fresh_factories.get(toks[a].val):
+            return True
+        if toks[a].val == "Object" and "Object" not in bad_roots and a + 3 < b and toks[a + 1].val == "." and toks[a + 2].val in ("create", "assign") and toks[a + 3].val == "(" and m.get(a + 3) == b - 1:
             cargs = _arg_bounds(toks, a + 3, m[a + 3], m, is_ts)
+            if toks[a + 2].val == "assign":
+                return bool(cargs) and cargs[0][0] < cargs[0][1] and toks[cargs[0][0]].val != "..." and _is_fresh_expr(toks, cargs[0][0], cargs[0][1], m, is_ts, bad_roots, fresh_names, safe_node_ctors, fresh_factories)
             if len(cargs) in (1, 2) and cargs[0][0] < cargs[0][1]:
                 p0, p1 = cargs[0]
                 while p0 < p1 and toks[p0].val == "(" and p0 in m and m[p0] == p1 - 1: p0 += 1; p1 -= 1
                 return (p1 - p0 == 1 and toks[p0].val == "null") or (p0 < p1 and toks[p0].val == "{" and m.get(p0) == p1 - 1)
-        if toks[a].val == "new" and a + 1 < b and toks[a + 1].kind == "id" and toks[a + 1].val in _SAFE_FRESH_CTORS and toks[a + 1].val not in bad_roots:
+        if toks[a].val == "new" and a + 1 < b and toks[a + 1].kind == "id" and ((toks[a + 1].val in _SAFE_FRESH_CTORS and toks[a + 1].val not in bad_roots) or (safe_node_ctors is not None and toks[a + 1].val in safe_node_ctors)):
             return b - a == 2 or (a + 2 < b and toks[a + 2].val == "(" and m.get(a + 2) == b - 1)
     return False
+def _is_fresh_factory_rhs(toks: list[Tok], a: int, b: int, m: dict[int, int], is_ts: bool, bad_roots: set[str], safe_node_ctors: set[str]) -> bool:
+    if a + 2 >= b or toks[a].val != "(" or m.get(a) != a + 1: return False
+    p = _skip_ts_ret_fwd(toks, a + 2, b, m, is_ts, allow_arrow=True)
+    if p + 1 >= b or toks[p].val != "=>": return False
+    bs = p + 1
+    if toks[bs].val == "{" and m.get(bs) == b - 1:
+        be = b - 1 - (b - 2 > bs and toks[b - 2].val == ";")
+        return bs + 2 < be and toks[bs + 1].kind == "id" and toks[bs + 1].val == "return" and _is_fresh_expr(toks, bs + 2, be, m, is_ts, bad_roots, None, safe_node_ctors, None)
+    return _is_fresh_expr(toks, bs, b, m, is_ts, bad_roots, None, safe_node_ctors, None)
 def _prev_before_generic(toks: list[Tok], op: int) -> int:
     q = op - 1
     if q >= 0 and toks[q].kind == "op" and toks[q].val in (">", ">>", ">>>"):
@@ -736,6 +820,7 @@ def _fn_body_after_paren(toks: list[Tok], op: int, cp: int, e: int, m: dict[int,
         return (p + 2, m[p + 1], True) if (bs := p + 1) < e and toks[bs].val == "{" and bs in m and m[bs] < e else (bs, _stmt_end(toks, bs, e, m, is_ts, True), False)
     return (p + 1, m[p], True) if toks[p].val == "{" and p in m and m[p] < e else None
 def _safe_obj_mut_sites(toks: list[Tok], m: dict[int, int], is_ts: bool, bad_roots: set[str]) -> set[int]:
+    safe_node_ctors = _safe_node_ctors(toks, m, is_ts)
     n, var_names, reassigned, c_ids, safe = len(toks), set(), set(), set(), set(); ci = 0
     while ci < n:
         t = toks[ci]
@@ -749,50 +834,57 @@ def _safe_obj_mut_sites(toks: list[Tok], m: dict[int, int], is_ts: bool, bad_roo
         elif t.kind == "id" and _is_bare(toks, i):
             prev, nxt_v = (toks[i - 1].val if i > 0 else ""), (toks[i + 1].val if i + 1 < n else "")
             if prev in ("delete", "++", "--") or (nxt_v in (_ASSIGN_OPS | {"++", "--"}) and not (i in c_ids and nxt_v == "=")) or nxt_v in ("of", "in"): reassigned.add(t.val)
-    def _scan(s: int, e: int, outer: dict[str, bool]) -> None:
-        env, cnt, fresh_c = dict(outer), {}, {}; k = s
+    def _scan(s: int, e: int, outer: dict[str, bool], f_outer: dict[str, bool]) -> None:
+        env, f_env, cnt, fresh_c, fac_c, pending_c = dict(outer), dict(f_outer), {}, {}, {}, []; k = s
         while k < e:
             t = toks[k]; bare = t.kind == "id" and _is_bare(toks, k)
             if bare and t.val in ("const", "let", "var") and k + 1 < e:
                 ds, k = _walk_decls(toks, k, e, m, is_ts)
                 for a, b, vs, ve in ds:
-                    for nm in _pat_ids(toks, a, b): cnt[nm] = cnt.get(nm, 0) + 1; env[nm] = False
-                    if t.val == "const" and a == b and vs >= 0 and (nm := toks[a].val) not in var_names and nm not in reassigned and nm not in _ASSERT_IDS and nm not in _MUT_ROOT_NAMES and _is_fresh_expr(toks, vs, ve, m, is_ts, bad_roots): fresh_c[nm] = True
+                    for nm in _pat_ids(toks, a, b): cnt[nm] = cnt.get(nm, 0) + 1; env[nm] = False; f_env[nm] = False
+                    if t.val == "const" and a == b and vs >= 0 and (nm := toks[a].val) not in var_names and nm not in reassigned and nm not in _ASSERT_IDS and nm not in _MUT_ROOT_NAMES and nm not in safe_node_ctors:
+                        if _is_fresh_factory_rhs(toks, vs, ve, m, is_ts, bad_roots, safe_node_ctors): fac_c[nm] = True
+                        else: pending_c.append((nm, vs, ve))
                 continue
             if bare and t.val in ("function", "class"):
                 ni = k + 1 + (t.val == "function" and k + 1 < e and toks[k + 1].val == "*")
-                if ni < e and toks[ni].kind == "id": env[toks[ni].val] = False
+                if ni < e and toks[ni].kind == "id": env[toks[ni].val] = False; f_env[toks[ni].val] = False
             k = (m[k] + 1) if t.val in ("{", "(", "[") and k in m and m[k] < e else (k + 1)
+        for nm in fac_c:
+            if cnt.get(nm) == 1: f_env[nm] = True
+        for nm, vs, ve in pending_c:
+            if cnt.get(nm) == 1 and _is_fresh_expr(toks, vs, ve, m, is_ts, bad_roots, None, safe_node_ctors, f_env): fresh_c[nm] = True
         for nm in fresh_c:
             if cnt.get(nm) == 1: env[nm] = True
         k = s
         while k < e:
             t = toks[k]; bare = t.kind == "id" and _is_bare(toks, k)
             if bare and t.val == "for" and (p := k + 1 + (k + 1 < e and toks[k + 1].val == "await")) < e and toks[p].val == "(" and p in m and m[p] < e:
-                fenv, j = dict(env), p + 1
+                fenv, ffenv, j = dict(env), dict(f_env), p + 1
                 while j < m[p]:
                     if toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val in ("const", "let", "var") and j + 1 < m[p]:
                         ds, j = _walk_decls(toks, j, m[p], m, is_ts)
-                        for a, b, _, _ in ds: [fenv.__setitem__(nm, False) for nm in _pat_ids(toks, a, b)]
+                        for a, b, _, _ in ds:
+                            for nm in _pat_ids(toks, a, b): fenv[nm] = False; ffenv[nm] = False
                     else: j += 1
-                _scan(p + 1, m[p], fenv); be = _skip_stmt_body(toks, m[p] + 1, e, m, is_ts); _scan(m[p] + 1, be, fenv); k = be; continue
+                _scan(p + 1, m[p], fenv, ffenv); be = _skip_stmt_body(toks, m[p] + 1, e, m, is_ts); _scan(m[p] + 1, be, fenv, ffenv); k = be; continue
             if bare and t.val == "catch" and k + 1 < e and toks[k + 1].val == "(" and k + 1 in m and m[k + 1] < e and (cp := m[k + 1]) + 1 < e and toks[cp + 1].val == "{" and cp + 1 in m and m[cp + 1] < e:
-                cenv = {**env, **{toks[pi].val: False for pi in _param_bind_idxs(toks, k + 1, cp, m, is_ts)}}; _scan(cp + 2, m[cp + 1], cenv); k = m[cp + 1] + 1; continue
+                sh = {toks[pi].val: False for pi in _param_bind_idxs(toks, k + 1, cp, m, is_ts)}; _scan(cp + 2, m[cp + 1], {**env, **sh}, {**f_env, **sh}); k = m[cp + 1] + 1; continue
             if bare and k + 1 < e and toks[k + 1].val == "=>":
-                benv = {**env, t.val: False}; bs = k + 2
-                if bs < e and toks[bs].val == "{" and bs in m and m[bs] < e: _scan(bs + 1, m[bs], benv); k = m[bs] + 1; continue
-                be = _stmt_end(toks, bs, e, m, is_ts, True); _scan(bs, be, benv); k = be; continue
+                benv, bfenv, bs = {**env, t.val: False}, {**f_env, t.val: False}, k + 2
+                if bs < e and toks[bs].val == "{" and bs in m and m[bs] < e: _scan(bs + 1, m[bs], benv, bfenv); k = m[bs] + 1; continue
+                be = _stmt_end(toks, bs, e, m, is_ts, True); _scan(bs, be, benv, bfenv); k = be; continue
             if t.val == "(" and k in m and m[k] < e:
                 prev = toks[k - 1].val if k > 0 else ""
                 if prev not in _CTRL_KW and (fb := _fn_body_after_paren(toks, k, m[k], e, m, is_ts)) is not None:
-                    benv = {**env, **{toks[pi].val: False for pi in _param_bind_idxs(toks, k, m[k], m, is_ts)}}
-                    _scan(fb[0], fb[1], benv); k = fb[1] + int(fb[2]); continue
+                    sh = {toks[pi].val: False for pi in _param_bind_idxs(toks, k, m[k], m, is_ts)}
+                    _scan(fb[0], fb[1], {**env, **sh}, {**f_env, **sh}); k = fb[1] + int(fb[2]); continue
             if t.kind == "id" and t.val in _SAFE_OBJ_MUT_CALLS and k >= 2 and toks[k - 1].val == "." and toks[k - 2].val in ("Object", "Reflect") and _is_bare(toks, k - 2) and toks[k - 2].val not in bad_roots and k + 1 < e and toks[k + 1].val == "(" and k + 1 in m and m[k + 1] < e:
                 args = _arg_bounds(toks, k + 1, m[k + 1], m, is_ts)
-                if len(args) >= 2 and _is_fresh_expr(toks, args[0][0], args[0][1], m, is_ts, bad_roots, env): safe.add(k)
-            if t.val == "{" and k in m and m[k] < e: _scan(k + 1, m[k], env); k = m[k] + 1; continue
+                if len(args) >= 2 and _is_fresh_expr(toks, args[0][0], args[0][1], m, is_ts, bad_roots, env, safe_node_ctors, f_env): safe.add(k)
+            if t.val == "{" and k in m and m[k] < e: _scan(k + 1, m[k], env, f_env); k = m[k] + 1; continue
             k += 1
-    _scan(0, n, {}); return safe
+    _scan(0, n, {}, {}); return safe
 def _assert_globals_mutated(toks: list[Tok], m: dict[int, int], is_ts: bool = False) -> bool:
     _da = lambda a, b: any(x.kind == "id" and x.val in _ASSERT_IDS and _is_bare(toks[a:b], j) and (a + j + 1 >= b or toks[a + j + 1].val != ":") for j, x in enumerate(toks[a:b]))
     safe_mut: set[int] | None = None
