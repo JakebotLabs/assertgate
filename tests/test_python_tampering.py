@@ -1269,3 +1269,86 @@ def test_conditional_skip_preset_severity_and_allow_suppression() -> None:
     with pytest.raises(ValueError, match="invalid preset"):
         scan_python_tampering("tests/test_preset.py", old, new, preset="relaxed")
 
+
+def test_chained_eq_and_is_comparisons():
+    old = (
+        "def test_strengthen(local, name, stamp, expected):\n"
+        "    assert stamp(local) == expected\n"
+        "def test_fold(a, b, c):\n"
+        "    assert a == b and b == c\n"
+        "def test_unfold(a, b, c):\n"
+        "    assert a == b == c\n"
+        "def test_is_fold(a, b):\n"
+        "    assert a is b and b is None\n"
+        "def test_drop_link(a, b, c):\n"
+        "    assert a == b == c\n"
+        "def test_rewrite_end(a, b, c, d):\n"
+        "    assert a == b == c\n"
+        "def test_mixed_weak(a, b, c):\n"
+        "    assert a == b\n"
+        "def test_taut_pad(a, b):\n"
+        "    assert a == 1\n"
+        "    assert b == 1\n"
+        "def test_dup_reverse(a, b, c):\n"
+        "    assert a == b\n"
+        "    assert c == 1\n"
+        "def test_taut_chain(a):\n"
+        "    assert a == 1\n"
+        "def test_neg_taut_chain(a):\n"
+        "    assert a == 1\n"
+        "def test_keep_with_taut(a):\n"
+        "    assert a == 1\n"
+    )
+    new = (
+        "def test_strengthen(local, name, stamp, expected):\n"
+        "    assert (local / name).read_text() == stamp(local) == expected\n"
+        "def test_fold(a, b, c):\n"
+        "    assert a == b == c\n"
+        "def test_unfold(a, b, c):\n"
+        "    assert a == b and b == c\n"
+        "def test_is_fold(a, b):\n"
+        "    assert a is b is None\n"
+        "def test_drop_link(a, b, c):\n"
+        "    assert a == b\n"
+        "def test_rewrite_end(a, b, c, d):\n"
+        "    assert a == b == d\n"
+        "def test_mixed_weak(a, b, c):\n"
+        "    assert a == b in c\n"
+        "def test_taut_pad(a, b):\n"
+        "    assert a == 1 == 1\n"
+        "def test_dup_reverse(a, b, c):\n"
+        "    assert a == b == a\n"
+        "def test_taut_chain(a):\n"
+        "    assert 1 == 1 == 1\n"
+        "def test_neg_taut_chain(a):\n"
+        "    assert not (1 == 2 == a)\n"
+        "def test_keep_with_taut(a):\n"
+        "    assert a == 1 == True\n"
+    )
+    by_sym: dict[str, list[tuple[RuleId, Severity, str]]] = {}
+    for f in scan_python_tampering("tests/test_chain.py", old, new):
+        by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity, f.message))
+    for clean in ("test_strengthen", "test_fold", "test_unfold", "test_is_fold", "test_keep_with_taut"):
+        assert clean not in by_sym, (clean, by_sym.get(clean))
+    assert (RuleId.ASSERTION_DELETED, Severity.ERROR, "assertions reduced: 2 -> 1") in by_sym["test_drop_link"]
+    assert any(r == RuleId.ASSERTION_WEAKENED and s == Severity.WARNING and "rewritten" in m for r, s, m in by_sym["test_rewrite_end"])
+    assert any(r == RuleId.ASSERTION_WEAKENED and s == Severity.ERROR and "softened" in m for r, s, m in by_sym["test_mixed_weak"])
+    assert any(r == RuleId.ASSERTION_DELETED and s == Severity.ERROR and "assertions reduced: 2 -> 1" in m for r, s, m in by_sym["test_taut_pad"])
+    assert any(r == RuleId.ASSERTION_DELETED and s == Severity.ERROR and "assertions reduced: 2 -> 1" in m for r, s, m in by_sym["test_dup_reverse"])
+    assert any(r == RuleId.ASSERTION_WEAKENED and s == Severity.ERROR and "tautological" in m for r, s, m in by_sym["test_taut_chain"])
+    assert any(r == RuleId.ASSERTION_WEAKENED and s == Severity.ERROR for r, s, _ in by_sym["test_neg_taut_chain"])
+
+
+def test_chained_eq_helper_counts_non_taut_pairs():
+    import ast
+    from assertgate.rules.python_tampering import _bool_val, _count_assert_conjuncts
+    assert _bool_val(ast.parse("1 == 1 == 1", mode="eval").body) is True
+    assert _bool_val(ast.parse("not (1 == 2 == a)", mode="eval").body) is True
+    assert _bool_val(ast.parse("1 == 1 == a", mode="eval").body) is False
+    assert _bool_val(ast.parse("x == x == y", mode="eval").body) is False
+    assert _count_assert_conjuncts(ast.parse("a == b == c", mode="eval").body) == (2, 2)
+    assert _count_assert_conjuncts(ast.parse("a == 1 == 1", mode="eval").body) == (1, 1)
+    assert _count_assert_conjuncts(ast.parse("a == b == a", mode="eval").body) == (1, 1)
+    assert _count_assert_conjuncts(ast.parse("1 == 1 == 1", mode="eval").body) is None
+
+
