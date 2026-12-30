@@ -1823,6 +1823,16 @@ def test_collapsed_if_else_branch_warns_not_errors() -> None:
             "async def test_async(flag, a, b):\n"
             "    assert a == 1\n",
         ),
+        (
+            "strong_branch_kept_over_weak_branch",
+            "def test_strong_kept(strict_mode, res):\n"
+            "    if strict_mode:\n"
+            "        assert res.value == 42\n"
+            "    else:\n"
+            "        assert res.value is not None\n",
+            "def test_strong_kept(strict_mode, res):\n"
+            "    assert res.value == 42\n",
+        ),
     ]
     for label, old, new in cases:
         fs = scan_python_tampering(f"tests/test_{label}.py", old, new)
@@ -1850,6 +1860,11 @@ def test_collapsed_if_else_branch_bypasses_still_error() -> None:
         ("tautology_in_old_branch", "def test_x(flag, a):\n    if flag:\n        assert a == 1\n    else:\n        assert True\n", "def test_x(flag, a):\n    assert a == 1\n"),
         ("tautology_in_new_run", "def test_x(flag, a, b, c, d):\n    if flag:\n        assert a == 1\n        assert b == 2\n    else:\n        assert c == 3\n        assert d == 4\n", "def test_x(flag, a, b, c, d):\n    assert a == 1\n    assert b == 2\n    assert True\n"),
         ("multi_assert_one_dropped", "def test_x(flag, a, b, c, d):\n    if flag:\n        assert a == 1\n        assert b == 2\n    else:\n        assert c == 3\n        assert d == 4\n", "def test_x(flag, a, b, c, d):\n    assert a == 1\n"),
+        ("always_false_guard_in_else", "def test_x(res):\n    if res.ok:\n        assert res.value == 1\n    else:\n        assert False, 'expected ok'\n", "def test_x(res):\n    assert res.value == 1\n"),
+        ("always_false_zero_guard", "def test_x(res):\n    if res.ok:\n        assert res.value == 1\n    else:\n        assert 0\n", "def test_x(res):\n    assert res.value == 1\n"),
+        ("always_false_not_true_guard", "def test_x(res):\n    if res.ok:\n        assert res.value == 1\n    else:\n        assert not True\n", "def test_x(res):\n    assert res.value == 1\n"),
+        ("weak_branch_kept_over_strong", "def test_x(strict_mode, res):\n    if strict_mode:\n        assert res.value == 42\n    else:\n        assert res.value is not None\n", "def test_x(strict_mode, res):\n    assert res.value is not None\n"),
+        ("weak_pair_kept_over_strong", "def test_x(flag, a, b, c):\n    if flag:\n        assert a == 1\n    else:\n        assert b > 0\n        assert c > 0\n", "def test_x(flag, a, b, c):\n    assert b > 0\n    assert c > 0\n"),
     ]
     for label, old, new in cases:
         fs = scan_python_tampering(f"tests/test_{label}.py", old, new)

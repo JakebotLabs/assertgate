@@ -1747,16 +1747,16 @@ def _find_verbatim_split(old_tree: ast.Module, new_tree: ast.Module, ofn: ast.Fu
     if split_pairs is not None and (not ofn.decorator_list or all(_resolve(d.func if isinstance(d, ast.Call) else d, old_a) in ("pytest.mark.asyncio", "pytest.mark.anyio") for d in ofn.decorator_list) or not _prefix_impure(new_tree, xfn, xspl[0], xspl[1], _imp_bind_map(xspl[0]), new_a, mod_bad, mut_roots)): split_pairs[id(nfn)] = (id(xfn), ast.dump(ofn))
     return xq
 _IF_TEST_FORBIDDEN = (ast.Call, ast.Await, ast.Yield, ast.YieldFrom, ast.NamedExpr, ast.Lambda)
-def _pure_assert_block(stmts: list[ast.stmt]) -> tuple[int, set[str]] | None:
+def _pure_assert_block(stmts: list[ast.stmt]) -> tuple[int, int, set[str]] | None:
     if not stmts: return None
-    total = 0; dumps: set[str] = set()
+    total_c = total_s = 0; dumps: set[str] = set()
     for st in stmts:
-        if not isinstance(st, ast.Assert) or any(isinstance(n, ast.NamedExpr) for n in ast.walk(st.test)): return None
+        if not isinstance(st, ast.Assert) or _bool_val(st.test, False) or any(isinstance(n, ast.NamedExpr) for n in ast.walk(st.test)): return None
         if (cnt := _count_assert_conjuncts(st.test)) is None: return None
-        total += cnt[0]; dumps.add(ast.dump(st.test))
-    return total, dumps
-def _if_else_branches(stmt: ast.If) -> list[tuple[int, set[str]]] | None:
-    branches: list[tuple[int, set[str]]] = []; cur: ast.If | None = stmt
+        total_c += cnt[0]; total_s += cnt[1]; dumps.add(ast.dump(st.test))
+    return total_c, total_s, dumps
+def _if_else_branches(stmt: ast.If) -> list[tuple[int, int, set[str]]] | None:
+    branches: list[tuple[int, int, set[str]]] = []; cur: ast.If | None = stmt
     while cur is not None:
         if any(isinstance(n, _IF_TEST_FORBIDDEN) for n in ast.walk(cur.test)): return None
         if (br := _pure_assert_block(cur.body)) is None or not cur.orelse: return None
@@ -1778,9 +1778,9 @@ def _collapsed_if_else_credit(ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: 
             if k > j and next_dump is not None and ast.dump(n_stmts[k]) == next_dump: break
             k += 1
         if (run := _pure_assert_block(n_stmts[j:k])) is None: return 0
-        max_c = max(c for c, _ in branches)
-        if run[0] < max_c or not any(c == max_c and d <= run[1] for c, d in branches): return 0
-        credit += sum(c for c, _ in branches) - max_c; i += 1; j = k
+        max_c, max_s = max(c for c, _, _ in branches), max(s for _, s, _ in branches)
+        if run[0] < max_c or run[1] < max_s or not any(c == max_c and s == max_s and d <= run[2] for c, s, d in branches): return 0
+        credit += sum(c for c, _, _ in branches) - max_c; i += 1; j = k
     return credit if i == len(o_stmts) and j == len(n_stmts) else 0
 def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autouse_ruled_out: bool = False, preset: str = "standard") -> tuple[list[Finding], list[tuple], list[tuple]]:
     """Scan Python test tampering and return (findings, deleted_moves, added_moves)."""
