@@ -301,3 +301,57 @@ def test_topass_callback_theater_and_hollow_assertions() -> None:
     assert _rules(scan_ts_theater("a.spec.ts", "test('nested', async () => { await expect(async () => { await expect(async () => { expect(spy).toHaveBeenCalled(); }).toPass(); }).toPass(); });\n")) == {RuleId.MOCK_ONLY_THEATER}
     assert _rules(scan_ts_theater("a.spec.ts", "test('fn expr', async () => { await expect(async function () { expect(spy).toHaveBeenCalled(); }).toPass(); });\n")) == {RuleId.MOCK_ONLY_THEATER}
 
+
+def test_object_assign_object_create_preserves_fresh_mut_sites() -> None:
+    from assertgate.rules import scan_ts_tampering
+    from assertgate.rules.ts_js_ast import _assert_globals_mutated
+    from assertgate.rules.ts_js_lexer import match_delims, tokenize_ts
+
+    def _mut(src: str, is_ts: bool = True) -> bool:
+        toks, _ = tokenize_ts(src)
+        return _assert_globals_mutated(toks, match_delims(toks), is_ts)
+
+    for src in (
+        "Object.assign(Object.create(null), { a: 1 }); Object.defineProperty({ key: 'v' }, 'h', { value: 1 });\n",
+        "Object.assign(Object.create({ proto: 1 }), { a: 1 }); Object.defineProperty({}, 'g', { get() { return 1; } });\n",
+        "Object.assign(Object.create(null)); Object.defineProperty({}, 'a', { value: 1 });\n",
+        "Object.assign(Object.create(null), { a: 1 }); const o = Object.create(null); Object.defineProperty(o, 'x', { value: 1 });\n",
+    ):
+        assert not _mut(src, is_ts=True), src
+        assert not _mut(src, is_ts=False), src
+
+    for src in (
+        "Object.assign(Object, fake); Object.defineProperty({}, 'a', { value: 1 });\n",
+        "Object.assign(Object.prototype, fake); Object.defineProperty({}, 'a', { value: 1 });\n",
+        "Object.assign(Object.create, fake); Object.defineProperty({}, 'a', { value: 1 });\n",
+        "Object.assign(Object.create(null).constructor, fake); Object.defineProperty({}, 'a', { value: 1 });\n",
+        "Object.assign(Object.create(null)['constructor'], fake); Object.defineProperty({}, 'a', { value: 1 });\n",
+        "Object.assign(Object.create(null) ?? Object, fake); Object.defineProperty({}, 'a', { value: 1 });\n",
+        "Object.assign(Object.create(null) as any, fake); Object.defineProperty({}, 'a', { value: 1 });\n",
+        "Object.assign((Object.create(null)), fake); Object.defineProperty({}, 'a', { value: 1 });\n",
+        "Object.assign(Object.create(Object), fake); Object.defineProperty({}, 'a', { value: 1 });\n",
+        "Object.assign(Object.create(null), Object); Object.defineProperty({}, 'a', { value: 1 });\n",
+        "Object.assign(Object.create(null), { a: 1 }); Object.create = fake; Object.defineProperty({}, 'a', { value: 1 });\n",
+        "Object.assign(Object.create(null), { a: 1 }); delete Object.create; Object.defineProperty({}, 'a', { value: 1 });\n",
+        "Object.assign(Object.create(null), { a: 1 }); vi.spyOn(Object, 'create'); Object.defineProperty({}, 'a', { value: 1 });\n",
+        "const o = Object.assign(Object.create(null), { b: 2 }); Object.defineProperty(o, 'c', { value: 3 });\n",
+        "vi.spyOn(Object.create(null), 'a'); Object.defineProperty({}, 'a', { value: 1 });\n",
+    ):
+        assert _mut(src, is_ts=True), src
+
+    old_src = (
+        "function check(v) { expect(v).toBe(1); }\n"
+        "it('existing', () => { check(1); });\n"
+    )
+    new_src = (
+        old_src
+        + "it('added', () => {\n"
+        + "  const m = Object.assign(Object.create(null), { a: 1 });\n"
+        + "  const target = {};\n"
+        + "  Object.defineProperty(target, 'h', { value: 1 });\n"
+        + "  expect(m.a).toBe(1);\n"
+        + "  expect(target.h).toBe(1);\n"
+        + "});\n"
+    )
+    assert scan_ts_tampering("a.test.ts", old_src, new_src) == []
+
