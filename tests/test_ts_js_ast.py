@@ -286,3 +286,18 @@ def test_ts_mixed_mock_and_real_object_expect() -> None:
     assert scan_ts_tampering("a.test.ts", hlp_src, inl_src) == []
     assert scan_ts_tampering("a.test.ts", inl_src, hlp_src) == []
     assert _rules(scan_ts_tampering("a.test.ts", two_src, hlp_src)) == {RuleId.ASSERTION_DELETED}
+
+
+def test_topass_callback_theater_and_hollow_assertions() -> None:
+    assert scan_ts_theater("a.spec.ts", "test('real', async () => { await expect(async () => { expect(val).toBe(42); }).toPass(); });\n") == []
+    assert scan_ts_theater("a.spec.ts", "test('bare', async () => { await expect(async () => { await ready(); }).toPass(); });\n") == []
+    assert scan_ts_theater("a.spec.ts", "test('neg', async () => { await expect(async () => { expect(spy).toHaveBeenCalled(); }).not.toPass(); });\n") == []
+    assert scan_ts_theater("a.spec.ts", "test('iife', async () => { await expect((() => { expect(spy).toHaveBeenCalled(); })()).toPass(); });\n") == []
+    assert scan_ts_theater("a.spec.ts", "test('mixed', async () => { await expect(async () => { expect(spy).toHaveBeenCalled(); expect(val).toBe(1); }).toPass(); });\n") == []
+    assert _rules(scan_ts_theater("a.spec.ts", "test('mock', async () => { await expect(async () => { expect(spy).toHaveBeenCalledTimes(2); }).toPass(); });\n")) == {RuleId.MOCK_ONLY_THEATER}
+    assert _rules(scan_ts_theater("a.spec.ts", "test('mock msg', async () => { await expect(async () => { expect(spy).toHaveBeenCalled(); }, 'retry').toPass({ timeout: 500 }); });\n")) == {RuleId.MOCK_ONLY_THEATER}
+    assert _rules(scan_ts_theater("a.spec.ts", "test('taut', async () => { await expect(async () => { expect(true).toBe(true); }).toPass(); });\n")) == {RuleId.HOLLOW_ASSERTION}
+    assert _rules(scan_ts_theater("a.spec.ts", "test('concise', async () => { await expect(() => expect(true).toBe(true)).toPass(); });\n")) == {RuleId.HOLLOW_ASSERTION}
+    assert _rules(scan_ts_theater("a.spec.ts", "test('nested', async () => { await expect(async () => { await expect(async () => { expect(spy).toHaveBeenCalled(); }).toPass(); }).toPass(); });\n")) == {RuleId.MOCK_ONLY_THEATER}
+    assert _rules(scan_ts_theater("a.spec.ts", "test('fn expr', async () => { await expect(async function () { expect(spy).toHaveBeenCalled(); }).toPass(); });\n")) == {RuleId.MOCK_ONLY_THEATER}
+

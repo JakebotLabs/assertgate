@@ -379,6 +379,12 @@ def _arg_bounds(toks: list[Tok], open_p: int, close_p: int, m: dict[int, int], i
         elif toks[i].kind == "punc" and toks[i].val == ",": out.append((cur, i)); cur = i = i + 1
         else: i += 1
     return [*out, (cur, close_p)] if cur < close_p else out
+def _to_pass_cb(toks: list[Tok], open_p: int, close_p: int, m: dict[int, int], is_ts: bool) -> tuple[int, int, int, list[str], bool] | None:
+    if not (bounds := _arg_bounds(toks, open_p, close_p, m, is_ts)) or len(bounds) > 2: return None
+    a, b = bounds[0]
+    while a < b and toks[a].val == "(" and a in m and m[a] == b - 1: a, b = a + 1, b - 1
+    if a >= b or (cb := _extract_cb(toks, a, b, m, is_ts)) is None: return None
+    return cb if cb[2] == b else None
 def _parse_test_call(toks: list[Tok], i: int, m: dict[int, int], is_ts: bool) -> tuple[str, str, tuple[int, int], int, tuple[bool, tuple[str, ...]]] | None:
     if (t := toks[i]).kind != "id" or t.val not in _TEST_ROOTS | _SUITE_ROOTS or (i > 0 and toks[i - 1].val in _DECL_PREV): return None
     is_suite, j, mods, allowed = t.val in _SUITE_ROOTS, i + 1, [], (_SUITE_MODS if t.val in _SUITE_ROOTS else (_TEST_MODS | {"describe"}))
@@ -465,7 +471,7 @@ def _recv_at(toks: list[Tok], r: int, s: int, rm: dict[int, int], is_ts: bool, s
         while p >= s and gd > 0: gd += (len(toks[p].val) if toks[p].kind == "op" and toks[p].val in (">", ">>", ">>>") else (-1 if toks[p].kind == "op" and toks[p].val == "<" else 0)); p -= 1
     if p > s and toks[p].kind == "id" and toks[p - 1].kind == "id" and toks[p - 1].val == "new": return [(cl, False, cl)] if (cl := _lookup(sc, toks[p].val, "c")) else []
     return [] if toks[r].kind != "id" or not _is_bare(toks, r) else (([(tc, sc["st"], tc)] if tc else []) if (nm := toks[r].val) == "this" else (([(par, sc["st"], tc)] if sc["o"] and sc["o"]["par"] and (par := _lookup(sc["o"]["s"], sc["o"]["par"], "c")) else []) if nm == "super" else ([(cl, False, cl) for cl in vs.values()] if (vs := _lookup(sc, nm, "v")) is not None else ([(cl, True, cl)] if (cl := _lookup(sc, nm, "c")) else []))))
-def _analyze_body(toks: list[Tok], start: int, end: int, m: dict[int, int], is_ts: bool, st_roots: dict[str, int] | None = None, hollow_spans: list[tuple[int, int]] | None = None) -> tuple[int, int, list[int]]:
+def _analyze_body(toks: list[Tok], start: int, end: int, m: dict[int, int], is_ts: bool, st_roots: dict[str, int] | None = None, hollow_spans: list[tuple[int, int]] | None = None, *, _depth: int = 0) -> tuple[int, int, list[int]]:
     rm, sid = {v: k for k, v in m.items()}, [0]
     def _build(bs: int, be: int, par: dict | None, own: dict | None = None, st: bool = False, ct: bool = False, ar: bool = False, ps: tuple[str, ...] = ()) -> dict:
         sid[0] += 1; sc, i = {"id": sid[0], "bs": bs, "be": be, "p": par, "o": own, "st": st, "ct": ct, "ar": ar, "h": {}, "c": {}, "v": {pn: {} for pn in ps}, "vn": [], "sk": []}, bs
@@ -516,6 +522,10 @@ def _analyze_body(toks: list[Tok], start: int, end: int, m: dict[int, int], is_t
                     if (prop := toks[k + 1].val) in ("not", "resolves", "rejects"): neg ^= (prop == "not"); is_rr |= prop in ("resolves", "rejects"); k += 2; continue
                     if k + 2 < e and toks[k + 2].val == "(" and k + 2 in m and m[k + 2] < e:
                         margs, i, matched = split_args(toks, k + 2, m[k + 2], m, is_ts=is_ts), m[k + 2] + 1, True
+                        if prop == "toPass" and not neg and not is_rr and _depth < 8 and (cb := _to_pass_cb(toks, j, m[j], m, is_ts)) is not None:
+                            mk_i, rl_i, hl_i = _analyze_body(toks, cb[0], cb[1], m, is_ts, st_roots, hollow_spans, _depth=_depth + 1)
+                            if mk_i or rl_i or hl_i:
+                                mock_n += mk_i; real_n += rl_i; hollow.extend(hl_i); break
                         raw_m = prop in _MOCK_MATCHERS or _is_mock_expr(actual)
                         mixed_r = raw_m and prop not in _MOCK_MATCHERS and _is_mock_expr(actual) and _has_real_obj_prop(actual, prop, margs, neg, is_ts, is_rr)
                         is_h = (not raw_m) and _is_hollow_expect(actual, prop, margs, neg)

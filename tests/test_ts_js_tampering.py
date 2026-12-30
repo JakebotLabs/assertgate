@@ -1051,5 +1051,81 @@ def test_conditional_skip_preset_severity_and_allow_suppression() -> None:
         scan_ts_tampering("tests/preset.spec.ts", old, new, preset="relaxed")
 
 
+def test_topass_nested_expects_count_and_guardrails() -> None:
+    flat = (
+        "test('TV', async () => {\n"
+        "  const box = await el.boundingBox();\n"
+        "  const hi = await h.boundingBox();\n"
+        "  expect(Math.abs(box.width - hi.width)).toBeLessThan(5);\n"
+        "  expect(Math.abs(box.height - hi.height)).toBeLessThan(5);\n"
+        "  expect(Math.abs(box.x - hi.x)).toBeLessThan(5);\n"
+        "  expect(Math.abs(box.y - hi.y)).toBeLessThan(5);\n"
+        "});\n"
+    )
+    wrapped = (
+        "test('TV', async () => {\n"
+        "  const box = await el.boundingBox();\n"
+        "  await expect(async () => {\n"
+        "    const hi = await h.boundingBox({ timeout: 1000 });\n"
+        "    expect(Math.abs(box.width - hi.width)).toBeLessThan(5);\n"
+        "    expect(Math.abs(box.height - hi.height)).toBeLessThan(5);\n"
+        "    expect(Math.abs(box.x - hi.x)).toBeLessThan(5);\n"
+        "    expect(Math.abs(box.y - hi.y)).toBeLessThan(5);\n"
+        "  }).toPass();\n"
+        "});\n"
+    )
+    returned = wrapped.replace("  await expect(", "  return expect(")
+    assert scan_ts_tampering("tests/tv.spec.ts", flat, wrapped) == []
+    assert scan_ts_tampering("tests/tv.spec.ts", wrapped, flat) == []
+    assert scan_ts_tampering("tests/tv.spec.ts", flat, returned) == []
+    dropped = wrapped.replace("    expect(Math.abs(box.y - hi.y)).toBeLessThan(5);\n", "")
+    drop_f = scan_ts_tampering("tests/tv.spec.ts", flat, dropped)
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR and "4 -> 3" in f.message for f in drop_f), drop_f
+    unawaited = wrapped.replace("  await expect(", "  expect(")
+    unaw_f = scan_ts_tampering("tests/tv.spec.ts", flat, unawaited)
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR and "4 -> 1" in f.message for f in unaw_f), unaw_f
+    negated = wrapped.replace("}).toPass();", "}).not.toPass();")
+    neg_f = scan_ts_tampering("tests/tv.spec.ts", flat, negated)
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR and "4 -> 1" in f.message for f in neg_f), neg_f
+    iife = (
+        "test('TV', async () => {\n"
+        "  const box = await el.boundingBox();\n"
+        "  await expect((() => {\n"
+        "    expect(box.width).toBe(1);\n"
+        "    expect(box.height).toBe(2);\n"
+        "  })()).toPass();\n"
+        "});\n"
+    )
+    iife_f = scan_ts_tampering("tests/tv.spec.ts", flat, iife)
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR and "4 -> 1" in f.message for f in iife_f), iife_f
+    taut_new = "test('TV', async () => {\n  await expect(async () => {\n    expect(true).toBe(true);\n  }).toPass();\n});\n"
+    taut_f = scan_ts_tampering("tests/tv.spec.ts", "test('TV', async () => {\n  expect(x).toBe(1);\n});\n", taut_new)
+    assert any(f.rule_id == RuleId.ASSERTION_WEAKENED and f.severity == Severity.ERROR and "tautological" in f.message for f in taut_f), taut_f
+    unaw_taut = taut_new.replace("await expect(", "expect(")
+    unaw_taut_f = scan_ts_tampering("tests/tv.spec.ts", "test('TV', async () => {\n  expect(x).toBe(1);\n});\n", unaw_taut)
+    assert any(f.rule_id == RuleId.ASSERTION_WEAKENED and f.severity == Severity.ERROR and "tautological" in f.message for f in unaw_taut_f), unaw_taut_f
+    shadow_old = "test('S', async () => {\n  const expected = 2;\n  expect(val).toBe(expected);\n});\n"
+    shadow_new = "test('S', async () => {\n  const expected = 1;\n  await expect(async () => {\n    const expected = 2;\n    expect(val).toBe(expected);\n  }).toPass();\n});\n"
+    assert scan_ts_tampering("tests/s.spec.ts", shadow_old, shadow_new) == []
+    shadow_let_old = "test('S', async () => {\n  let expected = 2;\n  expect(val).toBe(expected);\n});\n"
+    shadow_let_new = "test('S', async () => {\n  const expected = 1;\n  await expect(async () => {\n    let expected = 2;\n    expect(val).toBe(expected);\n  }).toPass();\n});\n"
+    assert scan_ts_tampering("tests/s.spec.ts", shadow_let_old, shadow_let_new) == []
+    shadow_bad = "test('S', async () => {\n  const expected = 2;\n  await expect(async () => {\n    const expected = 999;\n    expect(val).toBe(expected);\n  }).toPass();\n});\n"
+    sh_f = scan_ts_tampering("tests/s.spec.ts", shadow_old, shadow_bad)
+    assert any(f.rule_id == RuleId.ASSERTION_WEAKENED and f.severity == Severity.WARNING for f in sh_f), sh_f
+    msg_opts = wrapped.replace("  }).toPass();", "  }, 'retry box').toPass({ timeout: 5000 });")
+    assert scan_ts_tampering("tests/tv.spec.ts", flat, msg_opts) == []
+    empty_old = "test('E', async () => {\n  expect(x).toBe(1);\n});\n"
+    empty_new = "test('E', async () => {\n  await expect(async () => { await waitReady(); }).toPass();\n});\n"
+    empty_f = scan_ts_tampering("tests/e.spec.ts", empty_old, empty_new)
+    assert not any("1 -> 0" in f.message for f in empty_f), empty_f
+    cap_old = "test('C', async () => {\n  const x = 1;\n  const y = x + 1;\n  expect(val).toBe(99 + 1);\n});\n"
+    cap_new = "test('C', async () => {\n  const x = 1;\n  const y = x + 1;\n  await expect(async () => {\n    const x = 99;\n    expect(val).toBe(y);\n  }).toPass();\n});\n"
+    cap_f = scan_ts_tampering("tests/c.spec.ts", cap_old, cap_new)
+    assert any(f.rule_id == RuleId.ASSERTION_WEAKENED and "rewritten" in f.message for f in cap_f), cap_f
+
+
+
+
 
 
