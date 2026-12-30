@@ -1087,17 +1087,129 @@ def _is_other_index_mod(key: str, sut_stem: str, index_sut_key: str | None, loca
         return False
     spec_parent = _norm_parent_seg(key)
     return bool(spec_parent) and spec_parent != sut_stem and spec_parent != _norm_parent_seg(index_sut_key)
+def _unwrap_tok_parens(toks: list[Tok], a: int, b: int, m: dict[int, int]) -> tuple[int, int]:
+    while a < b and toks[a].val == "(" and a in m and m[a] == b - 1: a, b = a + 1, b - 1
+    return a, b
+def _is_orig_spread(toks: list[Tok], es: int, ee: int, m: dict[int, int], is_ts: bool, orig: str) -> bool:
+    if es >= ee or toks[es].kind != "op" or toks[es].val != "...": return False
+    q, eq = _unwrap_tok_parens(toks, es + 1, ee, m)
+    if q >= eq or toks[q].kind != "id" or toks[q].val != "await": return False
+    q, eq = _unwrap_tok_parens(toks, q + 1, eq, m)
+    if q >= eq or toks[q].kind != "id" or toks[q].val != orig: return False
+    q += 1
+    if is_ts and q < eq and toks[q].kind == "op" and toks[q].val == "<":
+        if (q2 := skip_generic(toks, q)) == q or q2 >= eq: return False
+        q = q2
+    return q + 1 < eq and toks[q].val == "(" and q in m and m[q] == eq - 1 and m[q] == q + 1
+def _preserving_orig_overrides(toks: list[Tok], a: int, b: int, m: dict[int, int], is_ts: bool) -> set[str] | None:
+    a, b = _unwrap_tok_parens(toks, a, b, m)
+    if a >= b or toks[a].kind != "id" or toks[a].val != "async": return None
+    p = a + 1
+    if p >= b: return None
+    if toks[p].kind == "id": orig, p = toks[p].val, p + 1
+    elif toks[p].val == "(" and p in m and m[p] < b:
+        cp = m[p]
+        if p + 1 >= cp or toks[p + 1].kind != "id": return None
+        orig, q, d = toks[p + 1].val, p + 2, 0
+        if q < cp:
+            if not is_ts or toks[q].kind != "punc" or toks[q].val != ":": return None
+            k = q + 1
+            while k < cp:
+                if toks[k].kind == "punc" and toks[k].val in "([{": d += 1
+                elif toks[k].kind == "punc" and toks[k].val in ")]}": d -= 1
+                elif d == 0 and toks[k].kind == "op" and toks[k].val == "<" and k < (k2 := skip_generic(toks, k)) <= cp: k = k2; continue
+                elif d == 0 and toks[k].val in (",", "="): return None
+                k += 1
+        p = cp + 1
+    else: return None
+    if orig in ("eval", "arguments"): return None
+    if is_ts and p < b and toks[p].kind == "punc" and toks[p].val == ":":
+        p, d = p + 1, 0
+        while p < b and not (d == 0 and toks[p].kind == "op" and toks[p].val == "=>"):
+            if toks[p].kind == "punc" and toks[p].val in "([{": d += 1
+            elif toks[p].kind == "punc" and toks[p].val in ")]}": d -= 1
+            elif d == 0 and toks[p].kind == "op" and toks[p].val == "<" and p < (p2 := skip_generic(toks, p)) <= b: p = p2; continue
+            elif d == 0 and toks[p].val in (";", "="): return None
+            p += 1
+    if p >= b or toks[p].kind != "op" or toks[p].val != "=>": return None
+    p, b = _unwrap_tok_parens(toks, p + 1, b, m)
+    if p >= b or toks[p].val != "{" or p not in m or m[p] != b - 1: return None
+    overridden: set[str] = set(); orig_spreads = 0
+    for es, ee in _arg_bounds(toks, p, m[p], m, is_ts):
+        if es >= ee: continue
+        if toks[es].kind == "op" and toks[es].val == "...":
+            if not _is_orig_spread(toks, es, ee, m, is_ts, orig): return None
+            orig_spreads += 1
+            if orig_spreads > 1: return None
+            continue
+        if toks[es].kind == "id" and toks[es].val in ("get", "set", "async") and es + 1 < ee and toks[es + 1].val not in (":", "(", "<"):
+            ks = es + 1 + (toks[es + 1].val == "*" and es + 2 < ee)
+        elif toks[es].val == "*" and es + 1 < ee: ks = es + 1
+        else: ks = es
+        if ks >= ee: return None
+        if toks[ks].kind == "id": key_name = toks[ks].val
+        elif toks[ks].kind == "str" and toks[ks].val[0] in ("'", '"'): key_name = unquote_str(toks[ks])
+        else: return None
+        if not key_name or key_name == "__proto__": return None
+        nxt = ks + 1
+        if nxt == ee:
+            if ks != es or toks[ks].kind != "id" or key_name == orig: return None
+        elif toks[nxt].val not in (":", "(", "<"): return None
+        elif any(toks[k].kind == "id" and toks[k].val == orig and toks[k - 1].val not in (".", "?.") for k in range(nxt, ee)): return None
+        overridden.add(key_name)
+    return overridden if orig_spreads == 1 else None
+def _collect_preserved_local_mocks(toks: list[Tok], m: dict[int, int], is_ts: bool, base_dir: str) -> set[str]:
+    imported: dict[str, set[str]] = {}; factories: dict[str, list[tuple[int, int] | None]] = {}; disq: set[str] = set(); i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t.kind == "id" and t.val == "import" and _is_bare(toks, i):
+            j = i + 1
+            if j < len(toks) and toks[j].val == "(" and j in m:
+                args, nxt = split_args(toks, j, m[j], m), m[j] + 1
+                if args and len(args[0]) == 1 and (spec := unquote_str(args[0][0])) and spec.startswith(_LOCAL_PREF) and (key := _mod_key(spec, base_dir)): disq.add(key)
+            elif j < len(toks) and ((toks[j].kind == "id" and toks[j].val == "type" and j + 1 < len(toks) and toks[j + 1].val not in ("from", ",")) or toks[j].kind == "str"):
+                _, nxt = _spec_from_import(toks, i, m)
+            elif j < len(toks) and toks[j].val == "{" and j in m and (k := m[j] + 1) + 1 < len(toks) and toks[k].kind == "id" and toks[k].val == "from" and toks[k + 1].kind == "str":
+                spec, nxt = unquote_str(toks[k + 1]), k + 2
+                if spec and spec.startswith(_LOCAL_PREF) and (key := _mod_key(spec, base_dir)):
+                    for it in split_args(toks, j, m[j], m):
+                        if not it: continue
+                        if it[0].kind == "id" and it[0].val == "type" and ((len(it) == 2 and it[1].kind == "id" and it[1].val != "as") or (len(it) == 4 and it[1].kind == "id" and it[2].kind == "id" and it[2].val == "as" and it[3].kind == "id")): continue
+                        if len(it) == 1 and it[0].kind == "id": imported.setdefault(key, set()).add(it[0].val)
+                        elif len(it) == 3 and it[0].kind == "id" and it[1].kind == "id" and it[1].val == "as" and it[2].kind == "id": imported.setdefault(key, set()).add(it[0].val)
+                        else: disq.add(key)
+            else:
+                spec, nxt = _spec_from_import(toks, i, m)
+                if spec and spec.startswith(_LOCAL_PREF) and (key := _mod_key(spec, base_dir)): disq.add(key)
+            i = nxt
+        elif t.kind == "id" and t.val == "require" and _is_bare(toks, i) and i + 1 < len(toks) and toks[i + 1].val == "(" and i + 1 in m:
+            args, nxt = split_args(toks, i + 1, m[i + 1], m, is_ts=is_ts), m[i + 1] + 1
+            if args and len(args[0]) == 1 and (spec := unquote_str(args[0][0])) and spec.startswith(_LOCAL_PREF) and (key := _mod_key(spec, base_dir)): disq.add(key)
+            i = nxt
+        elif t.kind == "id" and t.val in _MOCK_ROOTS and _is_bare(toks, i) and i + 3 < len(toks) and toks[i + 1].val == "." and toks[i + 2].val in _MOCK_METHODS and toks[i + 3].val == "(" and i + 3 in m:
+            bounds, nxt = _arg_bounds(toks, i + 3, m[i + 3], m, is_ts), m[i + 3] + 1
+            a0 = toks[bounds[0][0] : bounds[0][1]] if bounds else []
+            if (spec := unquote_str(a0[0]) if len(a0) == 1 else (unquote_str(a0[2]) if len(a0) == 4 and a0[0].val == "import" and a0[1].val == "(" and a0[3].val == ")" else None)) and spec.startswith(_LOCAL_PREF) and (key := _mod_key(spec, base_dir)):
+                factories.setdefault(key, []).append(bounds[1] if len(bounds) == 2 else None)
+            i = nxt
+        else: i += 1
+    out: set[str] = set()
+    for key, f_list in factories.items():
+        if key in disq or not (names := imported.get(key)) or not f_list: continue
+        if all(fb is not None and (ov := _preserving_orig_overrides(toks, fb[0], fb[1], m, is_ts)) is not None and not (ov & names) for fb in f_list): out.add(key)
+    return out
 def _scan_ts_theater_with_sites(path: str, source: str, *, _parsed: tuple[list[Tok], list[Comment], dict[int, int]] | None = None) -> tuple[list[Finding], dict[int, tuple[int, int]]]:
     """Scan TS/JS tests and return findings alongside per-finding hollow assertion line spans."""
     if _parsed is None: toks, comments = tokenize_ts(source); m = match_delims(toks)
     else: toks, comments, m = _parsed
-    is_ts, sut_stem, index_sut_key = is_ts_path(path), norm_mod_stem(path), _index_sut_key(path)
-    findings, reasoned, only_reasoned = scan_ts_allows(path, comments); local_imports, mocked, _, _ = _collect_imports_and_mocks(toks, m, is_ts, posixpath.dirname(path.replace("\\", "/")))
+    is_ts, sut_stem, index_sut_key, base_dir = is_ts_path(path), norm_mod_stem(path), _index_sut_key(path), posixpath.dirname(path.replace("\\", "/"))
+    findings, reasoned, only_reasoned = scan_ts_allows(path, comments); local_imports, mocked, _, _ = _collect_imports_and_mocks(toks, m, is_ts, base_dir)
     site_spans: dict[int, tuple[int, int]] = {}
     mocked_local, emitted_sut = {key for _, spec, key, _ in mocked if spec.startswith(_LOCAL_PREF) and key}, set()
     for ln, spec, key, stem in mocked:
         if spec.startswith(_LOCAL_PREF) and len(sut_stem) >= 3 and stem == sut_stem and not _is_other_index_mod(key, sut_stem, index_sut_key, local_imports, mocked_local): emitted_sut.add(key); (None if _is_allowed(ln, reasoned, only_reasoned) else findings.append(Finding(RuleId.SUT_MOCKING, Severity.ERROR, path, ln, f"mocks test target '{spec}'", "<module>")))
-    if local_imports and local_imports <= mocked_local and local_imports != emitted_sut and not _is_allowed((last_ln := max(ln for ln, spec, key, _ in mocked if spec.startswith(_LOCAL_PREF) and key in local_imports)), reasoned, only_reasoned): findings.append(Finding(RuleId.SUT_MOCKING, Severity.ERROR, path, last_ln, f"all local imports mocked ({len(local_imports)}/{len(local_imports)})", "<module>"))
+    mocked_all = mocked_local - (_collect_preserved_local_mocks(toks, m, is_ts, base_dir) if local_imports and local_imports <= mocked_local and local_imports != emitted_sut else set())
+    if local_imports and local_imports <= mocked_all and local_imports != emitted_sut and not _is_allowed((last_ln := max(ln for ln, spec, key, _ in mocked if spec.startswith(_LOCAL_PREF) and key in local_imports)), reasoned, only_reasoned): findings.append(Finding(RuleId.SUT_MOCKING, Severity.ERROR, path, last_ln, f"all local imports mocked ({len(local_imports)}/{len(local_imports)})", "<module>"))
     blk_h = _assert_globals_mutated(toks, m, is_ts); fmut = set() if blk_h else _file_mutated_names(toks, m, is_ts); top_h = _collect_outer_helpers(toks, 0, len(toks), m, is_ts, None, fmut, blk_h); st_roots = _supertest_roots(toks, m, is_ts, mocked)
     def _walk(s: int, e: int, prefix: tuple[str, ...], allowed: bool, outer_h: _H_TYPE) -> None:
         idx = s

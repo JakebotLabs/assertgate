@@ -574,4 +574,80 @@ def test_index_test_distinct_parent_mock_is_not_sut() -> None:
         assert _rules(scan_ts_theater(path, src)) == {RuleId.SUT_MOCKING}, (path, src)
 
 
+def test_partial_import_original_preserving_named_imports() -> None:
+    clean_cases = [
+        (
+            "src/features/Conversation/WorkingSidebar/__tests__/harness.tsx",
+            "import type { ReactNode } from 'react';\n"
+            "import { useDeviceStore } from '@/store/device';\n"
+            "import type { ComposerTarget } from '../../types';\n"
+            "vi.mock('@/store/device', async (importOriginal) => ({\n"
+            "  ...(await importOriginal<object>()),\n"
+            "  useFetchGitBranch: () => ({ data: undefined }),\n"
+            "}));\n",
+        ),
+        (
+            "tests/order.test.ts",
+            "import { createOrder as makeOrder, type Order } from './db';\n"
+            "vi.mock('./db.ts', async (orig: () => Promise<Record<string, unknown>>): Promise<object> => ({\n"
+            "  ...await orig(),\n"
+            "  makeOrder: () => null,\n"
+            "}));\n",
+        ),
+        (
+            "tests/order.test.ts",
+            "import { db } from './db';\n"
+            "import { mail } from './mail';\n"
+            "vi.mock('./db', async orig => ({ ...(await orig()) }));\n"
+            "vi.mock('./mail');\n",
+        ),
+        (
+            "tests/order.test.ts",
+            "import { type, helper } from './db';\n"
+            "vi.mock('./db', async (orig) => ({ ...(await orig()), other: () => 1 }));\n",
+        ),
+        (
+            "tests/order.test.ts",
+            "import { db } from './db';\n"
+            "vi.mock(import('./db'), async (orig) => ({ ...(await orig()), 'other': 1, }));\n",
+        ),
+    ]
+    bad_cases = [
+        # Overrides the exact named import (plain, quoted, method, getter, async, shorthand).
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), db: () => null }));\n"),
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), 'db': () => null }));\n"),
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), db() { return null; } }));\n"),
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), get db() { return null; } }));\n"),
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), async db() { return null; } }));\n"),
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), db }));\n"),
+        # Overrides original exported name even when aliased.
+        ("tests/order.test.ts", "import { createOrder as makeOrder } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), createOrder: () => null }));\n"),
+        # Computed key, extra spread, __proto__, missing spread, duplicate spread, orig passed/reused.
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), ['db']: () => null }));\n"),
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), ...overrides }));\n"),
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), __proto__: fake }));\n"),
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ other: 1 }));\n"),
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), ...(await orig()) }));\n"),
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), other: () => orig() }));\n"),
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig(true)), other: 1 }));\n"),
+        # Non-named imports (default, namespace, require, dynamic import) and default param/multi-param.
+        ("tests/order.test.ts", "import db from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), other: 1 }));\n"),
+        ("tests/order.test.ts", "import * as db from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), other: 1 }));\n"),
+        ("tests/order.test.ts", "const { db } = require('./db');\nvi.mock('./db', async (orig) => ({ ...(await orig()), other: 1 }));\n"),
+        ("tests/order.test.ts", "import { db } from './db';\nconst lazy = import('./db');\nvi.mock('./db', async (orig) => ({ ...(await orig()), other: 1 }));\n"),
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig = fake) => ({ ...(await orig()), other: 1 }));\n"),
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig: () => Promise<Record<string, unknown>> = fake) => ({ ...(await orig()), other: 1 }));\n"),
+        # Second full mock call disqualifies partial mock; SUT target check still fires.
+        ("tests/order.test.ts", "import { db } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), other: 1 }));\nvi.mock('./db');\n"),
+        ("tests/order.test.ts", "import { createOrder } from './order';\nvi.mock('./order', async (orig) => ({ ...(await orig()), other: 1 }));\n"),
+        # Default export imported via { default as x } fails closed when default is overridden.
+        ("tests/order.test.ts", "import { default as makeDb } from './db';\nvi.mock('./db', async (orig) => ({ ...(await orig()), default: () => null }));\n"),
+    ]
+    for path, src in clean_cases:
+        assert scan_ts_theater(path, src) == [], (path, src)
+    for path, src in bad_cases:
+        assert _rules(scan_ts_theater(path, src)) == {RuleId.SUT_MOCKING}, (path, src)
+
+
+
 
