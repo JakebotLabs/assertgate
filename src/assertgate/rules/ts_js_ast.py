@@ -681,7 +681,22 @@ def _mut_roots_unsafe(toks: list[Tok], m: dict[int, int], is_ts: bool) -> set[st
                 if prev == "delete" or (j < n and toks[j].val in (_ASSIGN_OPS | {"++", "--"})): bad.add(t.val)
             k = i - 1
             while k >= 0 and toks[k].val == "(": k -= 1
-            if k >= 2 and toks[k - 1].val == "." and toks[k].val in ("assign", "spyOn", "stub", "replace"): bad.add(t.val)
+            if k >= 2 and toks[k - 1].val == "." and toks[k].val in ("assign", "spyOn", "stub", "replace"):
+                safe_assign_create = (
+                    t.val == "Object"
+                    and toks[k].val == "assign"
+                    and k == i - 2
+                    and i + 3 < n
+                    and toks[i + 1].val == "."
+                    and toks[i + 2].kind == "id"
+                    and toks[i + 2].val == "create"
+                    and toks[i + 3].val == "("
+                    and i + 3 in m
+                    and m[i + 3] + 1 < n
+                    and toks[m[i + 3] + 1].val in (",", ")")
+                )
+                if not safe_assign_create:
+                    bad.add(t.val)
         i += 1
     return bad
 def _is_fresh_expr(toks: list[Tok], a: int, b: int, m: dict[int, int], is_ts: bool, bad_roots: set[str], fresh_names: dict[str, bool] | None = None) -> bool:
