@@ -628,6 +628,98 @@ def _const_entries(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: 
     return out
 _SKIP_BAD_D0 = frozenset({"...", ",", "=", "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=", ">>>=", "&=", "|=", "^=", "&&=", "||=", "??=", "?", ":", "??"})
 _SKIP_EQ_OPS = frozenset({"===", "==", "!==", "!="})
+_PW_PROBE_GLOBALS = frozenset({"window", "document", "navigator", "globalThis", "self"})
+_PW_PROBE_BANNED_KEYS = frozenset({"toString", "valueOf", "constructor", "hasOwnProperty", "__proto__", "prototype", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "window", "self", "globalThis", "document", "navigator"})
+_PW_PROBE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PW_BAD_CALL_PROPS = frozenset({"defineProperty", "defineProperties", "setPrototypeOf", "stub", "spyOn"})
+_PW_BAD_TEST_PROPS = frozenset({"extend", "use"})
+_PW_BAD_STR_PROPS = _PW_BAD_CALL_PROPS | _PW_BAD_TEST_PROPS | frozenset({"evaluate", "replace"})
+def _is_pw_feature_probe(u: list[Tok], pw_safe_recvs: frozenset[str]) -> bool:
+    if not pw_safe_recvs or len(u) < 12 or u[0].kind != "id" or u[0].val != "await" or u[1].kind != "id" or u[1].val not in pw_safe_recvs: return False
+    if u[2].kind != "punc" or u[2].val != "." or u[3].kind != "id" or u[3].val != "evaluate" or u[4].kind != "punc" or u[4].val != "(" or u[-1].kind != "punc" or u[-1].val != ")": return False
+    d = 0
+    for idx in range(4, len(u)):
+        if u[idx].kind == "punc" and u[idx].val in "([{": d += 1
+        elif u[idx].kind == "punc" and u[idx].val in ")]}":
+            d -= 1
+            if (d == 0 and idx != len(u) - 1) or d < 0: return False
+    if d != 0: return False
+    arg = _unwrap(u[5:-1])
+    if len(arg) < 6 or arg[0].kind != "punc" or arg[0].val != "(" or arg[1].kind != "punc" or arg[1].val != ")" or arg[2].kind != "op" or arg[2].val != "=>": return False
+    body = _unwrap(arg[3:])
+    if len(body) != 3 or body[0].kind != "str" or not body[0].val or body[0].val[0] not in ("'", '"') or "\\" in body[0].val: return False
+    key = unquote_str(body[0])
+    return key is not None and key not in _PW_PROBE_BANNED_KEYS and bool(_PW_PROBE_KEY_RE.match(key)) and body[1].kind == "id" and body[1].val == "in" and body[2].kind == "id" and body[2].val in _PW_PROBE_GLOBALS
+def _pw_probe_file_safe(toks: list[Tok], m: dict[int, int], recv: str) -> bool:
+    n = len(toks)
+    for idx, t in enumerate(toks):
+        if t.kind == "id" and _is_bare(toks, idx):
+            if t.val in ("eval", "Function", "with"): return False
+            if t.val == "Reflect" and idx + 1 < n and toks[idx + 1].val in (".", "?."): return False
+            if t.val == "test" and idx + 2 < n and toks[idx + 1].val in (".", "?.") and toks[idx + 2].kind == "id" and toks[idx + 2].val in _PW_BAD_TEST_PROPS: return False
+            if t.val == recv and idx + 1 < n and toks[idx + 1].val == "[" and idx + 1 in m:
+                cl = m[idx + 1]
+                if (cl + 1 < n and toks[cl + 1].val in _INC_ASSIGN_OPS) or (idx > 0 and toks[idx - 1].kind == "id" and toks[idx - 1].val == "delete"): return False
+        if t.kind == "id" and t.val == "assign" and idx >= 2 and toks[idx - 1].val in (".", "?.") and toks[idx - 2].val == "Object" and idx + 2 < n and toks[idx + 1].val == "(" and toks[idx + 2].kind == "id" and toks[idx + 2].val == recv: return False
+        if t.kind == "id" and ((t.val in _PW_BAD_CALL_PROPS and idx > 0 and toks[idx - 1].val in (".", "?.")) or (t.val == "replace" and idx >= 2 and toks[idx - 2].kind == "id" and toks[idx - 2].val == "sinon" and toks[idx - 1].val in (".", "?."))): return False
+        if t.kind == "str" and idx > 0 and toks[idx - 1].val == "[" and unquote_str(t) in _PW_BAD_STR_PROPS:
+            if unquote_str(t) != "evaluate": return False
+            if (idx + 2 < n and toks[idx + 1].val == "]" and toks[idx + 2].val in _INC_ASSIGN_OPS) or (idx >= 3 and toks[idx - 3].kind == "id" and toks[idx - 3].val == "delete"): return False
+        if t.kind == "id" and t.val == "evaluate" and idx > 0 and toks[idx - 1].val in (".", "?."):
+            if (idx + 1 < n and toks[idx + 1].val in _INC_ASSIGN_OPS) or (idx >= 3 and toks[idx - 2].kind == "id" and toks[idx - 3].kind == "id" and toks[idx - 3].val == "delete"): return False
+    return True
+def _pw_safe_recvs(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool, cb_params: tuple[str, ...], mutated: set[str], cb_is_async: bool) -> frozenset[str]:
+    if not cb_is_async or not cb_params or bs < 3 or toks[bs - 1].val != "{": return frozenset()
+    k = bs - 2
+    while k >= 0 and not (toks[k].kind == "op" and toks[k].val == "=>"): k -= 1
+    if k < 1: return frozenset()
+    p_end, d = k - 1, 0
+    while p_end >= 0:
+        t_pe = toks[p_end]; v = t_pe.val
+        if d == 0 and t_pe.kind == "punc" and v == ")": break
+        if t_pe.kind == "punc" and v in ")]}>": d += 1
+        elif t_pe.kind == "punc" and v in "([{<": d -= 1
+        p_end -= 1
+    if p_end < 1 or toks[p_end].val != ")": return frozenset()
+    p_open, d = p_end, 0
+    while p_open >= 0:
+        if toks[p_open].kind == "punc" and toks[p_open].val == ")": d += 1
+        elif toks[p_open].kind == "punc" and toks[p_open].val == "(":
+            d -= 1
+            if d == 0: break
+        p_open -= 1
+    if p_open < 0 or toks[p_open].val != "(": return frozenset()
+    pat_end, d = p_open + 1, 0
+    while pat_end < p_end:
+        if toks[pat_end].kind == "punc" and toks[pat_end].val in "([{": d += 1
+        elif toks[pat_end].kind == "punc" and toks[pat_end].val in ")]}": d -= 1
+        elif d == 0 and toks[pat_end].val == ":": break
+        pat_end += 1
+    pat = toks[p_open + 1 : pat_end]
+    pat_depths: list[int] = []; d = 0
+    for tp in pat:
+        pat_depths.append(d)
+        if tp.kind == "punc" and tp.val in "([{": d += 1
+        elif tp.kind == "punc" and tp.val in ")]}": d -= 1
+    decls = _cb_decl_names(toks, bs, be, m, is_ts)
+    inner_binds: set[str] = set()
+    for i in range(bs, be):
+        if toks[i].kind == "punc" and toks[i].val == "(" and i in m and m[i] < be:
+            ci = m[i] + 1
+            if (ci < be and toks[ci].kind == "op" and toks[ci].val == "=>") or (i > bs and toks[i - 1].kind == "id" and (toks[i - 1].val == "function" or (i >= bs + 2 and toks[i - 2].kind == "id" and toks[i - 2].val == "function"))):
+                inner_binds.update(t.val for t in toks[i + 1 : m[i]] if t.kind == "id")
+        elif toks[i].kind == "id" and i + 1 < be and toks[i + 1].kind == "op" and toks[i + 1].val == "=>":
+            inner_binds.add(toks[i].val)
+    safe: set[str] = set()
+    for nm in cb_params:
+        if nm in mutated or nm in decls or nm in inner_binds or not _pw_probe_file_safe(toks, m, nm): continue
+        hits = [j for j, t in enumerate(pat) if t.kind == "id" and t.val == nm]
+        if len(hits) != 1: continue
+        j = hits[0]
+        if pat_depths[j] != 1 or pat[0].val != "{": continue
+        if (j > 0 and pat[j - 1].val in (":", "...")) or (j + 1 < len(pat) and pat[j + 1].val in ("=", ":")): continue
+        safe.add(nm)
+    return frozenset(safe)
 def _split_d0(toks: list[Tok], ops: frozenset[str]) -> list[tuple[str, list[Tok]]]:
     parts: list[tuple[str, list[Tok]]] = []
     cur: list[Tok] = []
@@ -647,27 +739,35 @@ def _is_wrapped_lit_obj(u: list[Tok]) -> bool:
             d -= 1
             if d == 0: return idx == len(u) - 1 and t.val == end_ch
     return False
-def _eval_skip_cond(expr: list[Tok]) -> str:
+def _eval_skip_cond(expr: list[Tok], pw_safe_recvs: frozenset[str] = frozenset()) -> str:
     u = _unwrap(expr)
     if not u: return "bad"
-    d = 0
+    if _is_pw_feature_probe(u, pw_safe_recvs): return "cond"
+    d, has_arrow = 0, False
     for idx, t in enumerate(u):
         if t.kind == "punc" and t.val in "([{": d += 1
         elif t.kind == "punc" and t.val in ")]}":
             d -= 1
             if d < 0: return "bad"
-        elif (t.kind == "op" and t.val == "=>") or (t.kind == "id" and t.val == "function" and _is_bare(u, idx)): return "bad"
+        elif t.kind == "id" and t.val == "function" and _is_bare(u, idx): return "bad"
+        elif t.kind == "op" and t.val == "=>":
+            if not pw_safe_recvs: return "bad"
+            has_arrow = True
         elif d == 0 and t.kind in ("op", "punc") and t.val in _SKIP_BAD_D0: return "bad"
     if d != 0: return "bad"
     if not (or_parts := _split_d0(u, frozenset({"||"}))): return "bad"
     if len(or_parts) > 1:
-        vals = [_eval_skip_cond(p) for _, p in or_parts]
+        vals = [_eval_skip_cond(p, pw_safe_recvs) for _, p in or_parts]
         if "bad" in vals: return "bad"
         return "true" if "true" in vals else ("false" if all(v == "false" for v in vals) else "cond")
     if len(and_parts := _split_d0(u, frozenset({"&&"}))) > 1:
-        vals = [_eval_skip_cond(p) for _, p in and_parts]
+        vals = [_eval_skip_cond(p, pw_safe_recvs) for _, p in and_parts]
         if "bad" in vals: return "bad"
         return "false" if "false" in vals else ("true" if all(v == "true" for v in vals) else "cond")
+    if u[0].kind == "op" and u[0].val == "!" and len(u) >= 2:
+        inner = _eval_skip_cond(u[1:], pw_safe_recvs)
+        return "false" if inner == "true" else ("true" if inner == "false" else inner)
+    if has_arrow: return "bad"
     if len(eq_parts := _split_d0(u, _SKIP_EQ_OPS)) == 2:
         lhs, (op, rhs) = eq_parts[0][1], eq_parts[1]
         if not lhs or not rhs: return "bad"
@@ -677,9 +777,6 @@ def _eval_skip_cond(expr: list[Tok]) -> str:
             return ("false" if eq_res else "true") if neg else ("true" if eq_res else "false")
         if not neg and _is_hollow_eq(lhs, rhs): return "true"
         return "cond"
-    if u[0].kind == "op" and u[0].val == "!" and len(u) >= 2:
-        inner = _eval_skip_cond(u[1:])
-        return "false" if inner == "true" else ("true" if inner == "false" else inner)
     if len(u) >= 3 and u[0].kind == "id" and u[0].val == "Boolean" and u[1].kind == "punc" and u[1].val == "(" and u[-1].kind == "punc" and u[-1].val == ")":
         inner_toks = _unwrap(u[1:])
         if inner_toks is not u[1:]: return "false" if not inner_toks else _eval_skip_cond(inner_toks)
@@ -689,10 +786,10 @@ def _eval_skip_cond(expr: list[Tok]) -> str:
 def _is_nonempty_str_arg(expr: list[Tok]) -> bool:
     u = _unwrap(expr)
     return len(u) == 1 and (s := unquote_str(u[0])) is not None and bool(s.strip())
-def _rt_skip_counts(recv: str, meth: str, args: list[list[Tok]], eff_fn, guard: str | None = None) -> tuple[int, int]:
+def _rt_skip_counts(recv: str, meth: str, args: list[list[Tok]], eff_fn, guard: str | None = None, pw_safe_recvs: frozenset[str] = frozenset()) -> tuple[int, int]:
     if not args: return 1, 1
     if recv == "test" and meth in ("skip", "fixme") and len(args) == 2 and _is_nonempty_str_arg(args[1]):
-        ev = _eval_skip_cond(eff_fn(args[0]))
+        ev = _eval_skip_cond(eff_fn(args[0]), pw_safe_recvs)
         return (0, 0) if ev == "false" else ((1, 0) if ev == "cond" else (1, 1))
     if recv in _NODE_RT_SKIP and meth == "skip" and len(args) == 1 and _is_nonempty_str_arg(args[0]) and guard in ("cond", "false"):
         return (0, 0) if guard == "false" else (1, 0)
@@ -853,19 +950,25 @@ def _cb_decl_names(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: 
                 names.update(nm for nm, _ in _pattern_ids(toks, i + 2, m[i + 1], m, is_ts))
         i += 1
     return names
-def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool, extra_env: dict[str, list[Tok]] | None = None, only_set: set[int] | None = None, call_env: dict[str, list[Tok]] | None = None, st_roots: dict[str, int] | None = None, skip_env: _SkipEnv | None = None, cb_params: tuple[str, ...] = (), *, _depth: int = 0):
+def _body_metrics(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool, extra_env: dict[str, list[Tok]] | None = None, only_set: set[int] | None = None, call_env: dict[str, list[Tok]] | None = None, st_roots: dict[str, int] | None = None, skip_env: _SkipEnv | None = None, cb_params: tuple[str, ...] = (), *, _depth: int = 0, cb_is_async: bool = False):
     asserts = raises = skips = uncond_skips = taut = 0; strong: Counter[_Sig] = Counter(); slines: dict[_Sig, int] = {}; weak: Counter[str] = Counter(); equiv_res: Counter[_Sig] = Counter(); res_alt_of: dict[_Sig, _Sig] = {}; obj_meta: dict[_Sig, list[_ObjMeta]] = {}; non_obj: Counter[_Sig] = Counter(); mc_meta: dict[_Sig, list[tuple[str, int, int, _ObjMap]]] = {}; nth_meta: dict[tuple[str, int], list[tuple[_ObjMap | None, ...]]] = {}; dead, i, rm = _dead_spans(toks, bs, be, m, is_ts), bs, ({v: k for k, v in m.items()} if st_roots else {})
     add_s = lambda sig, ln: (strong.__setitem__(sig, strong[sig] + 1), slines.setdefault(sig, ln))
     mutated = _collect_mutated_ids(toks, bs, be, m, is_ts); c_env = {k: v for k, v in (call_env or {}).items() if k not in mutated}; local_env: dict[str, list[Tok]] = dict(extra_env or {}); c_map = {di: (nm, rhs) for di, nm, rhs in _const_entries(toks, bs, be, m, is_ts, dead, mutated)}
     _eff = lambda expr: _sim_subst(_subst_toks(expr, local_env), c_env); deliv_expects = set() if only_set is not None else _delivered_expects(toks, bs, be, m, is_ts, dead)
     rt_guards = {} if only_set is not None else _rt_skip_guard_map(toks, bs, be, m, is_ts, dead, skip_env, cb_params)
+    pw_recvs_box: list[frozenset[str] | None] = [None]
     while i < be:
         if hit := next((e for s, e in dead if s <= i < e), None): i = hit; continue
         t = toks[i]
         if i in c_map: nm, rhs = c_map[i]; local_env[nm] = rhs
         if t.kind == "id" and t.val in _RT_SKIP and _is_bare(toks, i) and i + 3 < be and toks[i + 1].val == "." and toks[i + 2].val in ("skip", "fixme", "todo") and toks[i + 3].val == "(" and i + 3 in m and m[i + 3] < be:
             args = split_args(toks, i + 3, m[i + 3], m, is_ts=is_ts)
-            if only_set is None and not any(_extract_cb(toks, ai, bi, m, is_ts) for ai, bi in _arg_bounds(toks, i + 3, m[i + 3], m, is_ts)): sk_a, usk_a = _rt_skip_counts(t.val, toks[i + 2].val, args, _eff, rt_guards.get(i)); skips += sk_a; uncond_skips += usk_a
+            if only_set is None and not any(_extract_cb(toks, ai, bi, m, is_ts) for ai, bi in _arg_bounds(toks, i + 3, m[i + 3], m, is_ts)):
+                pw_recvs = frozenset()
+                if cb_is_async and cb_params and t.val == "test" and toks[i + 2].val in ("skip", "fixme") and len(args) == 2 and _is_nonempty_str_arg(args[1]) and any(x.kind == "id" and x.val == "evaluate" for x in args[0]):
+                    if pw_recvs_box[0] is None: pw_recvs_box[0] = _pw_safe_recvs(toks, bs, be, m, is_ts, cb_params, mutated, cb_is_async)
+                    pw_recvs = pw_recvs_box[0]
+                sk_a, usk_a = _rt_skip_counts(t.val, toks[i + 2].val, args, _eff, rt_guards.get(i), pw_recvs); skips += sk_a; uncond_skips += usk_a
             i = m[i + 3] + 1; continue
         if t.kind == "id" and t.val == "expect" and _is_bare(toks, i) and (j := skip_generic(toks, j0) if is_ts and (j0 := i + (3 if i + 2 < be and toks[i + 1].val == "." and toks[i + 2].val in ("soft", "poll") else 1)) < be and toks[j0].val == "<" else i + (3 if i + 2 < be and toks[i + 1].val == "." and toks[i + 2].val in ("soft", "poll") else 1)) < be and toks[j].val == "(" and j in m and m[j] < be:
             exp_idx, p0 = i, i
@@ -1302,7 +1405,7 @@ def _scan_ts_tampering_moves(
                     used_for.add((nq, eidx)); return nq, {fvar: el_toks}
         return None
     for oq, ((obs, obe), osk_t, _, osig, ohln, opref, _, _, _, _, ousk_t, _, ocsig) in old_t.items():
-        oa, ora, os_, _, ow, osk, ot, _, o_alt, o_obj, o_non_obj, o_mc, o_nth, obusk = _h_add(otoks, om, obs, obe, old_th, oq, _body_metrics(otoks, obs, obe, om, is_ts, st_roots=old_st, skip_env=old_th[oq][3], cb_params=old_th[oq][2][1]), st_roots=old_st); ousk = obusk + ousk_t; osk += osk_t
+        oa, ora, os_, _, ow, osk, ot, _, o_alt, o_obj, o_non_obj, o_mc, o_nth, obusk = _h_add(otoks, om, obs, obe, old_th, oq, _body_metrics(otoks, obs, obe, om, is_ts, st_roots=old_st, skip_env=old_th[oq][3], cb_params=old_th[oq][2][1], cb_is_async=old_th[oq][2][0]), st_roots=old_st); ousk = obusk + ousk_t; osk += osk_t
         extra_env: dict[str, list[Tok]] | None = None
         if (nq := oq if oq in new_t else (b.pop(0) if (b := unmatched.get(osig)) else None)) is None:
             if (fh := _match_for_of(oq, opref)) is not None: nq, extra_env = fh
@@ -1313,7 +1416,7 @@ def _scan_ts_tampering_moves(
                 continue
         matched.add(nq); (nbs, nbe), nsk_t, nok, _, nhln, _, _, _, _, _, nusk_t, _, _ = new_t[nq]; (renames.__setitem__(oq, nq) if nq != oq else None)
         if nok: continue
-        na, nra, ns, nsl, nw, nsk, nt, n_eq, _, n_obj, _, _, n_nth, nbusk = _h_add(ntoks, nm, nbs, nbe, new_th, nq, _body_metrics(ntoks, nbs, nbe, nm, is_ts, extra_env, st_roots=new_st, skip_env=new_th[nq][3], cb_params=new_th[nq][2][1]), extra_env, st_roots=new_st); nusk = nbusk + nusk_t; nsk += nsk_t
+        na, nra, ns, nsl, nw, nsk, nt, n_eq, _, n_obj, _, _, n_nth, nbusk = _h_add(ntoks, nm, nbs, nbe, new_th, nq, _body_metrics(ntoks, nbs, nbe, nm, is_ts, extra_env, st_roots=new_st, skip_env=new_th[nq][3], cb_params=new_th[nq][2][1], cb_is_async=new_th[nq][2][0]), extra_env, st_roots=new_st); nusk = nbusk + nusk_t; nsk += nsk_t
         if na < oa:
             if sf_cache[0] is None:
                 sf_cache[0] = (_collect_str_fns(otoks, om, is_ts), _collect_str_fns(ntoks, nm, is_ts))
@@ -1361,7 +1464,7 @@ def _scan_ts_tampering_moves(
         if added_taut and not weak_hit: out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nhln, "tautological assertion added", nq))
     for nq, ((nbs, nbe), ninh, nok, nsig, nhln, npref, n_isk, n_ic, n_iu, n_own, nusk_t, n_own_u, ncsig) in new_t.items():
         if nq in matched or nok: continue
-        bm = _h_add(ntoks, nm, nbs, nbe, new_th, nq, _body_metrics(ntoks, nbs, nbe, nm, is_ts, st_roots=new_st, skip_env=new_th[nq][3], cb_params=new_th[nq][2][1]), st_roots=new_st); body_sk, body_usk = bm[5], bm[13]
+        bm = _h_add(ntoks, nm, nbs, nbe, new_th, nq, _body_metrics(ntoks, nbs, nbe, nm, is_ts, st_roots=new_st, skip_env=new_th[nq][3], cb_params=new_th[nq][2][1], cb_is_async=new_th[nq][2][0]), st_roots=new_st); body_sk, body_usk = bm[5], bm[13]
         add_moves.append((path, nq, nsig, (bm[0], bm[1], bm[2], body_sk + ninh, bm[6], body_usk + nusk_t, 0, ncsig)))
         inh_new_sk = n_isk > 0 and not _cond_suite_inherited(old_cs, npref, n_isk, n_ic, n_iu)
         if body_sk + n_own > 0 or inh_new_sk:

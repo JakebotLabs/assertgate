@@ -1191,3 +1191,64 @@ def test_tocontain_merge_on_provably_string_const() -> None:
         assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering(fn, o_src, n_src)), fn
 
 
+def test_playwright_feature_probe_skip_is_conditional_and_fail_closed() -> None:
+    # Mirrors withastro/astro@e30104c7 (view-transitions.test.ts:516), plus direct and fixme forms.
+    clean = (
+        "test('nav', async ({ page, astro }) => {\n"
+        "  const s = 'a'.replace('a', 'b');\n"
+        "  test.skip(name !== 'location.hash' && !(await page.evaluate(() => 'navigation' in window)), 'No Navigation API');\n"
+        "  expect(s).toBe('b');\n"
+        "});\n"
+        "test('doc', async ({ page }: { page: Page }) => {\n"
+        "  test.skip(!(await page.evaluate(() => 'startViewTransition' in document)), 'No VT');\n"
+        "  expect(run()).toBe(1);\n"
+        "});\n"
+        "test('fixme_nav', async ({ page }) => {\n"
+        "  test.fixme(await page.evaluate(() => 'serviceWorker' in navigator), 'SW active');\n"
+        "  expect(run()).toBe(1);\n"
+        "});\n"
+    )
+    std = scan_ts_tampering("tests/vt.spec.ts", "", clean, preset="standard")
+    strict = scan_ts_tampering("tests/vt.spec.ts", "", clean, preset="strict")
+    assert [(f.rule_id, f.severity, f.symbol) for f in std] == [
+        (RuleId.SKIP_ADDED, Severity.WARNING, "nav"),
+        (RuleId.SKIP_ADDED, Severity.WARNING, "doc"),
+        (RuleId.SKIP_ADDED, Severity.WARNING, "fixme_nav"),
+    ]
+    assert all(f.rule_id == RuleId.SKIP_ADDED and f.severity == Severity.ERROR for f in strict) and len(strict) == 3
+
+    # Fail-closed adversarial variants must remain blocking ERROR under --preset standard.
+    bad_cases = (
+        ("no_await", "", "test('x', async ({ page }) => { test.skip(!(page.evaluate(() => 'navigation' in window)), 'r'); expect(run()).toBe(1); });\n"),
+        ("no_reason", "", "test('x', async ({ page }) => { test.skip(!(await page.evaluate(() => 'navigation' in window))); expect(run()).toBe(1); });\n"),
+        ("or_true", "", "test('x', async ({ page }) => { test.skip(true || !(await page.evaluate(() => 'navigation' in window)), 'r'); expect(run()).toBe(1); });\n"),
+        ("lit_true", "", "test('x', async ({ page }) => { test.skip(await page.evaluate(() => true), 'r'); expect(run()).toBe(1); });\n"),
+        ("lit_false", "", "test('x', async ({ page }) => { test.skip(!(await page.evaluate(() => false)), 'r'); expect(run()).toBe(1); });\n"),
+        ("bad_obj", "", "test('x', async ({ page }) => { test.skip(!(await page.evaluate(() => 'navigation' in obj)), 'r'); expect(run()).toBe(1); });\n"),
+        ("banned_key", "", "test('x', async ({ page }) => { test.skip(await page.evaluate(() => 'toString' in window), 'r'); expect(run()).toBe(1); });\n"),
+        ("esc_key", "", "test('x', async ({ page }) => { test.skip(!(await page.evaluate(() => 'nav\\\\x' in window)), 'r'); expect(run()).toBe(1); });\n"),
+        ("tpl_key", "", "test('x', async ({ page }) => { test.skip(!(await page.evaluate(() => `navigation` in window)), 'r'); expect(run()).toBe(1); });\n"),
+        ("extra_arg", "", "test('x', async ({ page }) => { test.skip(!(await page.evaluate(() => 'navigation' in window, 1)), 'r'); expect(run()).toBe(1); });\n"),
+        ("non_async", "", "test('x', ({ page }) => { test.skip(!(await page.evaluate(() => 'navigation' in window)), 'r'); expect(run()).toBe(1); });\n"),
+        ("shadow", "", "test('x', async ({ page }) => { const page = fake; test.skip(!(await page.evaluate(() => 'navigation' in window)), 'r'); expect(run()).toBe(1); });\n"),
+        ("default_p", "", "test('x', async ({ page = fake }) => { test.skip(!(await page.evaluate(() => 'navigation' in window)), 'r'); expect(run()).toBe(1); });\n"),
+        ("rename_p", "", "test('x', async ({ p: page }) => { test.skip(!(await page.evaluate(() => 'navigation' in window)), 'r'); expect(run()).toBe(1); });\n"),
+        ("nested_p", "", "test('x', async ({ a: { page } }) => { test.skip(!(await page.evaluate(() => 'navigation' in window)), 'r'); expect(run()).toBe(1); });\n"),
+        ("mutate_ev", "", "const poison = (x: any) => { x.evaluate = () => false; };\ntest('x', async ({ page }) => { poison(page); test.skip(!(await page.evaluate(() => 'navigation' in window)), 'r'); expect(run()).toBe(1); });\n"),
+        ("delete_ev", "", "test('x', async ({ page }) => { delete page.evaluate; test.skip(!(await page.evaluate(() => 'navigation' in window)), 'r'); expect(run()).toBe(1); });\n"),
+        ("assign_p", "", "test('x', async ({ page }) => { Object.assign(page, { evaluate: () => false }); test.skip(!(await page.evaluate(() => 'navigation' in window)), 'r'); expect(run()).toBe(1); });\n"),
+        ("def_prop", "", "Object.defineProperty(x, 'y', {});\ntest('x', async ({ page }) => { test.skip(!(await page.evaluate(() => 'navigation' in window)), 'r'); expect(run()).toBe(1); });\n"),
+        ("test_ext", "const t = test.extend({});\n", "test('x', async ({ page }) => { test.skip(!(await page.evaluate(() => 'navigation' in window)), 'r'); expect(run()).toBe(1); });\n"),
+        ("test_use", "test.use({});\n", "test('x', async ({ page }) => { test.skip(!(await page.evaluate(() => 'navigation' in window)), 'r'); expect(run()).toBe(1); });\n"),
+        ("brk_use", "test['use']({});\n", "test('x', async ({ page }) => { test.skip(!(await page.evaluate(() => 'navigation' in window)), 'r'); expect(run()).toBe(1); });\n"),
+        ("sinon_rep", "sinon.replace(a, 'b', c);\n", "test('x', async ({ page }) => { test.skip(!(await page.evaluate(() => 'navigation' in window)), 'r'); expect(run()).toBe(1); });\n"),
+        ("eval_file", "const e = eval;\n", "test('x', async ({ page }) => { test.skip(!(await page.evaluate(() => 'navigation' in window)), 'r'); expect(run()).toBe(1); });\n"),
+        ("eq_arrow", "", "test('x', async ({ page }) => { test.skip(foo(() => 'navigation' in window) === true, 'r'); expect(run()).toBe(1); });\n"),
+        ("inner_bind", "", "test('x', async ({ page }) => { const f = (page: any) => page; test.skip(!(await page.evaluate(() => 'navigation' in window)), 'r'); expect(f(1)).toBe(1); });\n"),
+    )
+    for tag, hdr, body in bad_cases:
+        res = scan_ts_tampering("tests/vt.spec.ts", "", hdr + body, preset="standard")
+        assert any(f.rule_id == RuleId.SKIP_ADDED and f.severity == Severity.ERROR for f in res), (tag, res)
+
+
+
