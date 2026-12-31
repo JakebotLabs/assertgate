@@ -704,11 +704,13 @@ def _has_unsafe_node(root: ast.AST, mod_a: dict[str, str] | dict[str, set[str]],
         if any(_walk_expr_al(ex, al, ve) for ex in _fn_hdr_exprs(root)): return True
         _bind_fn_params(root, al, al); return _walk_stmts_al(root.body, al, ve, vs)
     return _walk_stmts_al([root], al, ve, vs) if isinstance(root, ast.stmt) else _walk_expr_al(root, al, ve)
-def _count_assert_conjuncts(test: ast.expr) -> tuple[int, int] | None:
-    if _bool_val(test): return None
+def _count_assert_conjuncts(test: ast.expr, *, strict: bool = True) -> tuple[int, int] | None:
+    if strict and _bool_val(test): return None
     seen: set[object] = set(); chk = strong = 0
     for part in _and_conjuncts(test):
-        if _bool_val(part): return None
+        if _bool_val(part):
+            if strict: return None
+            continue
         if (tpairs := _tuple_eq_pairs(part)) is not None:
             for ae, be in tpairs:
                 if not _cmp_taut(ast.Eq(), ae, be) and (key := _pair_sig("eq", ae, be)) not in seen:
@@ -719,7 +721,7 @@ def _count_assert_conjuncts(test: ast.expr) -> tuple[int, int] | None:
                     seen.add(key); chk += 1; strong += 1
         elif (key := ("C", ast.dump(part))) not in seen:
             seen.add(key); chk += 1
-    return (chk, strong) if chk > 0 else None
+    return (chk, strong) if chk > 0 else (None if strict else (1, 0))
 def _count_cls_defs(stmts: list[ast.stmt], out: Counter[str]) -> None:
     [out.__setitem__(st.name, out[st.name] + 1) if isinstance(st, (*_FN, ast.ClassDef)) else _count_cls_defs(_sub_stmts(st), out) for st in stmts]
 def _has_sm_mut(tree: ast.Module, al_u: dict[str, set[str]]) -> bool:
@@ -2133,9 +2135,18 @@ def _parse_old_eq_check(test: ast.expr, old_a: dict[str, str], std_blk_o: frozen
             for fc, oc in ((lf, rt), (rt, lf)):
                 if isinstance(fc, ast.Attribute) and _is_pure_chain_expr(fc) and not any(isinstance(n, _EQ_CREDIT_IMPURE) for n in ast.walk(oc)): return ("field", fc.value, fc.attr)
     return None
-def _consolidated_eq_credit(old_tree: ast.Module, new_tree: ast.Module, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, old_a: dict[str, str], new_a: dict[str, str], old_mr1: tuple[bool, set[str]], new_mr1: tuple[bool, set[str]], old_std_blk: frozenset[str], old_dyn: bool, new_dyn: bool, sa_cache: dict[tuple[int, int], tuple[Counter[str], set[str]]] | None, sc_cache: dict[int, tuple[set[str], set[str], set[str]]] | None) -> int:
+def _reachable_top_asserts(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.expr]:
+    out: list[ast.expr] = []
+    for st in fn.body:
+        if isinstance(st, (ast.Return, ast.Raise, ast.Break, ast.Continue)): break
+        if isinstance(st, ast.Assert): out.append(st.test)
+    return out
+def _consolidated_eq_credit(old_tree: ast.Module, new_tree: ast.Module, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, oa: int, na: int, old_a: dict[str, str], new_a: dict[str, str], old_mr1: tuple[bool, set[str]], new_mr1: tuple[bool, set[str]], old_std_blk: frozenset[str], old_dyn: bool, new_dyn: bool, sa_cache: dict[tuple[int, int], tuple[Counter[str], set[str]]] | None, sc_cache: dict[int, tuple[set[str], set[str], set[str]]] | None) -> int:
     if old_mr1[0] or new_mr1[0] or old_dyn or new_dyn: return 0
-    old_top = [st.test for st in ofn.body if isinstance(st, ast.Assert)]; new_top = [st.test for st in nfn.body if isinstance(st, ast.Assert)]
+    old_top, new_top = _reachable_top_asserts(ofn), _reachable_top_asserts(nfn)
+    top_oa = sum((_count_assert_conjuncts(t, strict=False) or (1, 0))[0] for t in old_top)
+    top_na = sum((_count_assert_conjuncts(t, strict=False) or (1, 0))[0] for t in new_top)
+    if na != top_na: return 0
     shared = Counter(ast.dump(t) for t in old_top) & Counter(ast.dump(t) for t in new_top)
     def _rem(items: list[ast.expr]) -> list[ast.expr]:
         left, out_ = Counter(shared), []
@@ -2165,7 +2176,7 @@ def _consolidated_eq_credit(old_tree: ast.Module, new_tree: ast.Module, ofn: ast
             if not inst_idxs: continue
             hit_idxs = list(inst_idxs) + [i for i, p in enumerate(parsed_old) if i not in used and i not in inst_idxs and p is not None and ((p[0] == "field" and (km := matched_tgts.get(_op_sig(p[1]))) is not None and p[2] in km) or (p[0] == "len_eq" and _op_sig(p[1]) == lhs_sig and isinstance(rhs, (ast.List, ast.Tuple)) and len(rhs.elts) == p[2]))]
             if len(hit_idxs) >= 2: used.update(hit_idxs); credit += len(hit_idxs) - 1; break
-    return credit
+    return credit if credit > 0 and top_na + credit >= top_oa and na + credit >= oa else 0
 def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autouse_ruled_out: bool = False, preset: str = "standard") -> tuple[list[Finding], list[tuple], list[tuple]]:
     """Scan Python test tampering and return (findings, deleted_moves, added_moves)."""
     if preset not in ("standard", "strict"): raise ValueError(f"invalid preset: {preset!r}")
@@ -2264,7 +2275,7 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
                 out.append(Finding(RuleId.ASSERTION_DELETED, Severity.WARNING, path, nfn.lineno, f"assertions replaced with raises check: {oa} -> {na} (raises: {ora} -> {nra})", nq))
             elif (br_credit := _collapsed_if_else_credit(ofn, nfn)) > 0 and na + br_credit >= oa:
                 out.append(Finding(RuleId.ASSERTION_DELETED, Severity.WARNING, path, nfn.lineno, f"if/else assertion branch collapsed into unconditional check: {oa} -> {na}", nq))
-            elif (eq_credit := _consolidated_eq_credit(old_tree, new_tree, ofn, nfn, old_a, new_a, old_mr1, new_mr1, old_std_blk_fn(), old_dyn_fn(), new_dyn_fn(), sa_cache, sc_cache)) > 0 and na + eq_credit >= oa:
+            elif (eq_credit := _consolidated_eq_credit(old_tree, new_tree, ofn, nfn, oa, na, old_a, new_a, old_mr1, new_mr1, old_std_blk_fn(), old_dyn_fn(), new_dyn_fn(), sa_cache, sc_cache)) > 0 and na + eq_credit >= oa:
                 out.append(Finding(RuleId.ASSERTION_DELETED, Severity.WARNING, path, nfn.lineno, f"assertions consolidated into exact equality check: {oa} -> {na}", nq))
             else:
                 out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"assertions reduced: {oa} -> {na}", nq))

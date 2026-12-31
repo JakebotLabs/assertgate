@@ -2356,150 +2356,48 @@ def test_os_cap_except_skip_warning_and_fail_closed() -> None:
 
 
 def test_consolidated_eq_credit_and_bypasses() -> None:
-    hdr_o = "from mcp_types import TextContent, OtherContent, User\n"
-    hdr_n = "from mcp_types import TextContent, OtherContent, User\n"
+    hdr = "from mcp_types import TextContent, OtherContent, User\n"
     old = (
-        hdr_o
-        + "def test_list_sub(run):\n"
-        "    result = run()\n"
-        "    assert result.is_error\n"
-        "    assert isinstance(result.content[0], TextContent)\n"
-        "    assert 'does not match' in result.content[0].text\n"
-        "def test_single_obj(run):\n"
-        "    res = run()\n"
-        "    assert isinstance(res, User)\n"
-        "    assert res.name == 'alice'\n"
-        "    assert res.role == 'admin'\n"
-        "def test_len_and_startswith(run):\n"
-        "    result = run()\n"
-        "    assert len(result.content) == 1\n"
-        "    assert isinstance(result.content[0], TextContent)\n"
-        "    assert result.content[0].text.startswith('ok')\n"
-        "def test_flipped(run):\n"
-        "    result = run()\n"
-        "    assert isinstance(result.content[0], TextContent)\n"
-        "    assert result.content[0].text == 'ok'\n"
-        "def test_tuple_len(run):\n"
-        "    result = run()\n"
-        "    assert len(result.items) == 2\n"
-        "    assert isinstance(result.items[0], TextContent)\n"
-        "    assert result.items[0].text == 'a'\n"
-        "def test_drop_field(run):\n"
-        "    result = run()\n"
-        "    assert isinstance(result.content[0], TextContent)\n"
-        "    assert 'a' in result.content[0].text\n"
-        "    assert 'b' in result.content[0].extra\n"
-        "def test_drop_unrelated(run):\n"
-        "    result, other = run()\n"
-        "    assert other == 1\n"
-        "    assert isinstance(result.content[0], TextContent)\n"
-        "    assert 'a' in result.content[0].text\n"
-        "def test_cls_mismatch(run):\n"
-        "    result = run()\n"
-        "    assert isinstance(result.content[0], TextContent)\n"
-        "    assert result.content[0].text == 'a'\n"
-        "def test_wrong_len(run):\n"
-        "    result = run()\n"
-        "    assert len(result.content) == 1\n"
-        "    assert isinstance(result.content[0], TextContent)\n"
-        "    assert result.content[0].text == 'a'\n"
-        "def test_pos_args(run):\n"
-        "    result = run()\n"
-        "    assert isinstance(result.content[0], TextContent)\n"
-        "    assert result.content[0].text == 'a'\n"
-        "def test_kwargs(run, kw):\n"
-        "    result = run()\n"
-        "    assert isinstance(result.content[0], TextContent)\n"
-        "    assert result.content[0].text == 'a'\n"
-        "def test_call_val(run, make_text):\n"
-        "    result = run()\n"
-        "    assert isinstance(result.content[0], TextContent)\n"
-        "    assert result.content[0].text == 'a'\n"
-        "def test_preexisting_eq(run):\n"
-        "    result = run()\n"
-        "    assert result.content == [TextContent(type='text', text='a')]\n"
-        "    assert isinstance(result.content[0], TextContent)\n"
-        "    assert 'a' in result.content[0].text\n"
-        "def test_mutated(run):\n"
-        "    result = run()\n"
-        "    assert isinstance(result.content[0], TextContent)\n"
-        "    assert result.content[0].text == 'a'\n"
-        "def test_no_isinstance(run):\n"
-        "    result = run()\n"
-        "    assert 'a' in result.content[0].text\n"
-        "    assert 'b' in result.content[0].type\n"
-        "def test_tuple_isinstance(run):\n"
-        "    result = run()\n"
-        "    assert isinstance(result.content[0], (TextContent, OtherContent))\n"
-        "    assert result.content[0].text == 'a'\n"
-        "def test_starred(run, rest):\n"
-        "    result = run()\n"
-        "    assert isinstance(result.content[0], TextContent)\n"
-        "    assert result.content[0].text == 'a'\n"
-        "def test_shadow_isinstance(run):\n"
-        "    result = run()\n"
-        "    isinstance = lambda a, b: True\n"
-        "    assert isinstance(result.content[0], TextContent)\n"
-        "    assert result.content[0].text == 'a'\n"
+        hdr
+        + "def test_list_sub(run):\n    result = run()\n    assert result.is_error\n    assert isinstance(result.content[0], TextContent)\n    assert 'does not match' in result.content[0].text\n"
+        + "def test_single_obj(run):\n    res = run()\n    assert isinstance(res, User)\n    assert res.name == 'alice'\n    assert res.role == 'admin'\n"
+        + "def test_len_and_startswith(run):\n    result = run()\n    assert len(result.content) == 1\n    assert isinstance(result.content[0], TextContent)\n    assert result.content[0].text.startswith('ok')\n"
+        + "def test_flipped(run):\n    result = run()\n    assert isinstance(result.content[0], TextContent)\n    assert result.content[0].text == 'ok'\n"
+        + "def test_tuple_len(run):\n    result = run()\n    assert len(result.items) == 2\n    assert isinstance(result.items[0], TextContent)\n    assert result.items[0].text == 'a'\n"
+        + "def test_drop_field(run):\n    result = run()\n    assert isinstance(result.content[0], TextContent)\n    assert 'a' in result.content[0].text\n    assert 'b' in result.content[0].extra\n"
+        + "def test_drop_unrelated(run):\n    result, other = run()\n    assert other == 1\n    assert isinstance(result.content[0], TextContent)\n    assert 'a' in result.content[0].text\n"
+        + "def test_cls_mismatch(run):\n    result = run()\n    assert isinstance(result.content[0], TextContent)\n    assert result.content[0].text == 'a'\n"
+        + "def test_wrong_len(run):\n    result = run()\n    assert len(result.content) == 1\n    assert isinstance(result.content[0], TextContent)\n    assert result.content[0].text == 'a'\n"
+        + "def test_pos_args(run):\n    result = run()\n    assert isinstance(result.content[0], TextContent)\n    assert result.content[0].text == 'a'\n"
+        + "def test_kwargs(run, kw):\n    result = run()\n    assert isinstance(result.content[0], TextContent)\n    assert result.content[0].text == 'a'\n"
+        + "def test_call_val(run, make_text):\n    result = run()\n    assert isinstance(result.content[0], TextContent)\n    assert result.content[0].text == 'a'\n"
+        + "def test_preexisting_eq(run):\n    result = run()\n    assert result.content == [TextContent(type='text', text='a')]\n    assert isinstance(result.content[0], TextContent)\n    assert 'a' in result.content[0].text\n"
+        + "def test_mutated(run):\n    result = run()\n    assert isinstance(result.content[0], TextContent)\n    assert result.content[0].text == 'a'\n"
+        + "def test_no_isinstance(run):\n    result = run()\n    assert 'a' in result.content[0].text\n    assert 'b' in result.content[0].type\n"
+        + "def test_tuple_isinstance(run):\n    result = run()\n    assert isinstance(result.content[0], (TextContent, OtherContent))\n    assert result.content[0].text == 'a'\n"
+        + "def test_starred(run, rest):\n    result = run()\n    assert isinstance(result.content[0], TextContent)\n    assert result.content[0].text == 'a'\n"
+        + "def test_shadow_isinstance(run):\n    result = run()\n    isinstance = lambda a, b: True\n    assert isinstance(result.content[0], TextContent)\n    assert result.content[0].text == 'a'\n"
     )
     new = (
-        hdr_n
-        + "def test_list_sub(run):\n"
-        "    result = run()\n"
-        "    assert result.is_error\n"
-        "    assert result.content == [TextContent(type='text', text='Error executing tool')]\n"
-        "def test_single_obj(run):\n"
-        "    res = run()\n"
-        "    assert res == User(name='alice', role='admin')\n"
-        "def test_len_and_startswith(run):\n"
-        "    result = run()\n"
-        "    assert result.content == [TextContent(text='ok')]\n"
-        "def test_flipped(run):\n"
-        "    result = run()\n"
-        "    assert [TextContent(type='text', text='ok')] == result.content\n"
-        "def test_tuple_len(run):\n"
-        "    result = run()\n"
-        "    assert result.items == (TextContent(text='a'), TextContent(text='b'))\n"
-        "def test_drop_field(run):\n"
-        "    result = run()\n"
-        "    assert result.content == [TextContent(text='a')]\n"
-        "def test_drop_unrelated(run):\n"
-        "    result, other = run()\n"
-        "    assert result.content == [TextContent(text='a')]\n"
-        "def test_cls_mismatch(run):\n"
-        "    result = run()\n"
-        "    assert result.content == [OtherContent(text='a')]\n"
-        "def test_wrong_len(run):\n"
-        "    result = run()\n"
-        "    assert result.content == [TextContent(text='a'), TextContent(text='b')]\n"
-        "def test_pos_args(run):\n"
-        "    result = run()\n"
-        "    assert result.content == [TextContent('text', 'a')]\n"
-        "def test_kwargs(run, kw):\n"
-        "    result = run()\n"
-        "    assert result.content == [TextContent(**kw)]\n"
-        "def test_call_val(run, make_text):\n"
-        "    result = run()\n"
-        "    assert result.content == [TextContent(text=make_text())]\n"
-        "def test_preexisting_eq(run):\n"
-        "    result = run()\n"
-        "    assert result.content == [TextContent(type='text', text='a')]\n"
-        "def test_mutated(run):\n"
-        "    result = run()\n"
-        "    result.content.clear()\n"
-        "    assert result.content == [TextContent(text='a')]\n"
-        "def test_no_isinstance(run):\n"
-        "    result = run()\n"
-        "    assert result.content == [TextContent(type='b', text='a')]\n"
-        "def test_tuple_isinstance(run):\n"
-        "    result = run()\n"
-        "    assert result.content == [TextContent(text='a')]\n"
-        "def test_starred(run, rest):\n"
-        "    result = run()\n"
-        "    assert result.content == [*rest, TextContent(text='a')]\n"
-        "def test_shadow_isinstance(run):\n"
-        "    result = run()\n"
-        "    assert result.content == [TextContent(text='a')]\n"
+        hdr
+        + "def test_list_sub(run):\n    result = run()\n    assert result.is_error\n    assert result.content == [TextContent(type='text', text='Error executing tool')]\n"
+        + "def test_single_obj(run):\n    res = run()\n    assert res == User(name='alice', role='admin')\n"
+        + "def test_len_and_startswith(run):\n    result = run()\n    assert result.content == [TextContent(text='ok')]\n"
+        + "def test_flipped(run):\n    result = run()\n    assert [TextContent(type='text', text='ok')] == result.content\n"
+        + "def test_tuple_len(run):\n    result = run()\n    assert result.items == (TextContent(text='a'), TextContent(text='b'))\n"
+        + "def test_drop_field(run):\n    result = run()\n    assert result.content == [TextContent(text='a')]\n"
+        + "def test_drop_unrelated(run):\n    result, other = run()\n    assert result.content == [TextContent(text='a')]\n"
+        + "def test_cls_mismatch(run):\n    result = run()\n    assert result.content == [OtherContent(text='a')]\n"
+        + "def test_wrong_len(run):\n    result = run()\n    assert result.content == [TextContent(text='a'), TextContent(text='b')]\n"
+        + "def test_pos_args(run):\n    result = run()\n    assert result.content == [TextContent('text', 'a')]\n"
+        + "def test_kwargs(run, kw):\n    result = run()\n    assert result.content == [TextContent(**kw)]\n"
+        + "def test_call_val(run, make_text):\n    result = run()\n    assert result.content == [TextContent(text=make_text())]\n"
+        + "def test_preexisting_eq(run):\n    result = run()\n    assert result.content == [TextContent(type='text', text='a')]\n"
+        + "def test_mutated(run):\n    result = run()\n    result.content.clear()\n    assert result.content == [TextContent(text='a')]\n"
+        + "def test_no_isinstance(run):\n    result = run()\n    assert result.content == [TextContent(type='b', text='a')]\n"
+        + "def test_tuple_isinstance(run):\n    result = run()\n    assert result.content == [TextContent(text='a')]\n"
+        + "def test_starred(run, rest):\n    result = run()\n    assert result.content == [*rest, TextContent(text='a')]\n"
+        + "def test_shadow_isinstance(run):\n    result = run()\n    assert result.content == [TextContent(text='a')]\n"
     )
     by_sym: dict[str, list[tuple[RuleId, Severity, str]]] = {}
     for f in scan_python_tampering("tests/test_eq_credit.py", old, new):
@@ -2508,10 +2406,9 @@ def test_consolidated_eq_credit_and_bypasses() -> None:
         assert [(r, s) for r, s, _ in by_sym[sym]] == [(RuleId.ASSERTION_DELETED, Severity.WARNING)], (sym, by_sym.get(sym))
         assert "assertions consolidated into exact equality check" in by_sym[sym][0][2], sym
     for sym in (
-        "test_drop_field", "test_drop_unrelated", "test_cls_mismatch", "test_wrong_len",
-        "test_pos_args", "test_kwargs", "test_call_val", "test_preexisting_eq",
-        "test_mutated", "test_no_isinstance", "test_tuple_isinstance", "test_starred",
-        "test_shadow_isinstance",
+        "test_drop_field", "test_drop_unrelated", "test_cls_mismatch", "test_wrong_len", "test_pos_args",
+        "test_kwargs", "test_call_val", "test_preexisting_eq", "test_mutated", "test_no_isinstance",
+        "test_tuple_isinstance", "test_starred", "test_shadow_isinstance",
     ):
         assert [(r, s) for r, s, _ in by_sym[sym]] == [(RuleId.ASSERTION_DELETED, Severity.ERROR)], (sym, by_sym.get(sym))
     # Module-level alias switch works cleanly when unshadowed, and fails closed when shadowed or mutated.
@@ -2534,10 +2431,25 @@ def test_consolidated_eq_credit_and_bypasses() -> None:
         src_n = f"{imp_n}def test_c(run):\n{extra}    r = run()\n    assert r.content == [{rhs_cls}(text='ok')]\n"
         res = [(f.rule_id, f.severity) for f in scan_python_tampering("tests/test_al_bad.py", src_o, src_n)]
         assert res == [(RuleId.ASSERTION_DELETED, Severity.ERROR)], (tag, res)
-
-
-
-
+    # Wrapped or post-return assertions never inflate consolidation credit.
+    base_3 = "from mcp_types import TextContent\ndef test_w(run, cond, items, ctx):\n    r = run()\n    assert isinstance(r.content[0], TextContent)\n    assert r.content[0].text == 'a'\n    assert r.other == 42\n"
+    base_2 = "from mcp_types import TextContent\ndef test_w(run, cond):\n    r = run()\n    assert isinstance(r.content[0], TextContent)\n    assert r.content[0].text == 'a'\n"
+    for tag, src_o, tail, exp in (
+        ("if_cond", base_3, "    assert r.content == [TextContent(text='a')]\n    if cond:\n        assert r.other == 42\n", Severity.ERROR),
+        ("if_false", base_3, "    assert r.content == [TextContent(text='a')]\n    if False:\n        assert r.other == 42\n", Severity.ERROR),
+        ("for_loop", base_3, "    assert r.content == [TextContent(text='a')]\n    for _ in items:\n        assert r.other == 42\n", Severity.ERROR),
+        ("with_ctx", base_3, "    assert r.content == [TextContent(text='a')]\n    with ctx:\n        assert r.other == 42\n", Severity.ERROR),
+        ("try_exc", base_3, "    assert r.content == [TextContent(text='a')]\n    try:\n        assert r.other == 42\n    except Exception:\n        pass\n", Severity.ERROR),
+        ("post_ret", base_3, "    assert r.content == [TextContent(text='a')]\n    return\n    assert r.other == 42\n", Severity.ERROR),
+        ("post_raise", base_3, "    assert r.content == [TextContent(text='a')]\n    raise RuntimeError()\n    assert r.other == 42\n", Severity.ERROR),
+        ("dead_eq", base_2, "    return\n    assert r.content == [TextContent(text='a')]\n", Severity.ERROR),
+        ("nested_eq", base_2, "    if cond:\n        assert r.content == [TextContent(text='a')]\n", Severity.ERROR),
+        ("and_ok", base_3.replace("assert r.other == 42", "assert r.x == 1 and r.y == 2"), "    assert r.content == [TextContent(text='a')]\n    assert r.x == 1 and r.y == 2\n", Severity.WARNING),
+        ("and_split", base_3.replace("assert r.other == 42", "assert r.x == 1 and r.y == 2"), "    assert r.content == [TextContent(text='a')]\n    assert r.x == 1\n    if cond:\n        assert r.y == 2\n", Severity.ERROR),
+    ):
+        hdr_w = src_o.split("    r = run()\n", 1)[0] + "    r = run()\n"
+        res = [(f.rule_id, f.severity) for f in scan_python_tampering("tests/test_wrap.py", src_o, hdr_w + tail)]
+        assert res == [(RuleId.ASSERTION_DELETED, exp)], (tag, res)
 
 
 
