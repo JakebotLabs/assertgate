@@ -12,6 +12,10 @@ _SHELLS, _TRUE_CMDS = frozenset({"sh", "bash", "dash", "zsh"}), frozenset({"true
 _WRAPPERS = frozenset({"command", "builtin", "exec", "nohup", "time", "!"})
 _OPS = frozenset({"||", "&&", "|&", ";", "&", "|", "(", ")", "{", "}", "\n"})
 _SKIP_SECS = frozenset({"env", "with", "outputs", "strategy", "matrix", "permissions", "concurrency", "services", "container"})
+_OR_KINDS = frozenset({"or-true", "or-colon", "or-exit-0", "or-return-0"})
+_JOB_CTX_KEYS = frozenset({"if", "env", "defaults", "strategy", "continue-on-error", "container", "runs-on", "needs", "services"})
+_TOP_CTX_KEYS = frozenset({"on", "env", "defaults"})
+_YAML_ANCHOR_RE = re.compile(r"(?:^|[\s:,\[{])(?:<<\s*:|[&*][A-Za-z0-9_-]+)")
 _ESC = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
 _Hit = tuple[str, str, str, int, str]  # (scope, kind, detail, line, message)
 def _fold_nl(m: re.Match[str]) -> str: return " " if (c := m.group(0).count("\n")) == 1 else "\n" * (c - 1)
@@ -141,22 +145,49 @@ def _scan_shell(lines: list[tuple[int, str]], scope: str, folded: bool = False, 
             elif cmd == "exit" and args and args[0] == "0": hits.append((scope, "seq-exit-0", "exit 0", cln, "CI step masks prior command with exit 0"))
         saw_cmd = True
     return hits, cmts
-def _collect(source: str, path: str) -> tuple[list[_Hit], list[Finding], set[int], set[int]]:
-    lines, hits, unallowed, reasoned, cmt_only, stack = source.splitlines(), [], [], set(), set(), []
+def _collect(source: str, path: str) -> tuple[list[_Hit], list[Finding], set[int], set[int], list[tuple | None], bool]:
+    lines, hits, hit_steps, unallowed, reasoned, cmt_only, stack = source.splitlines(), [], [], [], set(), set(), []
+    job_ctx: dict[str, list[str]] = {}; job_bad: set[str] = set()
+    step_ctx: dict[int, list[str]] = {}; step_bad: set[int] = set(); step_job: dict[int, str] = {}
+    top_ctx: list[str] = []; top_bad = False; cur_step: int | None = None; next_step = 0
     blk = q_buf = flow_buf = None
+    def add_ctx(tgt: tuple[str, object] | None, text: str, is_run: bool = False) -> None:
+        nonlocal top_bad
+        if tgt is None or not (st := text.strip()): return
+        kind_t, tid = tgt
+        bad_a = (not is_run) and bool(_YAML_ANCHOR_RE.search(st))
+        if kind_t == "step":
+            assert isinstance(tid, int)
+            step_ctx.setdefault(tid, []).append(st)
+            if bad_a: step_bad.add(tid)
+        elif kind_t == "job":
+            assert isinstance(tid, str)
+            job_ctx.setdefault(tid, []).append(st)
+            if bad_a: job_bad.add(tid)
+        elif kind_t == "top":
+            top_ctx.append(st)
+            if bad_a: top_bad = True
     def rec_cmt(ln: int, cmt: str, only: bool) -> None:
         if m := _ALLOW_RE.search(cmt): (reasoned.add(ln), cmt_only.add(ln) if only else None) if _valid_reason(m.group(1)) else unallowed.append(Finding(RuleId.UNREASONED_ALLOW, Severity.ERROR, path, ln, "allow marker missing reason"))
-    def run_sh(rows: list[tuple[int, str]], scope: str, folded: bool = False, chk: bool = False) -> None:
-        sh_h, sh_c = _scan_shell(rows, scope, folded=folded); hits.extend(sh_h); [rec_cmt(cln, cmt, chk and 0 < cln <= len(lines) and lines[cln - 1].lstrip().startswith("#")) for cln, cmt in sh_c]
+    def run_sh(rows: list[tuple[int, str]], scope: str, folded: bool = False, chk: bool = False, step_id: int | None = None) -> None:
+        sh_h, sh_c = _scan_shell(rows, scope, folded=folded)
+        hits.extend(sh_h); hit_steps.extend((step_id,) * len(sh_h))
+        [rec_cmt(cln, cmt, chk and 0 < cln <= len(lines) and lines[cln - 1].lstrip().startswith("#")) for cln, cmt in sh_c]
     def flush_blk() -> None:
         nonlocal blk
-        if blk and blk[1] and blk[4]: run_sh(blk[4], blk[3], folded=blk[2], chk=True)
+        if blk and blk[1] and blk[4]: run_sh(blk[4], blk[3], folded=blk[2], chk=True, step_id=blk[5])
         blk = None
     def cur_scope() -> str: keys = [k for _i, k in stack]; return next((keys[i + 1] for i, k in enumerate(keys) if k == "jobs" and i + 1 < len(keys)), "runs" if "runs" in keys else "<root>")
-    def check_kv(ln: int, k: str, v: str, scope: str, allow_run: bool, fold: bool = False) -> None:
-        if k == "continue-on-error" and _TRUE_RE.match(v.strip()): hits.append((scope, "continue-on-error", "continue-on-error: true", ln, "continue-on-error: true suppresses CI failures"))
-        elif k == "if" and _FALSE_RE.match(v.strip()): hits.append((scope, "if-false", "if: false", ln, "if: false disables CI job or step"))
-        elif allow_run and k == "run" and v.strip(): run_sh([(ln, p) for p in _unquote(v, fold=fold).splitlines()], scope)
+    def check_kv(ln: int, k: str, v: str, scope: str, allow_run: bool, fold: bool = False, step_id: int | None = None) -> None:
+        if k == "continue-on-error" and _TRUE_RE.match(v.strip()):
+            hits.append((scope, "continue-on-error", "continue-on-error: true", ln, "continue-on-error: true suppresses CI failures")); hit_steps.append(step_id)
+            if step_id is not None: step_bad.add(step_id)
+            elif scope not in ("<root>", "runs"): job_bad.add(scope)
+        elif k == "if" and _FALSE_RE.match(v.strip()):
+            hits.append((scope, "if-false", "if: false", ln, "if: false disables CI job or step")); hit_steps.append(step_id)
+            if step_id is not None: step_bad.add(step_id)
+            elif scope not in ("<root>", "runs"): job_bad.add(scope)
+        elif allow_run and k == "run" and v.strip(): run_sh([(ln, p) for p in _unquote(v, fold=fold).splitlines()], scope, step_id=step_id)
     def scan_flow(ln: int, raw: str, scope: str, pkey: str) -> None:
         if (s := raw.strip()).startswith("[") and s.endswith("]"): [scan_flow(iln, it, scope, pkey) for iln, it in _split_flow(s[1:-1], ln)]
         elif s.startswith("{") and s.endswith("}"):
@@ -180,52 +211,103 @@ def _collect(source: str, path: str) -> tuple[list[_Hit], list[Finding], set[int
                 if flow_buf[3]: scan_flow(flow_buf[0], s[: i + 1] if flow_buf[6] is None else flow_buf[6] + "\n" + s[: i + 1], flow_buf[1], flow_buf[2])
                 flow_buf = None; return
             i += 1
+        if flow_buf[7] is not None:
+            tk, tid = flow_buf[7]
+            if tk == "step": step_bad.add(tid)
+            elif tk == "job": job_bad.add(tid)
+            elif tk == "top":
+                nonlocal top_bad
+                top_bad = True
         flow_buf[4], flow_buf[5], flow_buf[6] = d, q, (s if flow_buf[6] is None else flow_buf[6] + "\n" + s)
-    def start_flow(ln: int, s: str, scope: str, pkey: str, active: bool) -> None: nonlocal flow_buf; flow_buf = [ln, scope, pkey, active, 0, None, None]; adv_flow(ln, s, False)
+    def start_flow(ln: int, s: str, scope: str, pkey: str, active: bool, ctx_tgt: tuple[str, object] | None = None) -> None:
+        nonlocal flow_buf; flow_buf = [ln, scope, pkey, active, 0, None, None, ctx_tgt]; adv_flow(ln, s, False)
     for ln, raw in enumerate(lines, start=1):
         if flow_buf is not None: adv_flow(ln, raw, True); continue
         if q_buf is not None:
-            q_ch, q_ln, q_sc, q_txt = q_buf; end, ok = _scan_q(q_ch + raw, 0, q_ch)
+            q_ch, q_ln, q_sc, q_txt, q_sid = q_buf; end, ok = _scan_q(q_ch + raw, 0, q_ch)
             if ok:
                 if tail_c := _split_cmt(raw[end - 1 :])[1]: rec_cmt(ln, tail_c, False)
                 if ln in reasoned: reasoned.add(q_ln)
-                run_sh([(q_ln, p) for p in _unquote(q_ch + q_txt + "\n" + raw[: end - 1], fold=True).splitlines()], q_sc); q_buf = None
-            else: q_buf = (q_ch, q_ln, q_sc, q_txt + "\n" + raw)
+                if q_sid is not None: step_bad.add(q_sid)
+                run_sh([(q_ln, p) for p in _unquote(q_ch + q_txt + "\n" + raw[: end - 1], fold=True).splitlines()], q_sc, step_id=q_sid); q_buf = None
+            else: q_buf = (q_ch, q_ln, q_sc, q_txt + "\n" + raw, q_sid)
             continue
         ind = len(raw) - len(raw.lstrip(" \t"))
         if blk is not None:
-            if not raw.strip() or ind > blk[0]: (blk[4].append((ln, raw)) if blk[1] else None); continue
+            if not raw.strip() or ind > blk[0]:
+                if blk[1]: blk[4].append((ln, raw))
+                if raw.strip(): add_ctx(blk[6], raw if blk[1] else _split_cmt(raw)[0], is_run=blk[1])
+                continue
             flush_blk()
         code, cmt = _split_cmt(raw)
         if cmt: rec_cmt(ln, cmt, not code.strip())
         if not (lstr := code.lstrip(" \t")): continue
         is_item = lstr.startswith("- ") or lstr == "-"
         while stack and (stack[-1][0] > ind if is_item else stack[-1][0] >= ind): stack.pop()
+        keys = [k for _i, k in stack]
         body, item_ind = (lstr[2:] if lstr.startswith("- ") else ("" if is_item else lstr)), (ind + 2 if is_item else ind)
-        if not body.strip(): continue
+        in_job_steps = len(keys) >= 3 and keys[0] == "jobs" and keys[2] == "steps"
+        if not in_job_steps: cur_step = None
+        elif len(keys) == 3 and is_item: cur_step = next_step; next_step += 1; step_job[cur_step] = keys[1]
+        ctx_tgt: tuple[str, object] | None = None
+        if in_job_steps and cur_step is not None: ctx_tgt = ("step", cur_step)
+        elif len(keys) >= 3 and keys[0] == "jobs" and keys[2] in _JOB_CTX_KEYS: ctx_tgt = ("job", keys[1])
+        elif keys and keys[0] in _TOP_CTX_KEYS: ctx_tgt = ("top", "top")
+        if not body.strip():
+            if is_item and ctx_tgt is not None: add_ctx(ctx_tgt, "-")
+            continue
         ignored = any(k in _SKIP_SECS and not (i > 0 and stack[i - 1][1] == "jobs") for i, (_ind, k) in enumerate(stack))
-        if body.strip().startswith(("{", "[")): start_flow(ln, body.strip(), cur_scope(), stack[-1][1] if stack else "", not ignored); continue
-        if (kv := _split_kv(body)) is None: continue
-        key, val, parent = kv[0], kv[1], (stack[-1][1] if stack else "")
-        if bm := _BLOCK_HDR_RE.match(val): blk = (item_ind, key == "run" and not ignored and (parent == "steps" or is_item), bm.group(1) == ">", cur_scope(), [])
+        if body.strip().startswith(("{", "[")):
+            if ctx_tgt is not None: add_ctx(ctx_tgt, body.strip())
+            start_flow(ln, body.strip(), cur_scope(), keys[-1] if keys else "", not ignored, ctx_tgt); continue
+        if (kv := _split_kv(body)) is None:
+            if ctx_tgt is not None: add_ctx(ctx_tgt, body.strip())
+            continue
+        key, val, parent = kv[0], kv[1], (keys[-1] if keys else "")
+        if ctx_tgt is None:
+            if len(keys) == 2 and keys[0] == "jobs" and key in _JOB_CTX_KEYS: ctx_tgt = ("job", keys[1])
+            elif not keys and key in _TOP_CTX_KEYS: ctx_tgt = ("top", "top")
+        if ctx_tgt is not None: add_ctx(ctx_tgt, body.strip())
+        if bm := _BLOCK_HDR_RE.match(val):
+            is_run = key == "run" and not ignored and (parent == "steps" or is_item)
+            if ctx_tgt is not None and not is_run and key in ("if", "continue-on-error"):
+                (step_bad.add(ctx_tgt[1]) if ctx_tgt[0] == "step" else (job_bad.add(ctx_tgt[1]) if ctx_tgt[0] == "job" else None))
+            blk = (item_ind, is_run, bm.group(1) == ">", cur_scope(), [], cur_step if in_job_steps else None, ctx_tgt)
         elif val == "": stack.append((item_ind, key))
-        elif key == "run" and val and val[0] in ("'", '"') and not _scan_q(val, 0, val[0])[1]: (q_buf := (val[0], ln, cur_scope(), val[1:])) if (not ignored and (parent == "steps" or is_item)) else None
-        elif val.startswith(("{", "[")): start_flow(ln, val, _sub_scope(key, parent, cur_scope()), key, not ignored and not (key in _SKIP_SECS and parent != "jobs"))
-        elif not ignored and (is_item or parent == "steps" or (len(stack) >= 2 and stack[-2][1] == "jobs")): check_kv(ln, key, val, cur_scope(), allow_run=(key == "run" and (is_item or parent == "steps")))
-    flush_blk(); return hits, unallowed, reasoned, cmt_only
+        elif key == "run" and val and val[0] in ("'", '"') and not _scan_q(val, 0, val[0])[1]:
+            if not ignored and (parent == "steps" or is_item): q_buf = (val[0], ln, cur_scope(), val[1:], cur_step if in_job_steps else None)
+        elif key in ("if", "continue-on-error") and val and val[0] in ("'", '"') and not _scan_q(val, 0, val[0])[1]:
+            if ctx_tgt is not None: (step_bad.add(ctx_tgt[1]) if ctx_tgt[0] == "step" else (job_bad.add(ctx_tgt[1]) if ctx_tgt[0] == "job" else None))
+        elif val.startswith(("{", "[")): start_flow(ln, val, _sub_scope(key, parent, cur_scope()), key, not ignored and not (key in _SKIP_SECS and parent != "jobs"), ctx_tgt)
+        elif not ignored and (is_item or parent == "steps" or (len(stack) >= 2 and stack[-2][1] == "jobs")):
+            if len(keys) == 2 and keys[0] == "jobs" and key in ("if", "continue-on-error"):
+                if (key == "if" and _FALSE_RE.match(val.strip())) or (key == "continue-on-error" and _TRUE_RE.match(val.strip())): job_bad.add(keys[1])
+            check_kv(ln, key, val, cur_scope(), allow_run=(key == "run" and (is_item or parent == "steps")), step_id=(cur_step if in_job_steps else None))
+    flush_blk()
+    move_sigs: list[tuple | None] = []
+    for (sc, k, _d, _ln, _m), sid in zip(hits, hit_steps):
+        if k in _OR_KINDS and sid is not None and sc not in ("<root>", "runs") and sc not in job_bad and sid not in step_bad and not top_bad and step_job.get(sid) == sc:
+            move_sigs.append((tuple(top_ctx), tuple(job_ctx.get(sc, ())), tuple(step_ctx.get(sid, ()))))
+        else:
+            move_sigs.append(None)
+    return hits, unallowed, reasoned, cmt_only, move_sigs, top_bad
 def scan_ci_force_green(path: str, old_src: str, new_src: str) -> list[Finding]:
     """Flag newly added CI force-green bypasses in workflow or composite action YAML."""
-    old_hits, old_un, old_r, old_co = _collect(old_src, path); new_hits, new_un, new_r, new_co = _collect(new_src, path)
-    old_lines, new_lines, old_cnt, unmatched, out = old_src.splitlines(), new_src.splitlines(), {}, [], []
-    for s, k, d, ln, _m in old_hits:
-        if ln not in old_r and (ln - 1) not in old_co: old_cnt.setdefault((s, k, d), Counter())[old_lines[ln - 1].strip()] += 1
-    for s, k, d, ln, msg in new_hits:
+    old_hits, old_un, old_r, old_co, old_ms, _ = _collect(old_src, path); new_hits, new_un, new_r, new_co, new_ms, _ = _collect(new_src, path)
+    old_lines, new_lines, old_entries, rem_new, out = old_src.splitlines(), new_src.splitlines(), [], [], []
+    for (s, k, d, ln, _m), ms in zip(old_hits, old_ms):
+        if ln not in old_r and (ln - 1) not in old_co: old_entries.append([s, k, d, old_lines[ln - 1].strip() if 0 < ln <= len(old_lines) else "", ms, False])
+    for (s, k, d, ln, msg), ms in zip(new_hits, new_ms):
         if ln in new_r or (ln - 1) in new_co: continue
-        key, txt = (s, k, d), (new_lines[ln - 1].strip() if 0 < ln <= len(new_lines) else "")
-        if (cnt := old_cnt.get(key)) and cnt[txt] > 0: cnt[txt] -= 1
-        else: unmatched.append((key, ln, msg, s))
-    for key, ln, msg, s in unmatched:
-        if (cnt := old_cnt.get(key)) and (any_t := next((t for t, v in cnt.items() if v > 0), None)) is not None: cnt[any_t] -= 1
+        txt = new_lines[ln - 1].strip() if 0 < ln <= len(new_lines) else ""
+        if (oe := next((e for e in old_entries if not e[5] and e[0] == s and e[1] == k and e[2] == d and e[3] == txt), None)) is not None: oe[5] = True
+        else: rem_new.append((s, k, d, txt, ms, ln, msg))
+    still_new = []
+    for s, k, d, txt, ms, ln, msg in rem_new:
+        if ms is not None and (oe := next((e for e in old_entries if not e[5] and e[4] is not None and e[0] != s and e[1] == k and e[2] == d and e[3] == txt and e[4] == ms), None)) is not None: oe[5] = True
+        else: still_new.append((s, k, d, ln, msg))
+    for s, k, d, ln, msg in still_new:
+        if (oe := next((e for e in old_entries if not e[5] and e[0] == s and e[1] == k and e[2] == d), None)) is not None: oe[5] = True
         else: out.append(Finding(RuleId.CI_FORCE_GREEN, Severity.ERROR, path, ln, msg, s))
     old_allow = Counter(old_lines[f.line - 1].strip() for f in old_un if 0 < f.line <= len(old_lines))
     for f in new_un: (old_allow.__setitem__(txt, old_allow[txt] - 1) if old_allow[txt := (new_lines[f.line - 1].strip() if 0 < f.line <= len(new_lines) else "")] > 0 else out.append(f))
