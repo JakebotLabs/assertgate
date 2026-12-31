@@ -1045,4 +1045,80 @@ def test_ts_expect_any_object_does_not_poison_object_root() -> None:
     assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", bad_src))
 
 
+def test_ts_new_window_event_does_not_block_outer_helpers() -> None:
+    from assertgate.rules.ts_js_ast import _assert_globals_mutated
+    from assertgate.rules.ts_js_lexer import match_delims, tokenize_ts
+
+    def _mut(src: str, is_ts: bool = False) -> bool:
+        toks, _ = tokenize_ts(src)
+        return _assert_globals_mutated(toks, match_delims(toks), is_ts)
+
+    safe_cases = [
+        "form.dispatchEvent(new window.Event('submit', { bubbles: true }));\n",
+        "form.dispatchEvent(new window.Event('click'));\nconst opts = { window: 1, Event: 2, self: 3 };\n",
+        "import { window as win, Event as Ev } from './dom';\nform.dispatchEvent(new window.Event('submit'));\n",
+        "mouseOutEvent.initMouseEvent('mouseout', true, true, window, 0, 50);\nform.dispatchEvent(new window.Event('submit'));\n",
+    ]
+    blocked_cases = [
+        # Wrong constructor, root, missing new/call, optional/bracket access, chained mutation/call
+        "form.dispatchEvent(new window.CustomEvent('submit'));\n",
+        "form.dispatchEvent(new globalThis.Event('submit'));\n",
+        "form.dispatchEvent(new global.Event('submit'));\n",
+        "form.dispatchEvent(window.Event('submit'));\n",
+        "form.dispatchEvent(new window.Event);\n",
+        "form.dispatchEvent(new window['Event']('submit'));\n",
+        "new window.Event('submit').target = fake;\n",
+        "new window.Event('submit')();\n",
+        "delete new window.Event('submit');\n",
+        "window.expect = fake;\nform.dispatchEvent(new window.Event('submit'));\n",
+        "globalThis.Event = fake;\nform.dispatchEvent(new window.Event('submit'));\n",
+        # Shadowed, imported, reassigned, or mutated window / Event / self
+        "const window = { Event: Evil };\nnew window.Event('submit');\n",
+        "function f(window) { return new window.Event('submit'); }\n",
+        "const f = (Event) => new window.Event('submit');\n",
+        "class Event {}\nnew window.Event('submit');\n",
+        "import { Event } from 'events';\nnew window.Event('submit');\n",
+        "import { foo as window } from './evil';\nnew window.Event('submit');\n",
+        "import window from './evil';\nnew window.Event('submit');\n",
+        "import * as Event from './evil';\nnew window.Event('submit');\n",
+        "import type { Event } from './types';\nnew window.Event('submit');\n",
+        "Event.prototype.x = 1;\nnew window.Event('submit');\n",
+        "Event = Evil;\nnew window.Event('submit');\n",
+        "delete window;\nnew window.Event('submit');\n",
+        "const ref = Event;\nnew window.Event('submit');\n",
+        "const obj = { Event };\nnew window.Event('submit');\n",
+        "self.Event = Evil;\nnew window.Event('submit');\n",
+        "self.window = fake;\nnew window.Event('submit');\n",
+        "const s = self;\nnew window.Event('submit');\n",
+        "vi.spyOn(window, 'Event');\nnew window.Event('submit');\n",
+        "vi.spyOn(cond ? window : other, 'Event');\nnew window.Event('submit');\n",
+        "Object.defineProperty(window, 'Event', { value: Evil });\nnew window.Event('submit');\n",
+        "Object.defineProperty({}, 'e', { value: Event });\nnew window.Event('submit');\n",
+        "Object.assign({}, window);\nnew window.Event('submit');\n",
+        "Object.defineProperty(new window.Event('submit'), 'x', { value: 1 });\n",
+        "({ a: window } = src);\nnew window.Event('submit');\n",
+        "for (const window of items) { new window.Event('submit'); }\n",
+        "try {} catch (Event) {} new window.Event('submit');\n",
+        # Other global mutations still rejected inside constructor args
+        "new window.Event(globalThis.name);\n",
+    ]
+    for src in safe_cases:
+        assert not _mut(src, is_ts="import type" in src), src
+    for src in blocked_cases:
+        assert _mut(src, is_ts="import type" in src), src
+
+    # Behavioral check: outer helper stays credited in a file using new window.Event('submit').
+    ok_src = (
+        "function helper(x) { expect(x).toBe(1); }\n"
+        "it('t', () => { form.dispatchEvent(new window.Event('submit', { bubbles: true })); helper(get()); expect(m).toHaveBeenCalled(); });\n"
+    )
+    bad_src = (
+        "function helper(x) { expect(x).toBe(1); }\n"
+        "self.Event = Fake;\n"
+        "it('t', () => { form.dispatchEvent(new window.Event('submit', { bubbles: true })); helper(get()); expect(m).toHaveBeenCalled(); });\n"
+    )
+    assert scan_ts_theater("a.test.js", ok_src) == []
+    assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.js", bad_src))
+
+
 
