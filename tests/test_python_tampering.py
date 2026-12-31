@@ -2452,4 +2452,170 @@ def test_consolidated_eq_credit_and_bypasses() -> None:
         assert res == [(RuleId.ASSERTION_DELETED, exp)], (tag, res)
 
 
+def test_not_implemented_cap_except_skip_and_fail_closed() -> None:
+    old = (
+        "import pytest\n"
+        "def test_escalate_exc(mgr):\n"
+        "    try:\n        mgr.app.backend.ensure_chords_allowed()\n"
+        "    except NotImplementedError as exc:\n        pytest.skip(str(exc))\n"
+        "    assert mgr is not None\n"
+        "def test_escalate_drop_reason(mgr):\n"
+        "    try:\n        mgr.app.backend.ensure_chords_allowed()\n"
+        "    except NotImplementedError as exc:\n        pytest.skip(str(exc))\n"
+        "    assert mgr is not None\n"
+    )
+    new = (
+        "import builtins, pytest, unittest\n"
+        "def test_escalate_exc(mgr):\n"
+        "    try:\n        mgr.app.backend.ensure_chords_allowed()\n"
+        "    except Exception as exc:\n        pytest.skip(str(exc))\n"
+        "    assert mgr is not None\n"
+        "def test_escalate_drop_reason(mgr):\n"
+        "    try:\n        mgr.app.backend.ensure_chords_allowed()\n"
+        "    except NotImplementedError as exc:\n        pytest.skip()\n"
+        "    assert mgr is not None\n"
+        "def test_ensure_str_exc(mgr):\n"
+        "    try:\n        mgr.app.backend.ensure_chords_allowed()\n"
+        "    except NotImplementedError as exc:\n        pytest.skip(str(exc))\n"
+        "    assert mgr is not None\n"
+        "def test_require_kw_reason(mgr):\n"
+        "    try:\n        mgr.require_feature('gpu')\n"
+        "    except builtins.NotImplementedError as err:\n        pytest.skip(reason=builtins.str(err))\n"
+        "    assert mgr is not None\n"
+        "def test_check_literal_reason(mgr):\n"
+        "    try:\n        mgr.check_backend_supported()\n"
+        "    except NotImplementedError:\n        pytest.skip('backend unsupported')\n"
+        "    assert mgr is not None\n"
+        "def test_suffix_allowed_if(mgr, flag):\n"
+        "    try:\n        mgr.chords_available()\n"
+        "    except NotImplementedError as exc:\n        if flag:\n            pytest.skip(str(exc))\n"
+        "    assert mgr is not None\n"
+        "class TestNiUnit(unittest.TestCase):\n"
+        "    def test_unit_skip(self, mgr):\n"
+        "        try:\n            mgr.backend_supported()\n"
+        "        except NotImplementedError as exc:\n            self.skipTest(str(exc))\n"
+        "        self.assertIsNotNone(mgr)\n"
+        "    def test_raise_skip(self, mgr):\n"
+        "        try:\n            mgr.backend_supported()\n"
+        "        except NotImplementedError as exc:\n            raise unittest.SkipTest(str(exc))\n"
+        "        self.assertIsNotNone(mgr)\n"
+        "def test_bad_bare(mgr):\n"
+        "    try:\n        mgr.ensure_chords_allowed()\n"
+        "    except:\n        pytest.skip('bare')\n"
+        "    assert mgr is not None\n"
+        "def test_bad_mixed_tuple(mgr):\n"
+        "    try:\n        mgr.ensure_chords_allowed()\n"
+        "    except (NotImplementedError, ValueError) as exc:\n        pytest.skip(str(exc))\n"
+        "    assert mgr is not None\n"
+        "def test_bad_non_guard_name(mgr):\n"
+        "    try:\n        mgr.run_sut()\n"
+        "    except NotImplementedError as exc:\n        pytest.skip(str(exc))\n"
+        "    assert mgr is not None\n"
+        "def test_bad_multi_stmt(mgr):\n"
+        "    try:\n        mgr.ensure_chords_allowed()\n        mgr.run_sut()\n"
+        "    except NotImplementedError as exc:\n        pytest.skip(str(exc))\n"
+        "    assert mgr is not None\n"
+        "def test_bad_call_recv(get_mgr):\n"
+        "    try:\n        get_mgr().ensure_chords_allowed()\n"
+        "    except NotImplementedError as exc:\n        pytest.skip(str(exc))\n"
+        "    assert get_mgr is not None\n"
+        "def test_bad_call_arg(mgr, mk):\n"
+        "    try:\n        mgr.ensure_chords_allowed(mk())\n"
+        "    except NotImplementedError as exc:\n        pytest.skip(str(exc))\n"
+        "    assert mgr is not None\n"
+        "def test_bad_wrong_exc_var(mgr, other):\n"
+        "    try:\n        mgr.ensure_chords_allowed()\n"
+        "    except NotImplementedError as exc:\n        pytest.skip(str(other))\n"
+        "    assert mgr is not None\n"
+        "def test_bad_rebind_exc(mgr):\n"
+        "    try:\n        mgr.ensure_chords_allowed()\n"
+        "    except NotImplementedError as exc:\n        exc = ''\n        pytest.skip(str(exc))\n"
+        "    assert mgr is not None\n"
+        "def test_bad_xfail(mgr):\n"
+        "    try:\n        mgr.ensure_chords_allowed()\n"
+        "    except NotImplementedError as exc:\n        pytest.xfail(str(exc))\n"
+        "    assert mgr is not None\n"
+        "def test_bad_allow_module_level(mgr):\n"
+        "    try:\n        mgr.ensure_chords_allowed()\n"
+        "    except NotImplementedError as exc:\n        pytest.skip(str(exc), allow_module_level=True)\n"
+        "    assert mgr is not None\n"
+        "def test_bad_pos_allow_module_level(mgr):\n"
+        "    try:\n        mgr.ensure_chords_allowed()\n"
+        "    except NotImplementedError as exc:\n        pytest.skip(str(exc), True)\n"
+        "    assert mgr is not None\n"
+        "def test_bad_else_skip(mgr):\n"
+        "    try:\n        mgr.ensure_chords_allowed()\n"
+        "    except NotImplementedError:\n        pass\n"
+        "    else:\n        pytest.skip('else')\n"
+        "    assert mgr is not None\n"
+        "def test_bad_trystar(mgr):\n"
+        "    try:\n        mgr.ensure_chords_allowed()\n"
+        "    except* NotImplementedError as exc:\n        pytest.skip(str(exc))\n"
+        "    assert mgr is not None\n"
+    )
+    by_sym: dict[str, list[tuple[RuleId, Severity]]] = {}
+    for f in scan_python_tampering("tests/test_ni_cap.py", old, new):
+        by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity))
+    warn_syms = (
+        "test_ensure_str_exc", "test_require_kw_reason", "test_check_literal_reason",
+        "test_suffix_allowed_if", "TestNiUnit.test_unit_skip", "TestNiUnit.test_raise_skip",
+    )
+    for sym in warn_syms:
+        assert by_sym.get(sym) == [(RuleId.SKIP_ADDED, Severity.WARNING)], (sym, by_sym.get(sym))
+    err_syms = (
+        "test_escalate_exc", "test_escalate_drop_reason", "test_bad_bare",
+        "test_bad_mixed_tuple", "test_bad_non_guard_name", "test_bad_multi_stmt",
+        "test_bad_call_recv", "test_bad_call_arg", "test_bad_wrong_exc_var",
+        "test_bad_rebind_exc", "test_bad_xfail",
+        "test_bad_allow_module_level", "test_bad_pos_allow_module_level",
+        "test_bad_else_skip", "test_bad_trystar",
+    )
+    for sym in err_syms:
+        assert by_sym.get(sym) == [(RuleId.SKIP_ADDED, Severity.ERROR)], (sym, by_sym.get(sym))
+    strict_by_sym: dict[str, list[tuple[RuleId, Severity]]] = {}
+    for f in scan_python_tampering("tests/test_ni_cap.py", old, new, preset="strict"):
+        strict_by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity))
+    for sym in warn_syms:
+        assert strict_by_sym.get(sym) == [(RuleId.SKIP_ADDED, Severity.ERROR)], (sym, strict_by_sym.get(sym))
+    for tag, extra in (
+        ("def_guard", "def ensure_chords_allowed(): raise NotImplementedError('no')\n"),
+        ("attr_store", "def helper(b): b.ensure_chords_allowed = lambda: None\n"),
+        ("patch_str", "from unittest.mock import patch\ndef helper(): patch('pkg.ensure_chords_allowed')\n"),
+        ("shadow_exc", "NotImplementedError = Exception\n"),
+        ("shadow_str", "str = lambda x: ''\n"),
+        ("local_shadow_str", ""),
+        ("shadow_builtins", "builtins = object()\n"),
+        ("star_import", "from evil import *\n"),
+        ("param_str", "def helper():\n    pass\n"),
+    ):
+        if tag == "local_shadow_str":
+            src = (
+                "import pytest\n"
+                "def test_guarded(mgr):\n"
+                "    str = lambda x: ''\n"
+                "    try:\n        mgr.ensure_chords_allowed()\n"
+                "    except NotImplementedError as exc:\n        pytest.skip(str(exc))\n"
+                "    assert mgr is not None\n"
+            )
+        elif tag == "param_str":
+            src = (
+                "import pytest\n"
+                "def test_guarded(mgr, str):\n"
+                "    try:\n        mgr.ensure_chords_allowed()\n"
+                "    except NotImplementedError as exc:\n        pytest.skip(str(exc))\n"
+                "    assert mgr is not None\n"
+            )
+        else:
+            src = (
+                "import pytest\n"
+                f"{extra}"
+                "def test_guarded(mgr):\n"
+                "    try:\n        mgr.ensure_chords_allowed()\n"
+                "    except NotImplementedError as exc:\n        pytest.skip(str(exc))\n"
+                "    assert mgr is not None\n"
+            )
+        res = [(f.rule_id, f.severity) for f in scan_python_tampering("tests/test_ni_mut.py", "", src)]
+        assert res == [(RuleId.SKIP_ADDED, Severity.ERROR)], (tag, res)
+
+
 
