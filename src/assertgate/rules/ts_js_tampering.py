@@ -175,9 +175,20 @@ def _skip_type(toks: list[Tok], pos: int, be: int, m: dict[int, int], is_ts: boo
     q = pos + (is_ts and pos < be and toks[pos].val == ":")
     while is_ts and q > pos and q < be and toks[q].val not in stops: q = _step(toks, q, m, is_ts)
     return q
+_RHS_BIN_OPS = frozenset({"&&", "||", "??", "?", ":", "+", "-", "*", "/", "%", "**", "===", "!==", "==", "!=", "<", "<=", ">", ">=", "&", "|", "^", "<<", ">>", ">>>"})
+_RHS_PREV_CONT = frozenset({",", "(", "[", "{", ".", "?.", "=>", "...", "!", "~"}) | _RHS_BIN_OPS | (_INC_ASSIGN_OPS - frozenset({"++", "--"}))
+_RHS_NEXT_CONT = frozenset({".", "?.", ":"}) | _RHS_BIN_OPS | (_INC_ASSIGN_OPS - frozenset({"++", "--"}))
+_RHS_PREV_KW, _RHS_NEXT_KW = frozenset({"in", "instanceof", "await", "typeof", "void", "delete", "new"}), frozenset({"in", "instanceof"})
+def _is_rhs_prev_cont(toks: list[Tok], idx: int, is_ts: bool) -> bool:
+    t = toks[idx]
+    return t.val in _RHS_PREV_CONT or (t.kind == "id" and _is_bare(toks, idx) and (t.val in _RHS_PREV_KW or (is_ts and t.val in ("as", "satisfies"))))
+def _is_rhs_next_cont(toks: list[Tok], idx: int, be: int, is_ts: bool) -> bool:
+    t = toks[idx]
+    if t.val in (".", "?.", ":") or (t.kind == "op" and t.val in _RHS_NEXT_CONT): return True
+    return t.kind == "id" and _is_bare(toks, idx) and (t.val in _RHS_NEXT_KW or (is_ts and t.val in ("as", "satisfies") and idx + 1 < be and toks[idx + 1].val not in (_INC_ASSIGN_OPS | frozenset({";", ",", ")", "}"}))))
 def _stmt_rhs_end(toks: list[Tok], start: int, be: int, m: dict[int, int], is_ts: bool) -> int:
     r = start
-    while r < be and toks[r].val not in (";", ",", ")", "}") and not (r > start and toks[r].line > toks[r - 1].line and toks[r - 1].val not in (",", "(", "[", "{", ".", "?.", "=>") and toks[r].val not in (".", "?.")): r = _step(toks, r, m, is_ts)
+    while r < be and toks[r].val not in (";", ",", ")", "}") and not (r > start and toks[r].line > toks[r - 1].line and not _is_rhs_prev_cont(toks, r - 1, is_ts) and not _is_rhs_next_cont(toks, r, be, is_ts)): r = _step(toks, r, m, is_ts)
     return r
 def _pattern_ids(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool) -> list[tuple[str, bool]]:
     if s >= e: return []
@@ -1113,7 +1124,6 @@ def _exit_hits(toks: list[Tok], m: dict[int, int], is_ts: bool, spans: list[tupl
             k += 1
         return al
     _scan(0, len(toks), (), base); return hits
-_TOCONTAIN_CONT = frozenset({".", "?.", "&&", "||", "??", "?", ":"})
 _EXPECT_MODS = frozenset({"vitest", "@jest/globals", "@playwright/test"})
 def _collect_str_fns(toks: list[Tok], m: dict[int, int], is_ts: bool) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     good: set[str] = set(); bad: set[str] = set(); imp: set[str] = set(); n, i = len(toks), 0
@@ -1215,10 +1225,11 @@ def _scan_str_consts_and_tocontain(toks: list[Tok], bs: int, be: int, m: dict[in
             else: consts.pop(nm, None)
             if t.val == "const" and _stmt_has_exit(toks, q + 1, re_, m, is_ts): saw_exit = True
             i = max(i + 1, re_ + (re_ < be and toks[re_].val == ";")); continue
-        if (not saw_exit and bare and t.val == "expect" and i + 8 < be and toks[i + 1].val == "(" and m.get(i + 1) == i + 3 and toks[i + 2].kind == "id"
+        stmt_start = i == bs or toks[i - 1].val in (";", "}") or (toks[i].line > toks[i - 1].line and not _is_rhs_prev_cont(toks, i - 1, is_ts))
+        if (not saw_exit and stmt_start and bare and t.val == "expect" and i + 8 < be and toks[i + 1].val == "(" and m.get(i + 1) == i + 3 and toks[i + 2].kind == "id"
             and toks[i + 4].val == "." and toks[i + 5].kind == "id" and toks[i + 5].val == "toContain" and toks[i + 6].val == "(" and toks[i + 7].kind == "str"):
             arg_end = i + 8 + (i + 8 < be and toks[i + 8].val == ","); end_i = arg_end + 1
-            if m.get(i + 6) == arg_end and (end_i >= be or toks[end_i].val == ";" or (toks[end_i].line > toks[end_i - 1].line and toks[end_i].val not in _TOCONTAIN_CONT)):
+            if m.get(i + 6) == arg_end and (end_i >= be or toks[end_i].val == ";" or (toks[end_i].line > toks[end_i - 1].line and toks[end_i].val != "," and not _is_rhs_next_cont(toks, end_i, be, is_ts))):
                 nm = toks[i + 2].val
                 if seen_decl[nm] == 1 and nm in consts and (lit := unquote_str(toks[i + 7])) is not None and lit and "\\" not in lit:
                     calls.setdefault(nm, Counter())[lit] += 1; i = end_i + (end_i < be and toks[end_i].val == ";"); continue
