@@ -1366,16 +1366,45 @@ def _collect_preserved_local_mocks(toks: list[Tok], m: dict[int, int], is_ts: bo
         if key in disq or not (names := imported.get(key)) or not f_list: continue
         if all(fb is not None and (ov := _preserving_orig_overrides(toks, fb[0], fb[1], m, is_ts)) is not None and not (ov & names) for fb in f_list): out.add(key)
     return out
+_TEST_DIR_SEGS = _SKIP_DIR_SEGS - {"src"}
+def _norm_key_segs(key: str) -> list[str]:
+    segs = [p for p in key.split("/") if p and p not in (".", "..", "@", "~") and p not in _SKIP_DIR_SEGS]
+    return [_NOISE_STEM_RE.sub("", p).lower() for p in segs]
+def _named_sut_key(path: str) -> str | None:
+    norm = posixpath.normpath(path.replace("\\", "/"))
+    raw_stem = _SRC_EXT_RE.sub("", _TEST_EXT_RE.sub("", posixpath.basename(norm)))
+    if not raw_stem or raw_stem.lower() == "index": return None
+    is_abs, dirs = norm.startswith("/"), [p for p in posixpath.dirname(norm).split("/") if p and p != "."]
+    while dirs and dirs[-1] in _TEST_DIR_SEGS: dirs.pop()
+    return (("/" if is_abs else "") + "/".join((*dirs, raw_stem))) if dirs else None
+def _is_other_named_mod(key: str, sut_stem: str, named_sut_key: str | None, local_imports: set[str], mocked_local: set[str]) -> bool:
+    if not named_sut_key or not key or sut_stem in _SKIP_DIR_SEGS or named_sut_key not in local_imports or named_sut_key in mocked_local:
+        return False
+    if key.startswith(("@/", "~/")) and ".." in key[2:].split("/"):
+        return False
+    k_low, s_low = key.lower(), named_sut_key.lower()
+    if k_low == s_low or k_low.startswith(s_low + "/"):
+        return False
+    spec_parent, sut_parent = _norm_parent_seg(key), _norm_parent_seg(named_sut_key)
+    if not spec_parent or not sut_parent or spec_parent == sut_stem or spec_parent == sut_parent:
+        return False
+    k_segs, s_segs = _norm_key_segs(key), _norm_key_segs(named_sut_key)
+    if not k_segs or len(s_segs) < 2:
+        return False
+    if (len(k_segs) <= len(s_segs) and s_segs[-len(k_segs) :] == k_segs) or (len(s_segs) <= len(k_segs) and k_segs[-len(s_segs) :] == s_segs):
+        return False
+    tail = (sut_parent, sut_stem)
+    return not any((k_segs[i], k_segs[i + 1]) == tail for i in range(len(k_segs) - 1))
 def _scan_ts_theater_with_sites(path: str, source: str, *, _parsed: tuple[list[Tok], list[Comment], dict[int, int]] | None = None) -> tuple[list[Finding], dict[int, tuple[int, int]]]:
     """Scan TS/JS tests and return findings alongside per-finding hollow assertion line spans."""
     if _parsed is None: toks, comments = tokenize_ts(source); m = match_delims(toks)
     else: toks, comments, m = _parsed
-    is_ts, sut_stem, index_sut_key, base_dir = is_ts_path(path), norm_mod_stem(path), _index_sut_key(path), posixpath.dirname(path.replace("\\", "/"))
+    is_ts, sut_stem, index_sut_key, named_sut_key, base_dir = is_ts_path(path), norm_mod_stem(path), _index_sut_key(path), _named_sut_key(path), posixpath.dirname(path.replace("\\", "/"))
     findings, reasoned, only_reasoned = scan_ts_allows(path, comments); local_imports, mocked, _, _ = _collect_imports_and_mocks(toks, m, is_ts, base_dir)
     site_spans: dict[int, tuple[int, int]] = {}
     mocked_local, emitted_sut = {key for _, spec, key, _ in mocked if spec.startswith(_LOCAL_PREF) and key}, set()
     for ln, spec, key, stem in mocked:
-        if spec.startswith(_LOCAL_PREF) and len(sut_stem) >= 3 and stem == sut_stem and not _is_other_index_mod(key, sut_stem, index_sut_key, local_imports, mocked_local): emitted_sut.add(key); (None if _is_allowed(ln, reasoned, only_reasoned) else findings.append(Finding(RuleId.SUT_MOCKING, Severity.ERROR, path, ln, f"mocks test target '{spec}'", "<module>")))
+        if spec.startswith(_LOCAL_PREF) and len(sut_stem) >= 3 and stem == sut_stem and not _is_other_index_mod(key, sut_stem, index_sut_key, local_imports, mocked_local) and not _is_other_named_mod(key, sut_stem, named_sut_key, local_imports, mocked_local): emitted_sut.add(key); (None if _is_allowed(ln, reasoned, only_reasoned) else findings.append(Finding(RuleId.SUT_MOCKING, Severity.ERROR, path, ln, f"mocks test target '{spec}'", "<module>")))
     mocked_all = mocked_local - (_collect_preserved_local_mocks(toks, m, is_ts, base_dir) if local_imports and local_imports <= mocked_local and local_imports != emitted_sut else set())
     if local_imports and local_imports <= mocked_all and local_imports != emitted_sut and not _is_allowed((last_ln := max(ln for ln, spec, key, _ in mocked if spec.startswith(_LOCAL_PREF) and key in local_imports)), reasoned, only_reasoned): findings.append(Finding(RuleId.SUT_MOCKING, Severity.ERROR, path, last_ln, f"all local imports mocked ({len(local_imports)}/{len(local_imports)})", "<module>"))
     blk_h = _assert_globals_mutated(toks, m, is_ts); fmut = set() if blk_h else _file_mutated_names(toks, m, is_ts); top_h = _collect_outer_helpers(toks, 0, len(toks), m, is_ts, None, fmut, blk_h); st_roots = _supertest_roots(toks, m, is_ts, mocked)
