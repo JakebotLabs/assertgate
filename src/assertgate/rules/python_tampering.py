@@ -1347,6 +1347,56 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
         return out_ne
     def _blank_local(names: set[str] | frozenset[str], aliases_map: dict[str, str], fns_map: dict) -> None:
         for nm in names: aliases_map[nm] = ""; fns_map.pop(nm, None)
+    def _must_skip(stmts: list[ast.stmt], base: dict[str, str], raised_skips: frozenset[str]) -> bool:
+        cur_a = dict(base)
+        for st in stmts:
+            if isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
+                ch, res = _resolve_or_self(st.value.func, cur_a)
+                if (res in _SKIP_CALLS and res not in raised_skips) or ch == "self.skipTest": return True
+            elif isinstance(st, ast.Return):
+                if isinstance(st.value, ast.Call):
+                    ch, res = _resolve_or_self(st.value.func, cur_a)
+                    if (res in _SKIP_CALLS and res not in raised_skips) or ch == "self.skipTest": return True
+                return False
+            elif isinstance(st, (ast.Break, ast.Continue)):
+                return False
+            elif isinstance(st, ast.Raise):
+                if st.exc is not None:
+                    exc_fn = st.exc.func if isinstance(st.exc, ast.Call) else st.exc
+                    res = _resolve(exc_fn, cur_a)
+                    if (res in _SKIP_EXC_CALLS and _SKIP_EXC_CALLS[res] not in raised_skips) or (res in _SKIP_CALLS and res not in raised_skips): return True
+                return False
+            elif isinstance(st, ast.If):
+                if _bool_val(st.test, True):
+                    if _must_skip(st.body, cur_a, raised_skips): return True
+                elif _bool_val(st.test, False):
+                    if _must_skip(st.orelse, cur_a, raised_skips): return True
+                elif st.orelse and _must_skip(st.body, cur_a, raised_skips) and _must_skip(st.orelse, cur_a, raised_skips):
+                    return True
+                cur_a.update({k: "" for k in _bb(st)})
+            elif isinstance(st, _COMPOUND):
+                cur_a.update({k: "" for k in _bb(st)})
+            else:
+                _apply_alias(cur_a, st)
+        return False
+    def _has_branch_work(stmts: list[ast.stmt], base: dict[str, str], raised_skips: frozenset[str]) -> bool:
+        cur_a = dict(base)
+        for st in stmts:
+            if isinstance(st, _FN_CLS):
+                cur_a[st.name] = ""; continue
+            if isinstance(st, ast.Raise): continue
+            if isinstance(st, ast.Assert): return True
+            if isinstance(st, ast.If):
+                if _has_branch_work(st.body, cur_a, raised_skips) or _has_branch_work(st.orelse, cur_a, raised_skips): return True
+                cur_a.update({k: "" for k in _bb(st)}); continue
+            if isinstance(st, _COMPOUND):
+                if any(_has_branch_work(sub, cur_a, raised_skips) for attr in ("body", "orelse", "finalbody") if isinstance(sub := getattr(st, attr, None), list)): return True
+                if any(_has_branch_work(h.body, {**cur_a, h.name: ""} if h.name else cur_a, raised_skips) for h in getattr(st, "handlers", ())): return True
+                if any(_has_branch_work(mc.body, _case_aliases(cur_a, mc.pattern), raised_skips) for mc in getattr(st, "cases", ())): return True
+                cur_a.update({k: "" for k in _bb(st)}); continue
+            if any(isinstance(nd, ast.Call) and not (((ch_res := _resolve_or_self(nd.func, cur_a))[1] in _SKIP_CALLS and ch_res[1] not in raised_skips) or ch_res[0] == "self.skipTest") for nd in ast.walk(st)): return True
+            _apply_alias(cur_a, st)
+        return False
     def walk(stmts: list[ast.stmt], base: dict[str, str], local_env: dict[str, ast.expr], outer_fns: dict, scope_gn: set[str], top_level: bool, cond_skip: bool = False, cur_tainted: set[str] | None = None, cur_std_blk_fn=_fn_std_blk, raised_skips: frozenset[str] = frozenset(), opt_rb_fn=None) -> bool:
         nonlocal asserts, raises, skips, uncond_skips, taut, eff_checks, eff_raises, eff_strong; aliases = dict(base); cur_env = dict(local_env); fns = dict(outer_fns); taint = set(param_names) if cur_tainted is None else cur_tainted; used_taint = False; cur_opt_rb_fn = opt_rb_fn or _fn_opt_rb
         for s in stmts:
@@ -1470,7 +1520,10 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                 if top_level and not cond_skip and not bad_cond and is_rt and len(s.body) == 1 and not s.orelse and isinstance(s.body[0], ast.Expr) and isinstance(sk_c := s.body[0].value, ast.Call):
                     cal_a = {**aliases, **{k: "" for k in fn_rebound}}; sch, sres = _resolve_or_self(sk_c.func, cal_a)
                     if (sres == "pytest.skip" or sch == "self.skipTest") and _has_reason_arg(sk_c) and (cs := _cond_canon(s.test, cal_a, mut_roots)): cond_sigs.append(cs)
-                used_taint |= walk(s.body, aliases, cur_env, dict(fns), scope_gn, False, cond_skip or is_rt, bt, cur_std_blk_fn, raised_skips, cur_opt_rb_fn) | walk(s.orelse, aliases, cur_env, dict(fns), scope_gn, False, cond_skip, et, cur_std_blk_fn, raised_skips, cur_opt_rb_fn)
+                both_skip = (not cond_skip and is_rt and bool(s.orelse) and _must_skip(s.body, aliases, raised_skips) and _must_skip(s.orelse, aliases, raised_skips))
+                body_cond = cond_skip or (is_rt and not both_skip)
+                else_cond = cond_skip or (is_rt and bool(s.orelse) and not both_skip and _has_branch_work(s.body, aliases, raised_skips))
+                used_taint |= walk(s.body, aliases, cur_env, dict(fns), scope_gn, False, body_cond, bt, cur_std_blk_fn, raised_skips, cur_opt_rb_fn) | walk(s.orelse, aliases, cur_env, dict(fns), scope_gn, False, else_cond, et, cur_std_blk_fn, raised_skips, cur_opt_rb_fn)
                 taint.clear(); taint.update(bt | et); bb = _bb(s); [fns.pop(k, None) for k in bb]; (fn_rebound.update(bb) if top_level else None)
             elif isinstance(s, _COMPOUND):
                 used_taint |= any(invoke(ex, fns, cur_opt_rb_fn) | _loads_tainted(ex, taint) for attr in ("test", "subject") if (ex := getattr(s, attr, None)) is not None); merged = set(taint)
