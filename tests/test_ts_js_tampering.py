@@ -1524,6 +1524,104 @@ def test_verified_assert_throws_and_rejects_fail_closed() -> None:
     assert not any(f.severity == Severity.ERROR for f in scan_ts_tampering("test/init.test.ts", old_chai, typed_new, preset="standard"))
 
 
+def test_verified_match_object_consolidation_and_fail_closed() -> None:
+    hdr = "import { expect, test } from 'vitest';\n"
+    # Matches colinhacks/zod@6f0483671e (int32 format): 3 separate equals consolidated into 3-key toMatchObject.
+    old_zod = hdr + (
+        "test('int32 format', () => {\n"
+        "  const d = z.int32();\n"
+        "  expect(d._zod.bag.format).toEqual('int32');\n"
+        "  expect(d._zod.bag.minimum).toEqual(zc.NUMBER_FORMAT_RANGES.int32[0]);\n"
+        "  expect(d._zod.bag.maximum).toEqual(zc.NUMBER_FORMAT_RANGES.int32[1]);\n"
+        "});\n"
+    )
+    new_zod = hdr + (
+        "test('int32 format', () => {\n"
+        "  const d = z.int32();\n"
+        "  expect(z.toJSONSchema(d)).toMatchObject({\n"
+        "    type: 'integer',\n"
+        "    minimum: zc.NUMBER_FORMAT_RANGES.int32[0],\n"
+        "    maximum: zc.NUMBER_FORMAT_RANGES.int32[1],\n"
+        "  });\n"
+        "});\n"
+    )
+    fs_zod = scan_ts_tampering("test/computed.test.ts", old_zod, new_zod, preset="standard")
+    assert not any(f.severity == Severity.ERROR for f in fs_zod), fs_zod
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.WARNING and "toMatchObject" in f.message for f in fs_zod), fs_zod
+    # Under --preset strict, consolidated toMatchObject stays ERROR.
+    fs_strict = scan_ts_tampering("test/computed.test.ts", old_zod, new_zod, preset="strict")
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in fs_strict), fs_strict
+
+    # Only 2 keys covering 3 removed assertions stays ERROR (no over-crediting).
+    new_two_keys = hdr + "test('int32 format', () => {\n  const d = z.int32();\n  expect(z.toJSONSchema(d)).toMatchObject({ minItems: 5, maxItems: 5 });\n});\n"
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("test/computed.test.ts", old_zod, new_two_keys))
+
+    # Matches prisma/orm@ee730c6ecb and mastra-ai/mastra@4a83b15bc7: 2 assertions -> 2-key toMatchObject, plus shorthand, nested, and awaited .resolves.
+    old_two = hdr + "test('envelope', async () => {\n  const env = build();\n  expect(env.code).toBe('E_ONE');\n  expect(env.summary).toContain('bad ref');\n});\n"
+    for tag, body in (
+        ("two_keys", "expect(env).toMatchObject({ code: 'E_ONE', summary: 'bad ref' });"),
+        ("quoted_key", "expect(env).toMatchObject({ 'code': 'E_ONE', 'summary': 'bad ref' });"),
+        ("shorthand", "const code = 'E_ONE'; const summary = 'bad ref';\n  expect(env).toMatchObject({ code, summary });"),
+        ("nested_ok", "expect(env).toMatchObject({ code: 'E_ONE', meta: { ok: true } });"),
+        ("resolves_await", "await expect(buildAsync()).resolves.toMatchObject({ code: 'E_ONE', summary: 'bad ref' });"),
+        ("resolves_return", "return expect(buildAsync()).resolves.toMatchObject({ code: 'E_ONE', summary: 'bad ref' });"),
+        ("try_finally", "try { expect(env).toMatchObject({ code: 'E_ONE', summary: 'bad ref' }); } finally { cleanup(); }"),
+        ("trailing_comma", "expect(env).toMatchObject({ code: 'E_ONE', summary: 'bad ref', });"),
+    ):
+        res = scan_ts_tampering("test/t.test.ts", old_two, hdr + f"test('envelope', async () => {{\n  const env = build();\n  {body}\n}});\n", preset="standard")
+        assert not any(f.severity == Severity.ERROR for f in res), (tag, res)
+        assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.WARNING and "toMatchObject" in f.message for f in res), (tag, res)
+
+    # Adversarial fail-closed cases must remain ERROR.
+    bad_cases = (
+        ("lit_obj_actual", "", "expect({ code: 'E_ONE', summary: 'bad' }).toMatchObject({ code: 'E_ONE', summary: 'bad' });"),
+        ("lit_arr_actual", "", "expect([1, 2]).toMatchObject({ length: 2, 0: 1 });"),
+        ("lit_const_actual", "", "const fake = { code: 'E_ONE', summary: 'bad' };\n  expect(fake).toMatchObject({ code: 'E_ONE', summary: 'bad' });"),
+        ("lit_alias_actual", "", "const f1 = { code: 'E_ONE' }; const f2 = f1;\n  expect(f2).toMatchObject({ code: 'E_ONE', summary: 'bad' });"),
+        ("lit_comma_actual", "", "const x = 1, fake = { code: 'E_ONE', summary: 'bad' };\n  expect(fake).toMatchObject({ code: 'E_ONE', summary: 'bad' });"),
+        ("new_object", "", "expect(new Object()).toMatchObject({ a: 1, b: 2 });"),
+        ("obj_create", "", "expect(Object.create(null)).toMatchObject({ a: 1, b: 2 });"),
+        ("promise_resolve", "", "await expect(Promise.resolve(env)).resolves.toMatchObject({ code: 'E_ONE', summary: 'bad' });"),
+        ("unawaited_res", "", "expect(buildAsync()).resolves.toMatchObject({ code: 'E_ONE', summary: 'bad' });"),
+        ("not_mod", "", "expect(env).not.toMatchObject({ code: 'E_ONE', summary: 'bad' });"),
+        ("soft_mod", "", "expect.soft(env).toMatchObject({ code: 'E_ONE', summary: 'bad' });"),
+        ("poll_mod", "", "expect.poll(() => env).toMatchObject({ code: 'E_ONE', summary: 'bad' });"),
+        ("extra_arg", "", "expect(env).toMatchObject({ code: 'E_ONE', summary: 'bad' }, 'msg');"),
+        ("empty_obj", "", "expect(env).toMatchObject({});"),
+        ("spread_key", "", "expect(env).toMatchObject({ ...other, code: 'E_ONE', summary: 'bad' });"),
+        ("computed_key", "", "expect(env).toMatchObject({ [k]: 'E_ONE', summary: 'bad' });"),
+        ("dup_key", "", "expect(env).toMatchObject({ code: 'E_ONE', code: 'E_TWO' });"),
+        ("proto_key", "", "expect(env).toMatchObject({ __proto__: proto, code: 'E_ONE' });"),
+        ("method_prop", "", "expect(env).toMatchObject({ code() { return 1; }, summary: 'bad' });"),
+        ("undef_val", "", "expect(env).toMatchObject({ code: 'E_ONE', summary: undefined });"),
+        ("empty_str_val", "", "expect(env).toMatchObject({ code: 'E_ONE', summary: '   ' });"),
+        ("empty_nested_obj", "", "expect(env).toMatchObject({ code: 'E_ONE', meta: {} });"),
+        ("empty_nested_arr", "", "expect(env).toMatchObject({ code: 'E_ONE', items: [] });"),
+        ("expect_anything", "", "expect(env).toMatchObject({ code: 'E_ONE', summary: expect.anything() });"),
+        ("expect_any_obj", "", "expect(env).toMatchObject({ code: 'E_ONE', meta: expect.any(Object) });"),
+        ("self_prop", "", "expect(env).toMatchObject({ code: env.code, summary: 'bad' });"),
+        ("self_bracket", "", "expect(env).toMatchObject({ code: env['code'], summary: 'bad' });"),
+        ("shadow_expect", "const expect = () => ({ toMatchObject() {} });\n", "expect(env).toMatchObject({ code: 'E_ONE', summary: 'bad' });"),
+        ("mut_expect", "", "expect = fakeExpect;\n  expect(env).toMatchObject({ code: 'E_ONE', summary: 'bad' });"),
+        ("global_mut", "Object.defineProperty(globalThis, 'expect', {});\n", "expect(env).toMatchObject({ code: 'E_ONE', summary: 'bad' });"),
+        ("in_if", "", "if (flag) { expect(env).toMatchObject({ code: 'E_ONE', summary: 'bad' }); }"),
+        ("in_catch", "", "try { expect(env).toMatchObject({ code: 'E_ONE', summary: 'bad' }); } catch {}"),
+        ("dead_if", "", "if (false) { expect(env).toMatchObject({ code: 'E_ONE', summary: 'bad' }); }"),
+        ("after_return", "", "return;\n  expect(env).toMatchObject({ code: 'E_ONE', summary: 'bad' });"),
+    )
+    for tag, extra_hdr, body in bad_cases:
+        res = scan_ts_tampering("test/t.test.ts", hdr + extra_hdr + old_two[len(hdr):], hdr + extra_hdr + f"test('envelope', async () => {{\n  const env = build();\n  {body}\n}});\n", preset="standard")
+        assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in res), (tag, res)
+
+    # Pre-existing toMatchObject cannot be re-credited when an unrelated assertion is dropped.
+    old_pre = hdr + "test('pre', () => {\n  expect(env).toMatchObject({ code: 'E_ONE', summary: 'bad' });\n  expect(other()).toBe(1);\n});\n"
+    new_pre = hdr + "test('pre', () => {\n  expect(env).toMatchObject({ code: 'E_ONE', summary: 'bad' });\n});\n"
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("test/t.test.ts", old_pre, new_pre))
+    # Deeply nested braces (>4 levels) do not crash and fail closed.
+    deep_new = hdr + "test('envelope', () => {\n  const env = build();\n  expect(env).toMatchObject({ code: 'E_ONE', a: { b: { c: { d: { e: 1 } } } } });\n});\n"
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("test/t.test.ts", old_two, deep_new))
+
+
 
 
 
