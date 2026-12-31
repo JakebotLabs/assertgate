@@ -556,12 +556,6 @@ def test_index_test_distinct_parent_mock_is_not_sut() -> None:
             "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
         ),
         (
-            "apps/server/src/router-hono/internal-rpc.test.ts",
-            "vi.mock('@/envs/internalRpc');\n"
-            "import { createInternalRpc } from './internal-rpc';\n"
-            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
-        ),
-        (
             "apps/server/src/router-hono/internal-rpc/index.test.ts",
             "vi.mock('@/envs/internalRpc');\n"
             "import type { Rpc } from './index';\n"
@@ -572,8 +566,6 @@ def test_index_test_distinct_parent_mock_is_not_sut() -> None:
         assert scan_ts_theater(path, src) == [], (path, src)
     for path, src in bad_cases:
         assert _rules(scan_ts_theater(path, src)) == {RuleId.SUT_MOCKING}, (path, src)
-
-
 def test_partial_import_original_preserving_named_imports() -> None:
     clean_cases = [
         (
@@ -675,8 +667,6 @@ def test_partial_import_original_preserving_named_imports() -> None:
         assert scan_ts_theater(path, src) == [], (path, src)
     for path, src in bad_cases:
         assert _rules(scan_ts_theater(path, src)) == {RuleId.SUT_MOCKING}, (path, src)
-
-
 def test_node_test_planned_reachability_ok() -> None:
     clean_cases = [
         # Callback reachability with string literal message under t.plan(N).
@@ -766,6 +756,150 @@ def test_node_test_planned_reachability_ok() -> None:
     for src in do_cases:
         assert _rules(scan_ts_theater("test/app.test.js", src)) == {RuleId.MOCK_ONLY_THEATER}, src
 
+
+def test_named_test_distinct_parent_mock_is_not_sut() -> None:
+    clean_cases = [
+        # Alias mock in a distinct directory while real sibling ../video is imported unmocked.
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { videoWebhook } from '../video';\n"
+            "vi.mock('@/server/services/generation/video', () => ({ VideoGenerationService: vi.fn() }));\n"
+            "it('runs', () => { expect(videoWebhook()).toBeDefined(); });\n",
+        ),
+        # Co-located test importing ./video while mocking distinct alias/relative collaborators.
+        (
+            "apps/server/src/router-hono/webhooks/handlers/video.test.ts",
+            "import { videoWebhook } from './video';\n"
+            "vi.mock('~/server/services/generation/video');\n"
+            "vi.mock('../../services/video');\n"
+            "it('runs', () => { expect(videoWebhook()).toBeDefined(); });\n",
+        ),
+        # Importing collaborator alongside mocked collaborator still preserves unmocked sibling SUT.
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { videoWebhook } from '../video';\n"
+            "import { VideoGenerationService } from '@/server/services/generation/video';\n"
+            "vi.mock('@/server/services/generation/video');\n"
+            "it('runs', () => { expect(videoWebhook(VideoGenerationService)).toBeDefined(); });\n",
+        ),
+        # Distinct parent remains clean even when parent directory shares the module stem.
+        (
+            "apps/server/src/features/video/__tests__/video.test.ts",
+            "import { videoFeature } from '../video';\n"
+            "vi.mock('@/server/services/generation/video');\n"
+            "it('runs', () => { expect(videoFeature()).toBeDefined(); });\n",
+        ),
+        # tests/ directory next to sibling SUT module and extension-qualified import.
+        (
+            "src/a/tests/video.test.ts",
+            "import { video } from '../video.ts';\n"
+            "vi.mock('@/b/video');\n"
+            "it('runs', () => { expect(video()).toBeDefined(); });\n",
+        ),
+        # Hyphen/camel normalization on parent dirs remains distinct.
+        (
+            "apps/server/src/router-hono/internal-rpc.test.ts",
+            "import { createInternalRpc } from './internal-rpc';\n"
+            "vi.mock('@/envs/internalRpc');\n"
+            "it('runs', () => { expect(createInternalRpc()).toBeDefined(); });\n",
+        ),
+    ]
+    bad_cases = [
+        # Direct, subpath, index, and extension mocks of the sibling SUT.
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { videoWebhook } from '../video';\nvi.mock('../video');\n",
+        ),
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { videoWebhook } from '../video';\nvi.mock('../video.js');\n",
+        ),
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { videoWebhook } from '../video';\nvi.mock('../video/index');\n",
+        ),
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { videoWebhook } from '../video';\nvi.mock('../video/video');\n",
+        ),
+        # Same-directory helper inside __tests__/ shares normalized parent 'handlers'.
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { videoWebhook } from '../video';\nvi.mock('./video');\n",
+        ),
+        # Alias suffix, full path, /src/index, subpath child, and case-variation SUT aliases.
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { videoWebhook } from '../video';\nvi.mock('@/router-hono/webhooks/handlers/video');\n",
+        ),
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { videoWebhook } from '../video';\nvi.mock('~/router-hono/webhooks/Handlers/video');\n",
+        ),
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { videoWebhook } from '../video';\nvi.mock('@/apps/server/src/router-hono/webhooks/handlers/video');\n",
+        ),
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { videoWebhook } from '../video';\nvi.mock('@/router-hono/webhooks/handlers/video/src/index');\n",
+        ),
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { videoWebhook } from '../video';\nvi.mock('@/handlers/video/sub/video');\n",
+        ),
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { videoWebhook } from '../video';\nvi.mock('@/a/handlers/src/video');\n",
+        ),
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { videoWebhook } from '../video';\nvi.mock('@/../services/video');\n",
+        ),
+        # Ambiguous leaf-only / src-only alias and absolute path suffix.
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { videoWebhook } from '../video';\nvi.mock('@/video');\n",
+        ),
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { videoWebhook } from '../video';\nvi.mock('@/src/video');\n",
+        ),
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { videoWebhook } from '../video';\nvi.mock('/workspace/apps/server/src/router-hono/webhooks/handlers/video');\n",
+        ),
+        # Missing unmocked sibling import, type-only import, or mocking sibling alongside alias mock.
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { VideoGenerationService } from '@/server/services/generation/video';\n"
+            "vi.mock('@/server/services/generation/video');\n",
+        ),
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import type { VideoHandler } from '../video';\n"
+            "vi.mock('@/server/services/generation/video');\n",
+        ),
+        (
+            "apps/server/src/router-hono/webhooks/handlers/__tests__/video.test.ts",
+            "import { videoWebhook } from '../video';\n"
+            "vi.mock('../video');\n"
+            "vi.mock('@/server/services/generation/video');\n",
+        ),
+        # No non-skip parent segment on test file (src/video.test.ts) or skip-dir stem fails closed.
+        (
+            "src/video.test.ts",
+            "import { video } from './video';\nvi.mock('@/services/video');\n",
+        ),
+        (
+            "src/features/src.test.ts",
+            "import { src } from './src';\nvi.mock('@/services/src');\n",
+        ),
+    ]
+    for path, src in clean_cases:
+        assert scan_ts_theater(path, src) == [], (path, src)
+    for path, src in bad_cases:
+        assert _rules(scan_ts_theater(path, src)) == {RuleId.SUT_MOCKING}, (path, src)
 
 
 
