@@ -1318,5 +1318,108 @@ def test_tobedefined_consolidated_into_keys_equality() -> None:
     assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in res_dup), res_dup
 
 
+def test_verified_throws_replaces_assertions_and_fail_closed() -> None:
+    hdr = "import { expect, it } from 'vitest';\n"
+    # Non-trivial regex matcher credits 2 (2 -> 0 assertions, 0 -> 1 throws), matching prisma/orm@f3cc8f06.
+    old_rx = hdr + (
+        "it('fails on drift', () => {\n"
+        "  const res = mapNode(issue, ctx);\n"
+        "  expect(res.ok).toBe(false);\n"
+        "  expect(res.failure.summary).toMatch(/unhandled table-attribute drift/i);\n"
+        "});\n"
+    )
+    new_rx = hdr + (
+        "it('fails on drift', () => {\n"
+        "  expect(() => mapNode(issue, ctx)).toThrow(/unhandled table-attribute drift/i);\n"
+        "});\n"
+    )
+    fs_rx = scan_ts_tampering("test/planner.test.ts", old_rx, new_rx, preset="standard")
+    assert not any(f.severity == Severity.ERROR for f in fs_rx), fs_rx
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.WARNING and "throws check" in f.message for f in fs_rx), fs_rx
+
+    # try { ... } finally { ... } (no catch) with expect.objectContaining credits, matching firecrawl@72ce11f2.
+    old_fin = hdr + (
+        "it('reports providers', () => {\n"
+        "  try {\n"
+        "    expect(k.enabled()).toBe(false);\n"
+        "    expect(k.getModel('m').provider).toBe('openai.responses');\n"
+        "  } finally {\n"
+        "    k.cleanup();\n"
+        "  }\n"
+        "});\n"
+    )
+    new_fin = hdr + (
+        "it('reports providers', () => {\n"
+        "  try {\n"
+        "    expect(k.enabled()).toBe(false);\n"
+        "    expect(() => k.getModel('m')).toThrow(expect.objectContaining({ code: 'LLM_NOT_CONFIGURED' }));\n"
+        "  } finally {\n"
+        "    k.cleanup();\n"
+        "  }\n"
+        "});\n"
+    )
+    fs_fin = scan_ts_tampering("test/generic-ai.test.ts", old_fin, new_fin, preset="standard")
+    assert not any(f.severity == Severity.ERROR for f in fs_fin), fs_fin
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.WARNING and "throws check" in f.message for f in fs_fin), fs_fin
+
+    # Positive variants: string literal, toThrowError, awaited/returned rejects, stringContaining, stringMatching.
+    for tag, new_body in (
+        ("str", "expect(() => call()).toThrow('boom error');"),
+        ("err_alias", "expect(() => call()).toThrowError('boom error');"),
+        ("await_rej", "await expect(callAsync()).rejects.toThrow('boom error');"),
+        ("ret_rej", "return expect(callAsync()).rejects.toThrow(/boom error/i);"),
+        ("str_contain", "expect(() => call()).toThrow(expect.stringContaining('boom'));"),
+        ("str_match", "expect(() => call()).toThrow(expect.stringMatching(/boom/i));"),
+    ):
+        new_v = hdr + f"it('fails on drift', async () => {{\n  {new_body}\n}});\n"
+        res = scan_ts_tampering("test/t.test.ts", old_rx, new_v, preset="standard")
+        assert not any(f.severity == Severity.ERROR for f in res), (tag, res)
+        assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.WARNING for f in res), (tag, res)
+
+    # Zero-arg toThrow credits 1 only (2 -> 1 warns, 2 -> 0 stays ERROR).
+    old_one = hdr + "it('t', () => {\n  const a = run();\n  expect(a).toBe(1);\n  expect(b()).toBe(2);\n});\n"
+    new_one = hdr + "it('t', () => {\n  expect(b()).toBe(2);\n  expect(() => run()).toThrow();\n});\n"
+    assert not any(f.severity == Severity.ERROR for f in scan_ts_tampering("test/t.test.ts", old_one, new_one))
+    new_zero = hdr + "it('t', () => {\n  expect(() => run()).toThrow();\n});\n"
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("test/t.test.ts", old_one, new_zero))
+
+    # Fail-closed adversarial variants must remain blocking ERROR.
+    bad_cases = (
+        ("empty_cb", "", "expect(() => {}).toThrow('boom error');"),
+        ("self_throw", "", "expect(() => { throw new Error('boom'); }).toThrow('boom');"),
+        ("nested_throw", "", "expect(() => { const f = () => { throw new Error('b'); }; f(); }).toThrow('boom');"),
+        ("async_sync", "", "expect(async () => call()).toThrow('boom error');"),
+        ("bare_call", "", "expect(call()).toThrow('boom error');"),
+        ("promise_reject", "", "await expect(Promise.reject(new Error('boom'))).rejects.toThrow('boom');"),
+        ("unawaited_rej", "", "expect(callAsync()).rejects.toThrow('boom error');"),
+        ("in_catch", "", "try { expect(() => call()).toThrow('boom error'); } catch {}"),
+        ("dead_if", "", "if (false) { expect(() => call()).toThrow('boom error'); }"),
+        ("after_return", "", "return;\nexpect(() => call()).toThrow('boom error');"),
+        ("nested_fn", "", "function h() { expect(() => call()).toThrow('boom error'); }"),
+        ("alt_regex", "", "expect(() => call()).toThrow(/foo|bar/);"),
+        ("trivial_regex", "", "expect(() => call()).toThrow(/.*/);"),
+        ("generic_error", "", "expect(() => call()).toThrow(Error);"),
+        ("empty_obj", "", "expect(() => call()).toThrow(expect.objectContaining({}));"),
+        ("any_obj", "", "expect(() => call()).toThrow(expect.objectContaining({ code: expect.anything() }));"),
+        ("spread_obj", "", "expect(() => call()).toThrow(expect.objectContaining({ ...x, code: 'BOOM' }));"),
+        ("shadow_expect", "const expect = () => ({ toThrow() {} });\n", "expect(() => call()).toThrow('boom error');"),
+        ("mut_expect", "", "expect = fakeExpect;\nexpect(() => call()).toThrow('boom error');"),
+        ("global_mut", "Object.defineProperty(globalThis, 'expect', {});\n", "expect(() => call()).toThrow('boom error');"),
+        ("neg_not", "", "expect(() => call()).not.toThrow('boom error');"),
+        ("soft_mod", "", "expect.soft(() => call()).toThrow('boom error');"),
+        ("no_call_in_cb", "", "expect(() => 123).toThrow('boom error');"),
+    )
+    for tag, extra_hdr, body in bad_cases:
+        new_bad = hdr + extra_hdr + f"it('fails on drift', async () => {{\n  {body}\n}});\n"
+        res = scan_ts_tampering("test/t.test.ts", old_rx, new_bad, preset="standard")
+        assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in res), (tag, res)
+
+    # Pre-existing throw count prevents gaining credit from unchanged count.
+    old_pre = hdr + "it('t', () => {\n  expect(() => a()).toThrow();\n  expect(b()).toBe(1);\n  expect(c()).toBe(2);\n});\n"
+    new_pre = hdr + "it('t', () => {\n  expect(() => a()).toThrow('specific error');\n});\n"
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("test/t.test.ts", old_pre, new_pre))
+
+
+
 
 

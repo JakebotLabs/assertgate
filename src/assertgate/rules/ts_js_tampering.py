@@ -1498,6 +1498,125 @@ def _tobedefined_keys_eq_credit(
                     for k in hits: del left_old[k]
                     break
     return credit
+_REGEX_PROBES = ("", " ", "a", "b", "0", "x", "1", "Z", "\n")
+_JS_RX_FLAGS = frozenset("gimsuyd")
+_THROW_MATCHERS = frozenset({"toThrow", "toThrowError"})
+def _parse_js_regex_nontrivial(tok: Tok) -> bool:
+    if tok.kind != "regex" or not tok.val.startswith("/") or (end := tok.val.rfind("/")) <= 1: return False
+    pat, raw_flags = tok.val[1:end], tok.val[end + 1 :]
+    if len(pat.strip()) < 2 or not all(ch in _JS_RX_FLAGS for ch in raw_flags): return False
+    esc = in_cls = False
+    for ch in pat:
+        if esc: esc = False; continue
+        if ch == "\\": esc = True; continue
+        if ch == "[" and not in_cls: in_cls = True
+        elif ch == "]" and in_cls: in_cls = False
+        elif ch == "|" and not in_cls: return False
+    flags = (re.I if "i" in raw_flags else 0) | (re.M if "m" in raw_flags else 0) | (re.S if "s" in raw_flags else 0)
+    try: rx = re.compile(pat, flags)
+    except re.error: return False
+    return all(rx.search(s) is None for s in _REGEX_PROBES)
+def _is_nontrivial_throw_arg(tok: Tok) -> bool:
+    return ((s := _plain_str_lit(tok)) is not None and len(s.strip()) >= 2) or _parse_js_regex_nontrivial(tok)
+def _is_nontrivial_throw_matcher(expr: list[Tok]) -> bool:
+    u = _unwrap(expr)
+    if not u or u[0].val == "...": return False
+    if len(u) == 1: return _is_nontrivial_throw_arg(u[0])
+    if len(u) >= 5 and u[0].kind == "id" and u[0].val == "expect" and u[1].val == "." and u[2].kind == "id" and u[3].val == "(" and u[-1].val == ")":
+        if match_delims(u).get(3) != len(u) - 1: return False
+        meth, inner = u[2].val, _unwrap(u[4:-1])
+        if meth == "stringContaining": return len(inner) == 1 and (s := _plain_str_lit(inner[0])) is not None and len(s.strip()) >= 2
+        if meth == "stringMatching": return len(inner) == 1 and _is_nontrivial_throw_arg(inner[0])
+        if meth == "objectContaining" and len(inner) >= 2 and inner[0].val == "{" and inner[-1].val == "}" and match_delims(inner).get(0) == len(inner) - 1:
+            body = inner[1:-1]
+            if not body: return False
+            parts = _split_top(body, frozenset({","})); seen: set[str] = set(); has_good = False
+            for idx, (a, b) in enumerate(parts):
+                seg = body[a:b]
+                if not seg and idx == len(parts) - 1: continue
+                if not seg or seg[0].val == "...": return False
+                key = seg[0].val if seg[0].kind == "id" else (_plain_str_lit(seg[0]) if seg[0].kind == "str" else None)
+                if key is None or key == "__proto__" or key in seen or len(seg) < 3 or seg[1].val != ":": return False
+                seen.add(key); val = _unwrap(seg[2:])
+                if len(val) == 1 and _is_nontrivial_throw_arg(val[0]): has_good = True
+            return has_good
+    return False
+def _throw_actual_ok(toks: list[Tok], a_start: int, a_end: int, m: dict[int, int], is_ts: bool, is_rej: bool) -> bool:
+    while a_start < a_end and toks[a_start].val == "(" and m.get(a_start) == a_end - 1: a_start += 1; a_end -= 1
+    if a_start >= a_end: return False
+    if any(toks[idx].kind == "id" and toks[idx].val == "throw" and _is_bare(toks, idx) for idx in range(a_start, a_end)): return False
+    if is_rej:
+        if a_start + 2 < a_end and toks[a_start].kind == "id" and toks[a_start].val == "Promise" and _is_bare(toks, a_start) and toks[a_start + 1].val == "." and toks[a_start + 2].val in ("reject", "resolve"): return False
+        if (cb := _extract_cb(toks, a_start, a_end, m, is_ts, True)) is not None and cb[2] == a_end: return False
+        if a_end - a_start == 1: return toks[a_start].kind == "id" and toks[a_start].val not in ("undefined", "null", "true", "false")
+        return any(toks[idx].val == "(" for idx in range(a_start, a_end))
+    if (cb := _extract_cb(toks, a_start, a_end, m, is_ts, True)) is None or cb[2] != a_end or cb[4]: return False
+    return cb[0] < cb[1] and any(toks[idx].val == "(" for idx in range(cb[0], cb[1]))
+def _verified_throws_credits(
+    toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool,
+    bad: frozenset[str], cb_params: tuple[str, ...],
+) -> tuple[int, int]:
+    if _assert_globals_mutated(toks, m, is_ts) or "expect" in bad or "expect" in cb_params: return 0, 0
+    if "expect" in _collect_mutated_ids(toks, bs, be, m, is_ts): return 0, 0
+    dead = _dead_spans(toks, bs, be, m, is_ts); vt = vm = 0
+    def _stmt_ok_end(idx: int, end_i: int) -> bool:
+        return idx >= end_i or toks[idx].val == ";" or (toks[idx].line > toks[idx - 1].line and toks[idx].val != "," and not _is_rhs_next_cont(toks, idx, end_i, is_ts))
+    def _walk(s: int, e: int) -> None:
+        nonlocal vt, vm; saw_exit = False; i = s
+        while i < e and not saw_exit:
+            if hit := next((de for ds, de in dead if ds <= i < de), None): i = hit; continue
+            t = toks[i]
+            if t.val == ";": i += 1; continue
+            bare = t.kind == "id" and _is_bare(toks, i)
+            if bare and t.val == "try" and i + 1 < e and toks[i + 1].val == "{" and (tb_end := m.get(i + 1)) is not None and tb_end < e:
+                after = tb_end + 1
+                if after < e and toks[after].kind == "id" and _is_bare(toks, after) and toks[after].val == "catch":
+                    end_i = _skip_stmt_body(toks, i, e, m, is_ts)
+                    j = after + 1
+                    if j < e and toks[j].val == "(" and j in m: j = m[j] + 1
+                    if j < e and toks[j].val == "{" and j in m: j = m[j] + 1
+                    if j + 1 < e and toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "finally" and toks[j + 1].val == "{" and (fb_end := m.get(j + 1)) is not None and fb_end < e:
+                        _walk(j + 2, fb_end); end_i = fb_end + 1
+                    if _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
+                    i = max(i + 1, end_i); continue
+                if after + 1 < e and toks[after].kind == "id" and _is_bare(toks, after) and toks[after].val == "finally" and toks[after + 1].val == "{" and (fb_end := m.get(after + 1)) is not None and fb_end < e:
+                    _walk(i + 2, tb_end); _walk(after + 2, fb_end)
+                    if _stmt_has_exit(toks, i, fb_end + 1, m, is_ts): saw_exit = True
+                    i = fb_end + 1; continue
+                end_i = _skip_stmt_body(toks, i, e, m, is_ts)
+                if _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
+                i = max(i + 1, end_i); continue
+            if bare and t.val in ("if", "for", "while", "switch", "with", "do", "function", "class"):
+                end_i = _skip_stmt_body(toks, i, e, m, is_ts)
+                if t.val not in ("function", "class") and _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
+                i = max(i + 1, end_i); continue
+            if t.val == "{" and (b_end := m.get(i)) is not None and b_end < e:
+                _walk(i + 1, b_end)
+                if _stmt_has_exit(toks, i + 1, b_end, m, is_ts): saw_exit = True
+                i = b_end + 1; continue
+            stmt_start = i == s or toks[i - 1].val in (";", "}") or (toks[i].line > toks[i - 1].line and not _is_rhs_prev_cont(toks, i - 1, is_ts))
+            if stmt_start:
+                j, ret, awaited = i, False, False
+                if toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val in ("break", "continue", "throw"):
+                    saw_exit = True; i = max(i + 1, _stmt_rhs_end(toks, j + 1, e, m, is_ts)); continue
+                if toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "return": ret = True; j += 1
+                if j < e and toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "await": awaited = True; j += 1
+                if j < e and toks[j].kind == "id" and toks[j].val == "expect" and _is_bare(toks, j):
+                    lp = skip_generic(toks, j + 1) if is_ts and j + 1 < e and toks[j + 1].val == "<" else j + 1
+                    if lp < e and toks[lp].val == "(" and (cp := m.get(lp)) is not None and cp < e:
+                        k, is_rej = cp + 1, False
+                        if k + 1 < e and toks[k].val == "." and toks[k + 1].kind == "id" and toks[k + 1].val == "rejects": is_rej = True; k += 2
+                        if k + 3 < e and toks[k].val == "." and toks[k + 1].kind == "id" and toks[k + 1].val in _THROW_MATCHERS and toks[k + 2].val == "(" and (mp := m.get(k + 2)) is not None and mp < e and _stmt_ok_end(mp + 1, e):
+                            if (not is_rej or awaited or ret) and _throw_actual_ok(toks, lp + 1, cp, m, is_ts, is_rej):
+                                margs = split_args(toks, k + 2, mp, m, is_ts=is_ts)
+                                vt += 1; vm += int(len(margs) == 1 and _is_nontrivial_throw_matcher(margs[0]))
+                            if ret: saw_exit = True
+                            i = mp + 1 + (mp + 1 < e and toks[mp + 1].val == ";"); continue
+                if ret: saw_exit = True
+            re_ = _stmt_rhs_end(toks, i, e, m, is_ts)
+            if _stmt_has_exit(toks, i, re_, m, is_ts): saw_exit = True
+            i = max(i + 1, re_ + (re_ < e and toks[re_].val == ";"))
+    _walk(bs, be); return vt, vm
 def _scan_ts_tampering_moves(
     path: str, old_src: str, new_src: str, *,
     _old_parsed: tuple[list[Tok], list[Comment], dict[int, int]] | None = None,
@@ -1563,7 +1682,16 @@ def _scan_ts_tampering_moves(
                 if tbd_credit > 0 and na + tc_credit + tbd_credit >= oa:
                     out.append(Finding(RuleId.ASSERTION_DELETED, cond_sk_sev, path, nhln, f"toBeDefined checks consolidated into key-list equality (verify values defined): {oa} -> {na}", nq))
                 else:
-                    out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"assertions reduced: {oa} -> {na}", nq))
+                    gained_vt = gained_match = 0
+                    if nra > ora:
+                        old_vt, old_vm = _verified_throws_credits(otoks, obs, obe, om, is_ts, sf_cache[0][0][1], old_th[oq][2][1])
+                        new_vt, new_vm = _verified_throws_credits(ntoks, nbs, nbe, nm, is_ts, sf_cache[0][1][1], new_th[nq][2][1])
+                        gained_vt = max(0, min(nra - ora, new_vt - old_vt))
+                        gained_match = min(gained_vt, max(0, new_vm - old_vm))
+                    if gained_vt and na + gained_vt + gained_match >= oa:
+                        out.append(Finding(RuleId.ASSERTION_DELETED, Severity.WARNING, path, nhln, f"assertions replaced with throws check: {oa} -> {na} (throws: {ora} -> {nra})", nq))
+                    else:
+                        out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"assertions reduced: {oa} -> {na}", nq))
         if nra < ora: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"throws/rejects checks dropped: {ora} -> {nra}", nq))
         if nsk > osk or nusk > ousk:
             if nusk > ousk:
