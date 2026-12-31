@@ -431,19 +431,39 @@ def _is_benign_monkeypatch_setattr(n: ast.Call, is_attr: bool, obj_ch: str | Non
     return bool(is_attr and obj_ch and isinstance(val, ast.Attribute) and _chain(val) == f"{obj_ch}.{attr}")
 
 _SPY_ALLOWED_KWS = frozenset({"wraps", "side_effect", "autospec", "spec", "spec_set", "create", "name"})
-_SPY_FORBIDDEN_ATTRS = frozenset({"return_value", "side_effect", "configure_mock", "attach_mock", "reset_mock", "__dict__", "__class__", "__setattr__", "__delattr__", "__getattribute__"})
+_SPY_READONLY_ATTRS = frozenset({
+    "assert_any_await", "assert_any_call",
+    "assert_awaited", "assert_awaited_once", "assert_awaited_once_with", "assert_awaited_with",
+    "assert_called", "assert_called_once", "assert_called_once_with", "assert_called_with",
+    "assert_has_awaits", "assert_has_calls", "assert_not_awaited", "assert_not_called",
+    "await_args", "await_args_list", "await_count",
+    "call_args", "call_args_list", "call_count", "called",
+    "method_calls", "mock_calls",
+})
 
 def _is_target_mutated(fn: ast.AST, obj_ch: str, attr: str) -> bool:
     full = f"{obj_ch}.{attr}"
+    prefix = f"{full}."
     for node in ast.walk(fn):
-        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)) and _chain(node) == full:
-            return True
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            ch = _chain(node)
+            if ch == full or (ch is not None and ch.startswith(prefix)):
+                return True
         if isinstance(node, ast.Call) and (cch := _chain(node.func)) and cch.rsplit(".", 1)[-1] in ("setattr", "delattr") and len(node.args) >= 2:
-            if _chain(node.args[0]) == obj_ch and isinstance(node.args[1], ast.Constant) and node.args[1].value == attr:
+            arg0 = _chain(node.args[0])
+            if (arg0 == obj_ch and isinstance(node.args[1], ast.Constant) and node.args[1].value == attr) or arg0 == full:
                 return True
     return False
 
-def _is_passthrough_patch_object_spy(fn: ast.AST, n: ast.Call, obj_ch: str | None, attr: str, with_items: dict[int, ast.expr | None]) -> bool:
+def _is_safe_spy_ref(node: ast.Name | ast.Attribute, parents: dict[int, ast.AST]) -> bool:
+    if not isinstance(node.ctx, ast.Load):
+        return False
+    par = parents.get(id(node))
+    if isinstance(par, ast.Call) and par.func is node:
+        return True
+    return isinstance(par, ast.Attribute) and par.value is node and isinstance(par.ctx, ast.Load) and par.attr in _SPY_READONLY_ATTRS
+
+def _is_passthrough_patch_object_spy(fn: ast.AST, n: ast.Call, obj_ch: str | None, attr: str, with_items: dict[int, tuple[ast.With | ast.AsyncWith, int, ast.expr | None]]) -> bool:
     if not obj_ch or id(n) not in with_items or len(n.args) != 2:
         return False
     if any(isinstance(a, ast.Starred) for a in n.args) or any(k.arg is None for k in n.keywords):
@@ -452,37 +472,36 @@ def _is_passthrough_patch_object_spy(fn: ast.AST, n: ast.Call, obj_ch: str | Non
     if not set(kw).issubset(_SPY_ALLOWED_KWS) or ("wraps" in kw) == ("side_effect" in kw):
         return False
     spy_val = kw["wraps"] if "wraps" in kw else kw["side_effect"]
-    if not isinstance(spy_val, ast.Attribute) or _chain(spy_val) != f"{obj_ch}.{attr}":
+    full = f"{obj_ch}.{attr}"
+    if not isinstance(spy_val, ast.Attribute) or _chain(spy_val) != full:
         return False
     if _is_target_mutated(fn, obj_ch, attr):
         return False
-    opt = with_items[id(n)]
+    w, idx, opt = with_items[id(n)]
+    parents = {id(child): parent for parent in ast.walk(fn) for child in ast.iter_child_nodes(parent)}
+    for scope_root in (*w.items[idx + 1:], *w.body):
+        for node in ast.walk(scope_root):
+            if isinstance(node, ast.Attribute) and _chain(node) == full and not _is_safe_spy_ref(node, parents):
+                return False
+            if isinstance(node, ast.Call) and _chain(node.func) in ("getattr", "builtins.getattr") and len(node.args) >= 2:
+                if _chain(node.args[0]) == obj_ch and isinstance(node.args[1], ast.Constant) and node.args[1].value == attr:
+                    return False
     if opt is None:
         return True
     if not isinstance(opt, ast.Name):
         return False
     alias = opt.id
-    parents: dict[int, ast.AST] = {}
-    for parent in ast.walk(fn):
-        for child in ast.iter_child_nodes(parent):
-            parents[id(child)] = parent
-    for node in ast.walk(fn):
-        if not (isinstance(node, ast.Name) and node.id == alias) or node is opt:
-            continue
-        if not isinstance(node.ctx, ast.Load):
-            return False
-        par = parents.get(id(node))
-        if not (isinstance(par, ast.Attribute) and par.value is node and isinstance(par.ctx, ast.Load)):
-            return False
-        if par.attr in _SPY_FORBIDDEN_ATTRS or par.attr.startswith("_mock_"):
-            return False
-    return True
+    return all(
+        _is_safe_spy_ref(node, parents)
+        for node in ast.walk(fn)
+        if isinstance(node, ast.Name) and node.id == alias and node is not opt
+    )
 
 def _check_sut_mock(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, path: str, *, site_spans: dict[int, tuple[int, int]] | None = None) -> list[Finding]:
     sut = fn.name.removeprefix("test_")
     if len(sut) < 3: return []
     out: list[Finding] = []
-    with_items: dict[int, ast.expr | None] | None = None
+    with_items: dict[int, tuple[ast.With | ast.AsyncWith, int, ast.expr | None]] | None = None
     for n in ast.walk(fn):
         if not isinstance(n, ast.Call) or not (ch := _chain(n.func)): continue
         target: str | None = None
@@ -492,7 +511,13 @@ def _check_sut_mock(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, path
         elif ch.endswith("patch.object") and len(n.args) >= 2 and isinstance(n.args[1], ast.Constant) and isinstance(n.args[1].value, str):
             obj_ch = _chain(n.args[0])
             if with_items is None:
-                with_items = {id(it.context_expr): it.optional_vars for w in ast.walk(fn) if isinstance(w, (ast.With, ast.AsyncWith)) for it in w.items if isinstance(it.context_expr, ast.Call)}
+                with_items = {
+                    id(it.context_expr): (w, idx, it.optional_vars)
+                    for w in ast.walk(fn)
+                    if isinstance(w, (ast.With, ast.AsyncWith))
+                    for idx, it in enumerate(w.items)
+                    if isinstance(it.context_expr, ast.Call)
+                }
             if _is_passthrough_patch_object_spy(fn, n, obj_ch, n.args[1].value, with_items):
                 continue
             root, target = (obj_ch.split(".", 1)[0] if obj_ch else None), n.args[1].value
