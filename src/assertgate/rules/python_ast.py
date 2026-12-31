@@ -430,10 +430,59 @@ def _is_benign_monkeypatch_setattr(n: ast.Call, is_attr: bool, obj_ch: str | Non
     if isinstance(val, ast.Constant) and type(val.value) is bool: return True
     return bool(is_attr and obj_ch and isinstance(val, ast.Attribute) and _chain(val) == f"{obj_ch}.{attr}")
 
+_SPY_ALLOWED_KWS = frozenset({"wraps", "side_effect", "autospec", "spec", "spec_set", "create", "name"})
+_SPY_FORBIDDEN_ATTRS = frozenset({"return_value", "side_effect", "configure_mock", "attach_mock", "reset_mock", "__dict__", "__class__", "__setattr__", "__delattr__", "__getattribute__"})
+
+def _is_target_mutated(fn: ast.AST, obj_ch: str, attr: str) -> bool:
+    full = f"{obj_ch}.{attr}"
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)) and _chain(node) == full:
+            return True
+        if isinstance(node, ast.Call) and (cch := _chain(node.func)) and cch.rsplit(".", 1)[-1] in ("setattr", "delattr") and len(node.args) >= 2:
+            if _chain(node.args[0]) == obj_ch and isinstance(node.args[1], ast.Constant) and node.args[1].value == attr:
+                return True
+    return False
+
+def _is_passthrough_patch_object_spy(fn: ast.AST, n: ast.Call, obj_ch: str | None, attr: str, with_items: dict[int, ast.expr | None]) -> bool:
+    if not obj_ch or id(n) not in with_items or len(n.args) != 2:
+        return False
+    if any(isinstance(a, ast.Starred) for a in n.args) or any(k.arg is None for k in n.keywords):
+        return False
+    kw = {k.arg: k.value for k in n.keywords if k.arg}
+    if not set(kw).issubset(_SPY_ALLOWED_KWS) or ("wraps" in kw) == ("side_effect" in kw):
+        return False
+    spy_val = kw["wraps"] if "wraps" in kw else kw["side_effect"]
+    if not isinstance(spy_val, ast.Attribute) or _chain(spy_val) != f"{obj_ch}.{attr}":
+        return False
+    if _is_target_mutated(fn, obj_ch, attr):
+        return False
+    opt = with_items[id(n)]
+    if opt is None:
+        return True
+    if not isinstance(opt, ast.Name):
+        return False
+    alias = opt.id
+    parents: dict[int, ast.AST] = {}
+    for parent in ast.walk(fn):
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+    for node in ast.walk(fn):
+        if not (isinstance(node, ast.Name) and node.id == alias) or node is opt:
+            continue
+        if not isinstance(node.ctx, ast.Load):
+            return False
+        par = parents.get(id(node))
+        if not (isinstance(par, ast.Attribute) and par.value is node and isinstance(par.ctx, ast.Load)):
+            return False
+        if par.attr in _SPY_FORBIDDEN_ATTRS or par.attr.startswith("_mock_"):
+            return False
+    return True
+
 def _check_sut_mock(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, path: str, *, site_spans: dict[int, tuple[int, int]] | None = None) -> list[Finding]:
     sut = fn.name.removeprefix("test_")
     if len(sut) < 3: return []
     out: list[Finding] = []
+    with_items: dict[int, ast.expr | None] | None = None
     for n in ast.walk(fn):
         if not isinstance(n, ast.Call) or not (ch := _chain(n.func)): continue
         target: str | None = None
@@ -442,6 +491,10 @@ def _check_sut_mock(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, path
             root, target = (n.args[0].value.split(".", 1)[0] if "." in n.args[0].value else None), n.args[0].value.rsplit(".", 1)[-1]
         elif ch.endswith("patch.object") and len(n.args) >= 2 and isinstance(n.args[1], ast.Constant) and isinstance(n.args[1].value, str):
             obj_ch = _chain(n.args[0])
+            if with_items is None:
+                with_items = {id(it.context_expr): it.optional_vars for w in ast.walk(fn) if isinstance(w, (ast.With, ast.AsyncWith)) for it in w.items if isinstance(it.context_expr, ast.Call)}
+            if _is_passthrough_patch_object_spy(fn, n, obj_ch, n.args[1].value, with_items):
+                continue
             root, target = (obj_ch.split(".", 1)[0] if obj_ch else None), n.args[1].value
         elif ch.endswith("monkeypatch.setattr") and n.args:
             is_attr = len(n.args) >= 3 or (len(n.args) == 2 and any(k.arg == "value" for k in n.keywords))
