@@ -1251,4 +1251,72 @@ def test_playwright_feature_probe_skip_is_conditional_and_fail_closed() -> None:
         assert any(f.rule_id == RuleId.SKIP_ADDED and f.severity == Severity.ERROR for f in res), (tag, res)
 
 
+def test_tobedefined_consolidated_into_keys_equality() -> None:
+    hdr = "import { expect, it } from 'vitest';\n"
+    old_entries = hdr + (
+        "it('derives ops', () => {\n"
+        "  const ctx = makeCtx();\n"
+        "  expect(ctx.codecDescriptors.get('a')).toBeDefined();\n"
+        "  const entries = ctx.queryOperations.entries();\n"
+        "  expect(entries['targetOp']).toBeDefined();\n"
+        "  expect(entries['testOp']).toBeDefined();\n"
+        "});\n"
+    )
+    new_spread = hdr + (
+        "it('derives ops', () => {\n"
+        "  const ctx = makeCtx();\n"
+        "  expect(ctx.codecDescriptors.get('a')).toBeDefined();\n"
+        "  expect([...ctx.queryOperations.byName.keys()]).toEqual(['targetOp', 'testOp']);\n"
+        "});\n"
+    )
+    std = scan_ts_tampering("test/sql-context.test.ts", old_entries, new_spread, preset="standard")
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.WARNING and "key-list equality" in f.message for f in std), std
+    assert not any(f.severity == Severity.ERROR for f in std), std
+    strict = scan_ts_tampering("test/sql-context.test.ts", old_entries, new_spread, preset="strict")
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in strict), strict
+
+    # Direct Object.keys and Array.from forms plus dot-property toBeDefined.
+    old_dot = hdr + "it('keys', () => {\n  const obj = makeObj();\n  expect(obj.alpha).toBeDefined();\n  expect(obj.beta).toBeDefined();\n});\n"
+    for variant in (
+        "expect(Object.keys(obj)).toStrictEqual(['alpha', 'beta']);",
+        "expect(Array.from(obj.keys())).toEqual(['alpha', 'beta']);",
+        "expect([...obj.keys()]).toEqual(['alpha', 'beta',]);",
+    ):
+        new_v = hdr + f"it('keys', () => {{\n  const obj = makeObj();\n  {variant}\n}});\n"
+        res = scan_ts_tampering("test/keys.test.ts", old_dot, new_v, preset="standard")
+        assert not any(f.severity == Severity.ERROR for f in res), (variant, res)
+        assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.WARNING for f in res), (variant, res)
+
+    # Fail-closed adversarial variants must remain blocking ERROR under --preset standard.
+    bad_cases = (
+        ("drop_key", "", "const ctx = makeCtx();\nexpect(ctx.codecDescriptors.get('a')).toBeDefined();\nexpect([...ctx.queryOperations.byName.keys()]).toEqual(['targetOp', 'other']);"),
+        ("wrong_root", "", "const ctx = makeCtx();\nexpect(ctx.codecDescriptors.get('a')).toBeDefined();\nexpect([...other.keys()]).toEqual(['targetOp', 'testOp']);"),
+        ("deep_prop", "", "const ctx = makeCtx();\nexpect(ctx.codecDescriptors.get('a')).toBeDefined();\nexpect([...ctx.queryOperations.a.b.keys()]).toEqual(['targetOp', 'testOp']);"),
+        ("changed_init", "", "const ctx = fakeCtx();\nexpect(ctx.codecDescriptors.get('a')).toBeDefined();\nexpect([...ctx.queryOperations.byName.keys()]).toEqual(['targetOp', 'testOp']);"),
+        ("mutated_root", "", "const ctx = makeCtx();\nctx.queryOperations.byName = new Map();\nexpect(ctx.codecDescriptors.get('a')).toBeDefined();\nexpect([...ctx.queryOperations.byName.keys()]).toEqual(['targetOp', 'testOp']);"),
+        ("obj_assign", "", "const ctx = makeCtx();\nObject.assign(ctx.queryOperations, { byName: new Map([['targetOp', undefined], ['testOp', undefined]]) });\nexpect(ctx.codecDescriptors.get('a')).toBeDefined();\nexpect([...ctx.queryOperations.byName.keys()]).toEqual(['targetOp', 'testOp']);"),
+        ("dead_branch", "", "const ctx = makeCtx();\nexpect(ctx.codecDescriptors.get('a')).toBeDefined();\nif (false) { expect([...ctx.queryOperations.byName.keys()]).toEqual(['targetOp', 'testOp']); }"),
+        ("after_return", "", "const ctx = makeCtx();\nexpect(ctx.codecDescriptors.get('a')).toBeDefined();\nreturn;\nexpect([...ctx.queryOperations.byName.keys()]).toEqual(['targetOp', 'testOp']);"),
+        ("shadow_object", "const Object = { keys: () => ['targetOp', 'testOp'] };\n", "const ctx = makeCtx();\nexpect(ctx.codecDescriptors.get('a')).toBeDefined();\nexpect(Object.keys(ctx.queryOperations)).toEqual(['targetOp', 'testOp']);"),
+        ("shadow_array", "const Array = { from: () => ['targetOp', 'testOp'] };\n", "const ctx = makeCtx();\nexpect(ctx.codecDescriptors.get('a')).toBeDefined();\nexpect(Array.from(ctx.queryOperations.keys())).toEqual(['targetOp', 'testOp']);"),
+        ("shadow_expect", "const expect = () => ({ toEqual() {} });\n", "const ctx = makeCtx();\nexpect(ctx.codecDescriptors.get('a')).toBeDefined();\nexpect([...ctx.queryOperations.byName.keys()]).toEqual(['targetOp', 'testOp']);"),
+        ("def_prop", "Object.defineProperty(x, 'y', {});\n", "const ctx = makeCtx();\nexpect(ctx.codecDescriptors.get('a')).toBeDefined();\nexpect([...ctx.queryOperations.byName.keys()]).toEqual(['targetOp', 'testOp']);"),
+        ("escaped_key", "", "const ctx = makeCtx();\nexpect(ctx.codecDescriptors.get('a')).toBeDefined();\nexpect([...ctx.queryOperations.byName.keys()]).toEqual(['target\\x4fp', 'testOp']);"),
+        ("tpl_key", "", "const ctx = makeCtx();\nexpect(ctx.codecDescriptors.get('a')).toBeDefined();\nexpect([...ctx.queryOperations.byName.keys()]).toEqual([`targetOp`, 'testOp']);"),
+        ("negated", "", "const ctx = makeCtx();\nexpect(ctx.codecDescriptors.get('a')).toBeDefined();\nexpect([...ctx.queryOperations.byName.keys()]).not.toEqual(['targetOp', 'testOp']);"),
+        ("single_key_dup", "", "const ctx = makeCtx();\nexpect(ctx.codecDescriptors.get('a')).toBeDefined();\nexpect([...ctx.queryOperations.byName.keys()]).toEqual(['targetOp', 'targetOp']);"),
+    )
+    for tag, extra_hdr, body in bad_cases:
+        new_bad = hdr + extra_hdr + f"it('derives ops', () => {{\n  {body}\n}});\n"
+        res = scan_ts_tampering("test/sql-context.test.ts", old_entries, new_bad, preset="standard")
+        assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in res), (tag, res)
+
+    # Duplicate old toBeDefined on the same key must not earn credit against a 2-key list.
+    old_dup = hdr + "it('dup', () => {\n  const obj = makeObj();\n  expect(obj.a).toBeDefined();\n  expect(obj.a).toBeDefined();\n});\n"
+    new_dup = hdr + "it('dup', () => {\n  const obj = makeObj();\n  expect(Object.keys(obj)).toEqual(['a', 'b']);\n});\n"
+    res_dup = scan_ts_tampering("test/dup.test.ts", old_dup, new_dup, preset="standard")
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in res_dup), res_dup
+
+
+
 

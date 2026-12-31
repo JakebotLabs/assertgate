@@ -1361,6 +1361,143 @@ def _tocontain_merge_credit(
                 credit += covered - 1
                 for s in hits: del left_old[s]
     return credit
+_KW_NON_CHAIN = frozenset({"new", "typeof", "await", "void", "delete", "yield", "function", "class", "async", "return", "throw", "true", "false", "null", "undefined", "in", "instanceof", "this", "super"})
+_OBJ_MUT_TOKS = frozenset({"assign", "defineProperty", "defineProperties", "setPrototypeOf", "Reflect", "deleteProperty"})
+def _plain_str_lit(tok: Tok) -> str | None:
+    if tok.kind != "str" or len(tok.val) < 2 or tok.val[0] not in ("'", '"') or tok.val[-1] != tok.val[0]: return None
+    val = tok.val[1:-1]
+    return val if val and "\\" not in val else None
+def _pure_id_chain(expr: list[Tok]) -> tuple[str, ...] | None:
+    u = _unwrap(expr)
+    if not u or len(u) % 2 == 0: return None
+    parts: list[str] = []
+    for k, tok in enumerate(u):
+        if k % 2 == 0:
+            if tok.kind != "id" or (k == 0 and tok.val in _KW_NON_CHAIN): return None
+            parts.append(tok.val)
+        elif tok.val != ".": return None
+    return tuple(parts)
+def _parse_str_lit_list(expr: list[Tok]) -> tuple[str, ...] | None:
+    u = _unwrap(expr)
+    if len(u) < 2 or u[0].val != "[" or u[-1].val != "]" or match_delims(u).get(0) != len(u) - 1: return None
+    vals: list[str] = []; k = 1; end = len(u) - 1
+    while k < end:
+        if (s := _plain_str_lit(u[k])) is None: return None
+        vals.append(s); k += 1
+        if k < end:
+            if u[k].val != ",": return None
+            k += 1
+    return tuple(vals) if len(vals) >= 2 and len(set(vals)) == len(vals) else None
+def _parse_keys_target(expr: list[Tok], allow_obj: bool, allow_arr: bool) -> tuple[str, ...] | None:
+    u = _unwrap(expr)
+    if not u: return None
+    rm = match_delims(u)
+    if len(u) >= 8 and u[0].val == "[" and rm.get(0) == len(u) - 1 and u[1].val == "..." and u[-5].val == "." and u[-4].kind == "id" and u[-4].val == "keys" and u[-3].val == "(" and u[-2].val == ")" and u[-1].val == "]":
+        return _pure_id_chain(u[2:-5])
+    if len(u) >= 5 and u[0].kind == "id" and u[1].val == "." and u[2].kind == "id" and u[3].val == "(" and rm.get(3) == len(u) - 1:
+        arg = _unwrap(u[4:-1])
+        if allow_obj and u[0].val == "Object" and u[2].val == "keys": return _pure_id_chain(arg)
+        if allow_arr and u[0].val == "Array" and u[2].val == "from" and len(arg) >= 4 and arg[-4].val == "." and arg[-3].kind == "id" and arg[-3].val == "keys" and arg[-2].val == "(" and arg[-1].val == ")":
+            return _pure_id_chain(arg[:-4])
+    return None
+def _parse_tbd_member(expr: list[Tok], aliases: dict[str, tuple[str, ...]]) -> tuple[tuple[str, ...], str] | None:
+    u = _unwrap(expr)
+    if len(u) >= 4 and u[-1].val == "]":
+        lb = _match_back(u, "]", "[")
+        if lb >= 1 and lb + 2 == len(u) - 1 and (key := _plain_str_lit(u[lb + 1])) is not None:
+            recv = u[:lb]
+            if len(recv) == 1 and recv[0].kind == "id" and recv[0].val in aliases: return aliases[recv[0].val], key
+            if (ch := _pure_id_chain(recv)) is not None: return ch, key
+    if (ch := _pure_id_chain(u)) is not None and len(ch) >= 2:
+        recv_ch, key = ch[:-1], ch[-1]
+        if len(recv_ch) == 1 and recv_ch[0] in aliases: return aliases[recv_ch[0]], key
+        return recv_ch, key
+    return None
+def _scan_tobedefined_and_keys_eq(
+    toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool,
+    bad: frozenset[str], imp: frozenset[str], cb_params: tuple[str, ...],
+) -> tuple[dict[tuple[str, ...], Counter[str]], Counter[tuple[tuple[str, ...], frozenset[str]]], dict[str, tuple[tuple[str, str], ...]], dict[str, set[str]], Counter[str], set[str]]:
+    if "expect" in bad or "expect" in cb_params: return {}, Counter(), {}, {}, Counter(), set()
+    if any((tk.kind == "id" and tk.val in _OBJ_MUT_TOKS) or _plain_str_lit(tk) in _OBJ_MUT_TOKS for tk in toks[bs:be]): return {}, Counter(), {}, {}, Counter(), set()
+    cb_set = set(cb_params); allow_obj = "Object" not in (bad | imp | cb_set); allow_arr = "Array" not in (bad | imp | cb_set)
+    dead, mut = _dead_spans(toks, bs, be, m, is_ts), _collect_mutated_ids(toks, bs, be, m, is_ts)
+    seen_decl: Counter[str] = Counter(); inits: dict[str, tuple[tuple[str, str], ...]] = {}; init_ids: dict[str, set[str]] = {}; aliases: dict[str, tuple[str, ...]] = {}
+    tbd: dict[tuple[str, ...], Counter[str]] = {}; key_eqs: Counter[tuple[tuple[str, ...], frozenset[str]]] = Counter(); saw_exit = False; i = bs
+    def _stmt_ok_end(idx: int) -> bool:
+        return idx >= be or toks[idx].val == ";" or (toks[idx].line > toks[idx - 1].line and toks[idx].val != "," and not _is_rhs_next_cont(toks, idx, be, is_ts))
+    while i < be:
+        if hit := next((de for ds, de in dead if ds <= i < de), None): i = hit; continue
+        t = toks[i]
+        if t.val == ";": i += 1; continue
+        bare = t.kind == "id" and _is_bare(toks, i)
+        if bare and t.val in ("if", "for", "while", "switch", "with", "try", "do", "function", "class"):
+            end_i = _skip_stmt_body(toks, i, be, m, is_ts)
+            if t.val not in ("function", "class") and _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
+            i = max(i + 1, end_i); continue
+        if bare and t.val in ("return", "throw"):
+            saw_exit = True; i = max(i + 1, _stmt_rhs_end(toks, i + 1, be, m, is_ts)); continue
+        if t.val == "{" and i in m and m[i] < be:
+            if _stmt_has_exit(toks, i + 1, m[i], m, is_ts): saw_exit = True
+            i = m[i] + 1; continue
+        if bare and t.val in ("const", "let", "var") and i + 1 < be and toks[i + 1].kind == "id":
+            nm = toks[i + 1].val; seen_decl[nm] += 1; q = _skip_type(toks, i + 2, be, m, is_ts, ("=", ";", ","))
+            re_ = _stmt_rhs_end(toks, q + 1, be, m, is_ts) if q < be and toks[q].val == "=" else q
+            if t.val == "const" and seen_decl[nm] == 1 and nm not in mut and nm not in cb_set and q < be and toks[q].val == "=" and (re_ >= be or toks[re_].val != ","):
+                rhs = _unwrap(toks[q + 1 : re_])
+                if rhs and not any(x.kind == "id" and x.val == nm and (xi == 0 or rhs[xi - 1].val != ".") for xi, x in enumerate(rhs)):
+                    if len(rhs) >= 5 and rhs[-4].val == "." and rhs[-3].kind == "id" and rhs[-3].val == "entries" and rhs[-2].val == "(" and rhs[-1].val == ")" and (rch := _pure_id_chain(rhs[:-4])) is not None and rch[0] not in mut and seen_decl[rch[0]] <= 1:
+                        aliases[nm] = rch
+                    else:
+                        inits[nm] = tuple((x.kind, x.val) for x in rhs); init_ids[nm] = {x.val for x in rhs if x.kind == "id"}
+            else: inits.pop(nm, None); init_ids.pop(nm, None); aliases.pop(nm, None)
+            if t.val == "const" and _stmt_has_exit(toks, q + 1, re_, m, is_ts): saw_exit = True
+            i = max(i + 1, re_ + (re_ < be and toks[re_].val == ";")); continue
+        stmt_start = i == bs or toks[i - 1].val in (";", "}") or (toks[i].line > toks[i - 1].line and not _is_rhs_prev_cont(toks, i - 1, is_ts))
+        if not saw_exit and stmt_start and bare and t.val == "expect" and i + 1 < be and toks[i + 1].val == "(" and (cp := m.get(i + 1)) is not None and cp < be:
+            if cp + 4 < be and toks[cp + 1].val == "." and toks[cp + 2].kind == "id" and toks[cp + 3].val == "(" and (mp := m.get(cp + 3)) is not None and mp < be and _stmt_ok_end(mp + 1):
+                mname = toks[cp + 2].val
+                if mname == "toBeDefined" and mp == cp + 4:
+                    if (hit := _parse_tbd_member(toks[i + 2 : cp], aliases)) is not None and hit[0][0] not in mut:
+                        tbd.setdefault(hit[0], Counter())[hit[1]] += 1
+                    i = mp + 1 + (mp + 1 < be and toks[mp + 1].val == ";"); continue
+                if mname in ("toEqual", "toStrictEqual"):
+                    if (kch := _parse_keys_target(toks[i + 2 : cp], allow_obj, allow_arr)) is not None and kch[0] not in mut and (kvals := _parse_str_lit_list(toks[cp + 4 : mp])) is not None:
+                        key_eqs[(kch, frozenset(kvals))] += 1
+                    i = mp + 1 + (mp + 1 < be and toks[mp + 1].val == ";"); continue
+        re_ = _stmt_rhs_end(toks, i, be, m, is_ts)
+        if _stmt_has_exit(toks, i, re_, m, is_ts): saw_exit = True
+        i = max(i + 1, re_ + (re_ < be and toks[re_].val == ";"))
+    return tbd, key_eqs, inits, init_ids, seen_decl, mut
+def _tobedefined_keys_eq_credit(
+    otoks: list[Tok], obs: int, obe: int, om: dict[int, int], ntoks: list[Tok], nbs: int, nbe: int, nm: dict[int, int],
+    is_ts: bool, old_sf: tuple[frozenset[str], frozenset[str], frozenset[str]], new_sf: tuple[frozenset[str], frozenset[str], frozenset[str]],
+    *, old_cb_params: tuple[str, ...] = (), cb_params: tuple[str, ...] = (),
+) -> int:
+    if _assert_globals_mutated(otoks, om, is_ts) or _assert_globals_mutated(ntoks, nm, is_ts): return 0
+    otbd, oeqs, oinit, oinit_ids, osd, omut = _scan_tobedefined_and_keys_eq(otoks, obs, obe, om, is_ts, old_sf[1], old_sf[2], old_cb_params)
+    if not otbd: return 0
+    ntbd, neqs, ninit, ninit_ids, nsd, nmut = _scan_tobedefined_and_keys_eq(ntoks, nbs, nbe, nm, is_ts, new_sf[1], new_sf[2], cb_params)
+    rem_eqs = neqs - oeqs
+    if not rem_eqs: return 0
+    def _root_ok(r0: str) -> bool:
+        if r0 in omut or r0 in nmut: return False
+        if r0 in oinit or r0 in ninit:
+            return r0 in oinit and oinit.get(r0) == ninit.get(r0) and not ((oinit_ids[r0] | ninit_ids[r0]) & (omut | nmut))
+        return osd[r0] == 0 and nsd[r0] == 0
+    credit = 0
+    left_map: dict[tuple[str, ...], Counter[str]] = {r: +(cnt - ntbd.get(r, Counter())) for r, cnt in otbd.items()}
+    for (chain, keys), count in rem_eqs.items():
+        if not _root_ok(chain[0]): continue
+        for _ in range(count):
+            for root, left_old in left_map.items():
+                if not left_old or (chain != root and not (len(chain) == len(root) + 1 and chain[:len(root)] == root)): continue
+                hits = [k for k in left_old if k in keys]
+                covered = sum(left_old[k] for k in hits)
+                if len(hits) >= 2 and covered >= 2:
+                    credit += covered - 1
+                    for k in hits: del left_old[k]
+                    break
+    return credit
 def _scan_ts_tampering_moves(
     path: str, old_src: str, new_src: str, *,
     _old_parsed: tuple[list[Tok], list[Comment], dict[int, int]] | None = None,
@@ -1422,7 +1559,11 @@ def _scan_ts_tampering_moves(
                 sf_cache[0] = (_collect_str_fns(otoks, om, is_ts), _collect_str_fns(ntoks, nm, is_ts))
             tc_credit = _tocontain_merge_credit(otoks, obs, obe, om, ntoks, nbs, nbe, nm, is_ts, sf_cache[0][0], sf_cache[0][1], old_cb_params=old_th[oq][2][1], cb_params=new_th[nq][2][1])
             if na + tc_credit < oa:
-                out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"assertions reduced: {oa} -> {na}", nq))
+                tbd_credit = _tobedefined_keys_eq_credit(otoks, obs, obe, om, ntoks, nbs, nbe, nm, is_ts, sf_cache[0][0], sf_cache[0][1], old_cb_params=old_th[oq][2][1], cb_params=new_th[nq][2][1])
+                if tbd_credit > 0 and na + tc_credit + tbd_credit >= oa:
+                    out.append(Finding(RuleId.ASSERTION_DELETED, cond_sk_sev, path, nhln, f"toBeDefined checks consolidated into key-list equality (verify values defined): {oa} -> {na}", nq))
+                else:
+                    out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"assertions reduced: {oa} -> {na}", nq))
         if nra < ora: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"throws/rejects checks dropped: {ora} -> {nra}", nq))
         if nsk > osk or nusk > ousk:
             if nusk > ousk:
