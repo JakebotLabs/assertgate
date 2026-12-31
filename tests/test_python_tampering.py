@@ -2168,6 +2168,194 @@ def test_pytest_string_condition_skipif_and_xfail() -> None:
         assert strict_by_sym[sym] == [(RuleId.SKIP_ADDED, Severity.ERROR)], (sym, strict_by_sym.get(sym))
 
 
+def test_os_cap_except_skip_warning_and_fail_closed() -> None:
+    from assertgate.models import Severity
+
+    old = (
+        "import os, shutil, pytest, unittest\n"
+        "def test_escalate_broad(tmp_path):\n"
+        "    project = tmp_path / 'p'\n"
+        "    try:\n"
+        "        (project / '.venv').symlink_to(tmp_path / 'r')\n"
+        "    except OSError:\n"
+        "        pytest.skip('symlinks unavailable')\n"
+        "    assert project is not None\n"
+        "def test_escalate_drop_reason(tmp_path):\n"
+        "    try:\n"
+        "        os.symlink(tmp_path / 'a', tmp_path / 'b')\n"
+        "    except PermissionError:\n"
+        "        pytest.skip('no perms')\n"
+        "    assert tmp_path is not None\n"
+    )
+    new = (
+        "import builtins, os, shutil, pytest, unittest\n"
+        "from os import symlink as mklink\n"
+        "def test_escalate_broad(tmp_path):\n"
+        "    project = tmp_path / 'p'\n"
+        "    try:\n"
+        "        (project / '.venv').symlink_to(tmp_path / 'r')\n"
+        "    except Exception:\n"
+        "        pytest.skip('symlinks unavailable')\n"
+        "    assert project is not None\n"
+        "def test_escalate_drop_reason(tmp_path):\n"
+        "    try:\n"
+        "        os.symlink(tmp_path / 'a', tmp_path / 'b')\n"
+        "    except PermissionError:\n"
+        "        pytest.skip()\n"
+        "    assert tmp_path is not None\n"
+        "def test_symlink_to_div(tmp_path, redirect):\n"
+        "    project = tmp_path / 'project'\n"
+        "    try:\n"
+        "        (project / '.venv').symlink_to(redirect, target_is_directory=True)\n"
+        "    except OSError:\n"
+        "        pytest.skip('Creating symlinks needs extra privileges on this OS.')\n"
+        "    assert project.name == 'project'\n"
+        "def test_hardlink_perm_tuple(dst, src):\n"
+        "    try:\n"
+        "        dst.hardlink_to(src)\n"
+        "    except (OSError, PermissionError):\n"
+        "        pytest.skip(f'hardlink denied for {dst}')\n"
+        "    assert dst != src\n"
+        "def test_os_symlink_alias(src, dst):\n"
+        "    try:\n"
+        "        mklink(src, dst)\n"
+        "    except builtins.OSError:\n"
+        "        pytest.skip('no symlink privilege')\n"
+        "    assert src != dst\n"
+        "def test_shutil_chown(path):\n"
+        "    try:\n"
+        "        shutil.chown(path, user='nobody')\n"
+        "    except PermissionError:\n"
+        "        pytest.skip('requires root')\n"
+        "    assert path != ''\n"
+        "class TestUnitCap(unittest.TestCase):\n"
+        "    def test_unit_skip(self, src, dst):\n"
+        "        try:\n"
+        "            os.link(src, dst)\n"
+        "        except OSError:\n"
+        "            self.skipTest('hardlinks unsupported')\n"
+        "        self.assertNotEqual(src, dst)\n"
+        "def test_bad_bare(src, dst):\n"
+        "    try:\n"
+        "        os.symlink(src, dst)\n"
+        "    except:\n"
+        "        pytest.skip('bare except')\n"
+        "    assert src != dst\n"
+        "def test_bad_tuple_mixed(src, dst):\n"
+        "    try:\n"
+        "        os.symlink(src, dst)\n"
+        "    except (OSError, ValueError):\n"
+        "        pytest.skip('mixed tuple')\n"
+        "    assert src != dst\n"
+        "def test_bad_multi_stmt(src, dst, run_sut):\n"
+        "    try:\n"
+        "        run_sut()\n"
+        "        os.symlink(src, dst)\n"
+        "    except OSError:\n"
+        "        pytest.skip('extra stmt')\n"
+        "    assert src != dst\n"
+        "def test_bad_call_recv(make_path, dst):\n"
+        "    try:\n"
+        "        make_path().symlink_to(dst)\n"
+        "    except OSError:\n"
+        "        pytest.skip('call receiver')\n"
+        "    assert dst != ''\n"
+        "def test_bad_call_arg(src, make_dst):\n"
+        "    try:\n"
+        "        os.symlink(src, make_dst())\n"
+        "    except OSError:\n"
+        "        pytest.skip('call arg')\n"
+        "    assert src != ''\n"
+        "def test_bad_xfail(src, dst):\n"
+        "    try:\n"
+        "        os.symlink(src, dst)\n"
+        "    except OSError:\n"
+        "        pytest.xfail('xfail not allowed')\n"
+        "    assert src != dst\n"
+        "def test_bad_else_skip(src, dst):\n"
+        "    try:\n"
+        "        os.symlink(src, dst)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    else:\n"
+        "        pytest.skip('skip in else')\n"
+        "    assert src != dst\n"
+        "def test_bad_trystar(src, dst):\n"
+        "    try:\n"
+        "        os.symlink(src, dst)\n"
+        "    except* OSError:\n"
+        "        pytest.skip('trystar')\n"
+        "    assert src != dst\n"
+    )
+    by_sym: dict[str, list[tuple[RuleId, Severity, str]]] = {}
+    for f in scan_python_tampering("tests/test_os_cap.py", old, new):
+        by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity, f.message))
+    for esc_sym in ("test_escalate_broad", "test_escalate_drop_reason"):
+        assert [(r, s) for r, s, _ in by_sym[esc_sym]] == [(RuleId.SKIP_ADDED, Severity.ERROR)], (esc_sym, by_sym.get(esc_sym))
+        assert "conditional skip escalated to unconditional skip" in by_sym[esc_sym][0][2]
+    warn_syms = (
+        "test_symlink_to_div", "test_hardlink_perm_tuple", "test_os_symlink_alias",
+        "test_shutil_chown", "TestUnitCap.test_unit_skip",
+    )
+    for sym in warn_syms:
+        assert [(r, s) for r, s, _ in by_sym[sym]] == [(RuleId.SKIP_ADDED, Severity.WARNING)], (sym, by_sym.get(sym))
+    err_syms = (
+        "test_bad_bare", "test_bad_tuple_mixed", "test_bad_multi_stmt",
+        "test_bad_call_recv", "test_bad_call_arg", "test_bad_xfail",
+        "test_bad_else_skip", "test_bad_trystar",
+    )
+    for sym in err_syms:
+        assert [(r, s) for r, s, _ in by_sym[sym]] == [(RuleId.SKIP_ADDED, Severity.ERROR)], (sym, by_sym.get(sym))
+    # Strict preset keeps OS-capability skips as ERROR.
+    strict_by_sym: dict[str, list[tuple[RuleId, Severity]]] = {}
+    for f in scan_python_tampering("tests/test_os_cap.py", old, new, preset="strict"):
+        strict_by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity))
+    for sym in warn_syms:
+        assert strict_by_sym[sym] == [(RuleId.SKIP_ADDED, Severity.ERROR)], (sym, strict_by_sym.get(sym))
+    # Mutating or patching symlink_to/symlink fails closed across the module.
+    for tag, extra in (
+        ("attr_store", "def patch_it(p):\n    p.symlink_to = lambda t: None\n"),
+        ("fake_method", "class Fake:\n    def symlink_to(self, t): raise OSError('no')\n"),
+        ("class_attr", "class Fake:\n    symlink_to = lambda self, t: None\n"),
+        ("class_oserror", "class OSError(Exception):\n    pass\n"),
+        ("monkeypatch", "def helper(mp, cls):\n    mp.setattr(cls, 'symlink_to', lambda s, t: None)\n"),
+        ("patch_str", "from unittest.mock import patch\ndef helper():\n    patch('pathlib.Path.symlink_to')\n"),
+        ("patch_dict", "from unittest.mock import patch\ndef helper(d):\n    patch.dict(d, {'OSError': Exception})\n"),
+        ("star_import", "from evil import *\n"),
+    ):
+        src = (
+            "import pytest\n"
+            f"{extra}"
+            "def test_guarded(project, redirect):\n"
+            "    try:\n"
+            "        (project / '.venv').symlink_to(redirect)\n"
+            "    except OSError:\n"
+            "        pytest.skip('no symlink')\n"
+            "    assert project is not None\n"
+        )
+        res = [(f.rule_id, f.severity) for f in scan_python_tampering("tests/test_os_cap_mut.py", "", src)]
+        assert res == [(RuleId.SKIP_ADDED, Severity.ERROR)], (tag, res)
+    # Also ensure os.symlink fails closed when patched via string target or attr store.
+    for tag, extra in (
+        ("os_attr_store", "def helper():\n    os.symlink = lambda a, b: None\n"),
+        ("os_patch_str", "from unittest.mock import patch\ndef helper():\n    patch('os.symlink')\n"),
+        ("os_shadow_exc", "OSError = Exception\n"),
+    ):
+        src = (
+            "import os, pytest\n"
+            f"{extra}"
+            "def test_os_guarded(src, dst):\n"
+            "    try:\n"
+            "        os.symlink(src, dst)\n"
+            "    except OSError:\n"
+            "        pytest.skip('no symlink')\n"
+            "    assert src != dst\n"
+        )
+        res = [(f.rule_id, f.severity) for f in scan_python_tampering("tests/test_os_cap_mut2.py", "", src)]
+        assert res == [(RuleId.SKIP_ADDED, Severity.ERROR)], (tag, res)
+
+
+
 
 
 

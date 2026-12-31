@@ -17,6 +17,14 @@ _OPT_DEP_EXCS = frozenset({"ImportError", "ModuleNotFoundError", "builtins.Impor
 _OPT_DEP_PROBES = frozenset({"importlib.import_module", "importlib.metadata.distribution", "importlib.metadata.version", "importlib.metadata.metadata", "importlib.metadata.files", "importlib.metadata.requires", "__import__", "builtins.__import__"})
 _OPT_DEP_SHADOW_NAMES = frozenset({"ImportError", "ModuleNotFoundError", "PackageNotFoundError", "importlib", "builtins", "__import__", "pytest", "unittest"})
 _OPT_DEP_ARG_BAD = (ast.Call, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom, ast.Lambda)
+_OS_CAP_EXCS = frozenset({"OSError", "PermissionError", "builtins.OSError", "builtins.PermissionError"})
+_OS_CAP_FUNCS = frozenset({"os.symlink", "os.link", "os.mkfifo", "os.mknod", "os.chown", "os.lchown", "os.chroot", "os.setxattr", "shutil.chown"})
+_OS_CAP_METHODS = frozenset({"symlink_to", "hardlink_to"})
+_OS_CAP_RECV_NODES = (ast.Name, ast.Attribute, ast.Subscript, ast.BinOp, ast.Div, ast.Constant, ast.Load)
+_OS_CAP_PATCH_LEAVES = frozenset({"setattr", "delattr", "patch", "object", "dict", "setitem"})
+_OS_CAP_EXC_NAMES = frozenset({"OSError", "PermissionError"})
+_OS_CAP_NAME_TARGETS = _OS_CAP_METHODS | _OS_CAP_EXC_NAMES
+_OS_CAP_TARGET_NAMES = _OS_CAP_NAME_TARGETS | frozenset(f.rsplit(".", 1)[-1] for f in _OS_CAP_FUNCS)
 _EXIT_ZERO_CALLS = frozenset({"sys.exit", "os._exit", "exit", "quit", "builtins.exit", "builtins.quit"})
 _STRONG_UNITTEST = frozenset({"assertEqual", "assertEquals", "assertIs", "assertIsNone", "assertDictEqual", "assertListEqual", "assertTupleEqual", "assertSetEqual", "assertSequenceEqual", "assertMultiLineEqual", "assertCountEqual", "assertItemsEqual"})
 _UNITTEST_EQ_KW = {"assertDictEqual": ("d1", "d2"), "assertListEqual": ("list1", "list2"), "assertTupleEqual": ("tuple1", "tuple2")}
@@ -196,6 +204,42 @@ def _is_opt_dep_handler(body: list[ast.stmt], exc_type: ast.expr | None, aliases
         else:
             return False
     return True
+def _os_cap_mut_names(stmts: list[ast.stmt]) -> frozenset[str]:
+    out: set[str] = set()
+    for st in stmts:
+        for n in ast.walk(st):
+            if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.attr in _OS_CAP_TARGET_NAMES:
+                out.add(n.attr)
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.id in _OS_CAP_NAME_TARGETS:
+                out.add(n.id)
+            elif isinstance(n, _FN_CLS) and n.name in _OS_CAP_TARGET_NAMES:
+                out.add(n.name)
+            elif isinstance(n, ast.Call) and (ch := _chain(n.func)) is not None and ch.rsplit(".", 1)[-1] in _OS_CAP_PATCH_LEAVES:
+                for a in (*n.args, *(k.value for k in n.keywords)):
+                    for sub in ast.walk(a):
+                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                            leaf = sub.value.rsplit(".", 1)[-1]
+                            if leaf in _OS_CAP_TARGET_NAMES:
+                                out.add(leaf)
+    return frozenset(out)
+def _is_os_cap_handler(body: list[ast.stmt], exc_type: ast.expr | None, aliases: dict[str, str], mut_names: frozenset[str]) -> bool:
+    if len(body) != 1 or exc_type is None or not isinstance(body[0], ast.Expr) or not isinstance(call := body[0].value, ast.Call):
+        return False
+    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+        return False
+    if any(isinstance(n, _OPT_DEP_ARG_BAD) for a in (*call.args, *(k.value for k in call.keywords)) for n in ast.walk(a)):
+        return False
+    items = exc_type.elts if isinstance(exc_type, ast.Tuple) else [exc_type]
+    if not items:
+        return False
+    for it in items:
+        if _chain(it) is None or (res := _resolve(it, aliases)) not in _OS_CAP_EXCS or res.rsplit(".", 1)[-1] in mut_names:
+            return False
+    if (fres := _resolve(call.func, aliases)) in _OS_CAP_FUNCS:
+        return fres.rsplit(".", 1)[-1] not in mut_names
+    if isinstance(call.func, ast.Attribute) and call.func.attr in _OS_CAP_METHODS and call.func.attr not in mut_names:
+        return all(isinstance(n, _OS_CAP_RECV_NODES) for n in ast.walk(call.func.value))
+    return False
 def _opt_dep_scope_binds(stmts: list[ast.stmt]) -> set[str]:
     globs, nonlocs, locs = _scope_info([s for s in stmts if not isinstance(s, _IMP_PAIR)])
     inner_globs = {nm for s in stmts for n in ast.walk(s) if isinstance(n, ast.Global) for nm in n.names}
@@ -1276,7 +1320,7 @@ def _raises_skip_exc(call: ast.Call, aliases: dict[str, str], cls_binds: set[str
     exc_res = _resolve(exc_arg, aliases)
     if (mapped := (_SKIP_EXC_CALLS.get(exc_res) if exc_res else None)) is None: return None
     return None if (raises_mut_fn is not None and raises_mut_fn()) else mapped
-def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str], reasoned: set[int], skip_env: set[str] | None = None, mod_seqs: dict[str, tuple[str, int, int, list[ast.expr]]] | None = None, cond_mut: tuple[bool, frozenset[str]] = (True, frozenset()), *, sa_cache: dict[tuple[int, int], tuple[Counter[str], set[str]]] | None = None, sc_cache: dict[int, tuple[set[str], set[str], set[str]]] | None = None, bb_cache: dict[int, set[str]] | None = None, cb_cache: dict[int, set[str]] | None = None, std_blocked: frozenset[str] = frozenset(), std_blocked_fn=None, std_aliases: dict[str, str] | None = None, raises_mut_fn=None, is_tc: bool | None = None, opt_dep_rb: tuple[bool, set[str] | frozenset[str]] = (False, frozenset())):
+def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str], reasoned: set[int], skip_env: set[str] | None = None, mod_seqs: dict[str, tuple[str, int, int, list[ast.expr]]] | None = None, cond_mut: tuple[bool, frozenset[str]] = (True, frozenset()), *, sa_cache: dict[tuple[int, int], tuple[Counter[str], set[str]]] | None = None, sc_cache: dict[int, tuple[set[str], set[str], set[str]]] | None = None, bb_cache: dict[int, set[str]] | None = None, cb_cache: dict[int, set[str]] | None = None, std_blocked: frozenset[str] = frozenset(), std_blocked_fn=None, std_aliases: dict[str, str] | None = None, raises_mut_fn=None, is_tc: bool | None = None, opt_dep_rb: tuple[bool, set[str] | frozenset[str]] = (False, frozenset()), os_cap_mut_fn=None):
     fn_a = dict(mod_a); _pop_fn_args(fn_a, fn); asserts = raises = taut = eff_checks = eff_raises = eff_strong = 0; strong: Counter[_Sig] = Counter(); strong_lines: dict[_Sig, int] = {}; weak: Counter[str] = Counter(); eq_pairs: dict[_Sig, list[tuple[ast.expr, ast.expr]]] = {}; full_eq: list[tuple[ast.expr, ast.expr]] = []
     pos = [*fn.args.posonlyargs, *fn.args.args]
     if is_tc is None:
@@ -1536,7 +1580,7 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                     if is_plain_try and not opt_dep_rb[0] and h.type is not None:
                         if opt_a is None:
                             opt_a = {**aliases, **{k: "" for k in cur_opt_rb_fn()}}
-                        h_cond = _is_opt_dep_handler(s.body, h.type, opt_a)
+                        h_cond = _is_opt_dep_handler(s.body, h.type, opt_a) or (os_cap_mut_fn is not None and _is_os_cap_handler(s.body, h.type, opt_a, os_cap_mut_fn()))
                     ht = set(taint); (h.name and ht.discard(h.name)); used_taint |= walk(h.body, {**aliases, h.name: ""} if h.name else aliases, cur_env, {k: v for k, v in fns.items() if k != h.name}, scope_gn, False, h_cond, ht, cur_std_blk_fn, raised_skips, cur_opt_rb_fn); (h.name and ht.discard(h.name)); merged |= ht
                 subj_t = isinstance(s, ast.Match) and _loads_tainted(s.subject, taint)
                 for mc in getattr(s, "cases", ()):
@@ -2063,6 +2107,13 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
     old_std_blk_fn, new_std_blk_fn = _lazy_std_blk(old_tree), _lazy_std_blk(new_tree)
     old_rmut_fn = _lazy_bool(lambda: _has_raises_mut(old_tree, old_mal))
     new_rmut_fn = _lazy_bool(lambda: _has_raises_mut(new_tree, new_mal))
+    def _lazy_os_cap(tr: ast.Module):
+        box: list[frozenset[str] | None] = [None]
+        def _get() -> frozenset[str]:
+            if box[0] is None: box[0] = _os_cap_mut_names(tr.body)
+            return box[0]
+        return _get
+    old_os_cap_fn, new_os_cap_fn = _lazy_os_cap(old_tree), _lazy_os_cap(new_tree)
     old_pmut_fn = _lazy_bool(lambda: _has_raises_mut(old_tree, old_mal, watch_param=True))
     new_pmut_fn = _lazy_bool(lambda: _has_raises_mut(new_tree, new_mal, watch_param=True))
     old_dyn_fn, new_dyn_fn = _lazy_bool(lambda: _has_dyn_ns_or_builtins(old_tree)), _lazy_bool(lambda: _has_dyn_ns_or_builtins(new_tree))
@@ -2072,7 +2123,7 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
     out: list[Finding] = []; del_moves: list[tuple] = []; add_moves: list[tuple] = []; matched_new = {q for q in old_t if q in new_t}; used_split_new: set[str] = set(); split_pairs: dict[int, tuple[int, str]] = {}; renames: dict[str, str] = {}
     for oq, (ofn, ocls) in old_t.items():
         oseqs = _seqs(old_tree, old_a, old_seqs, old_cls_cache, ocls, old_mr0)
-        oa, ora, os_, _, ow, osk, ot, o_eq, _, ousk, o_tot, o_pm, o_csigs = _fn_metrics(ofn, ocls, old_a, old_r, mod_seqs=oseqs, cond_mut=old_cmut, sa_cache=sa_cache, sc_cache=sc_cache, bb_cache=bb_cache, cb_cache=cb_cache, std_blocked_fn=old_std_blk_fn, std_aliases=old_std_a, raises_mut_fn=old_rmut_fn, is_tc=id(ocls) in old_tc, opt_dep_rb=old_mr1)
+        oa, ora, os_, _, ow, osk, ot, o_eq, _, ousk, o_tot, o_pm, o_csigs = _fn_metrics(ofn, ocls, old_a, old_r, mod_seqs=oseqs, cond_mut=old_cmut, sa_cache=sa_cache, sc_cache=sc_cache, bb_cache=bb_cache, cb_cache=cb_cache, std_blocked_fn=old_std_blk_fn, std_aliases=old_std_a, raises_mut_fn=old_rmut_fn, is_tc=id(ocls) in old_tc, opt_dep_rb=old_mr1, os_cap_mut_fn=old_os_cap_fn)
         osig = _fn_sig(ofn)
         nq = oq if oq in new_t else (b.pop(0) if (b := unmatched_new.get(osig)) else None)
         if nq is None:
@@ -2090,8 +2141,8 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
             | _with_patch_wrapped_assigns(new_tree, ofn, nfn, old_a, new_a, mr_skip=new_mr1, sa_cache=sa_cache, sc_cache=sc_cache)
             | _helper_poll_kw_assigns(old_tree, new_tree, ofn, nfn, old_a, new_a, old_helpers=old_helpers, new_helpers=new_helpers, mod_rb=mod_rb, mod_s=new_mod_stmts, sa_cache=sa_cache, sc_cache=sc_cache)
         ):
-            oa, ora, os_, _, ow, osk, ot, o_eq, _, ousk, _, _, _ = _fn_metrics(ofn, ocls, old_a, old_r, skip_env, oseqs, old_cmut, sa_cache=sa_cache, sc_cache=sc_cache, bb_cache=bb_cache, cb_cache=cb_cache, std_blocked_fn=old_std_blk_fn, std_aliases=old_std_a, raises_mut_fn=old_rmut_fn, is_tc=id(ocls) in old_tc, opt_dep_rb=old_mr1)
-        na, nra, ns, nsl, nw, nsk, nt, _, n_full, nusk, _, _, _ = _fn_metrics(nfn, ncls, new_a, reasoned, skip_env, nseqs, new_cmut, sa_cache=sa_cache, sc_cache=sc_cache, bb_cache=bb_cache, cb_cache=cb_cache, std_blocked_fn=new_std_blk_fn, std_aliases=new_std_a, raises_mut_fn=new_rmut_fn, is_tc=id(ncls) in new_tc, opt_dep_rb=new_mr1)
+            oa, ora, os_, _, ow, osk, ot, o_eq, _, ousk, _, _, _ = _fn_metrics(ofn, ocls, old_a, old_r, skip_env, oseqs, old_cmut, sa_cache=sa_cache, sc_cache=sc_cache, bb_cache=bb_cache, cb_cache=cb_cache, std_blocked_fn=old_std_blk_fn, std_aliases=old_std_a, raises_mut_fn=old_rmut_fn, is_tc=id(ocls) in old_tc, opt_dep_rb=old_mr1, os_cap_mut_fn=old_os_cap_fn)
+        na, nra, ns, nsl, nw, nsk, nt, _, n_full, nusk, _, _, _ = _fn_metrics(nfn, ncls, new_a, reasoned, skip_env, nseqs, new_cmut, sa_cache=sa_cache, sc_cache=sc_cache, bb_cache=bb_cache, cb_cache=cb_cache, std_blocked_fn=new_std_blk_fn, std_aliases=new_std_a, raises_mut_fn=new_rmut_fn, is_tc=id(ncls) in new_tc, opt_dep_rb=new_mr1, os_cap_mut_fn=new_os_cap_fn)
         if nsk > osk or nusk > ousk:
             if nusk > ousk:
                 sk_sev, sk_msg = Severity.ERROR, (f"skip/xfail added: {osk} -> {nsk}" if nsk > osk else f"conditional skip escalated to unconditional skip: {ousk} -> {nusk}")
@@ -2143,7 +2194,7 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
         if added_taut and not weak_hit: out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nfn.lineno, "tautological assertion added", nq))
     for nq, (nfn, ncls) in new_t.items():
         if nq in matched_new or _fn_allows(nfn, reasoned): continue
-        nm = _fn_metrics(nfn, ncls, new_a, reasoned, mod_seqs=_seqs(new_tree, new_a, new_seqs, new_cls_cache, ncls, new_mr0), cond_mut=new_cmut, sa_cache=sa_cache, sc_cache=sc_cache, bb_cache=bb_cache, cb_cache=cb_cache, raises_mut_fn=new_rmut_fn, is_tc=id(ncls) in new_tc, opt_dep_rb=new_mr1)
+        nm = _fn_metrics(nfn, ncls, new_a, reasoned, mod_seqs=_seqs(new_tree, new_a, new_seqs, new_cls_cache, ncls, new_mr0), cond_mut=new_cmut, sa_cache=sa_cache, sc_cache=sc_cache, bb_cache=bb_cache, cb_cache=cb_cache, raises_mut_fn=new_rmut_fn, is_tc=id(ncls) in new_tc, opt_dep_rb=new_mr1, os_cap_mut_fn=new_os_cap_fn)
         if not mod_skip and nq not in used_split_new:
             hc, hs = _hlp_eff(new_tree, new_a, new_mal, reasoned, new_hlp_cache, ncls, nfn)
             add_moves.append((path, nq, _fn_sig(nfn), (nm[0], nm[1], nm[2], nm[5], nm[6], nm[9], nm[11], _skip_dec_sig(nfn, ncls, new_a), (nm[10][0] + hc, nm[10][1], nm[10][2] + hs), nm[12])))
