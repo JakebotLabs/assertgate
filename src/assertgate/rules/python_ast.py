@@ -497,7 +497,173 @@ def _is_passthrough_patch_object_spy(fn: ast.AST, n: ast.Call, obj_ch: str | Non
         if isinstance(node, ast.Name) and node.id == alias and node is not opt
     )
 
-def _check_sut_mock(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, path: str, *, site_spans: dict[int, tuple[int, int]] | None = None) -> list[Finding]:
+_DISALLOWED_COLLAB_PKGS = frozenset({"builtins", "functools", "importlib", "mock", "operator", "pytest", "sys", "types", "unittest"})
+_DYNAMIC_EXEC_NAMES = frozenset({"exec", "eval", "globals", "locals", "import_module", "__import__"})
+_DICT_MUTATORS = frozenset({"update", "pop", "popitem", "setdefault", "clear"})
+_GUARDED_ALIAS_TAILS = _DYNAMIC_EXEC_NAMES | frozenset({"patch", "setattr", "delattr", "setitem", "delitem"})
+_PATCH_STR_TAILS = frozenset({"patch"})
+_PATCH_STR_ENDS = ("patch.dict", "patch.multiple")
+_PATCH_ATTR_TAILS = frozenset({"setattr", "delattr"})
+_PATCH_ATTR_ENDS = ("patch.object", "monkeypatch.setattr", "monkeypatch.delattr")
+
+def _walk_no_scopes(stmts: list[ast.stmt]):
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+
+def _direct_import_bindings(stmts: list[ast.stmt], name: str) -> list[tuple[str, str, int] | None]:
+    found: list[tuple[str, str, int] | None] = []
+    for st in stmts:
+        if isinstance(st, ast.Import):
+            for a in st.names:
+                local = a.asname or a.name.split(".", 1)[0]
+                if local == name:
+                    full = a.name if a.asname else local
+                    found.append((full, full.split(".", 1)[0], st.lineno))
+        elif isinstance(st, ast.ImportFrom):
+            for a in st.names:
+                if a.name == "*":
+                    continue
+                if (a.asname or a.name) == name:
+                    if st.level != 0 or not st.module:
+                        found.append(None)
+                    else:
+                        found.append((f"{st.module}.{a.name}", st.module.split(".", 1)[0], st.lineno))
+    return found
+
+def _resolve_single_import(tree: ast.Module | None, fn: ast.FunctionDef | ast.AsyncFunctionDef, name: str, patch_line: int) -> tuple[str, str] | None:
+    def _has_bad_binding(nodes, skip_fn: ast.AST | None = None) -> tuple[int, bool]:
+        imp_cnt = 0
+        for nd in nodes:
+            if nd is skip_fn:
+                continue
+            if isinstance(nd, ast.ImportFrom) and any(a.name == "*" for a in nd.names):
+                return imp_cnt, True
+            if isinstance(nd, (ast.Import, ast.ImportFrom)):
+                imp_cnt += sum(1 for a in nd.names if a.name != "*" and (a.asname or (a.name.split(".", 1)[0] if isinstance(nd, ast.Import) else a.name)) == name)
+            elif isinstance(nd, (ast.Global, ast.Nonlocal)) and name in nd.names:
+                return imp_cnt, True
+            elif isinstance(nd, ast.arg) and nd.arg == name:
+                return imp_cnt, True
+            elif isinstance(nd, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and nd.name == name:
+                return imp_cnt, True
+            elif isinstance(nd, ast.ExceptHandler) and nd.name == name:
+                return imp_cnt, True
+            elif isinstance(nd, (ast.MatchAs, ast.MatchStar)) and nd.name == name:
+                return imp_cnt, True
+            elif isinstance(nd, ast.MatchMapping) and nd.rest == name:
+                return imp_cnt, True
+            elif isinstance(nd, ast.Name) and nd.id == name and isinstance(nd.ctx, (ast.Store, ast.Del)):
+                return imp_cnt, True
+        return imp_cnt, False
+
+    fn_nodes = [nd for nd in ast.walk(fn) if nd is not fn]
+    fn_imp_cnt, fn_bad = _has_bad_binding(fn_nodes)
+    if fn_bad:
+        return None
+    if fn_imp_cnt > 0:
+        direct = _direct_import_bindings(fn.body, name)
+        if fn_imp_cnt != 1 or len(direct) != 1 or direct[0] is None or direct[0][2] >= patch_line:
+            return None
+        return direct[0][0], direct[0][1]
+    if tree is None:
+        return None
+    if any(isinstance(nd, ast.Global) and name in nd.names for nd in ast.walk(tree)):
+        return None
+    mod_nodes = list(_walk_no_scopes(tree.body))
+    mod_imp_cnt, mod_bad = _has_bad_binding(mod_nodes)
+    if mod_bad or mod_imp_cnt != 1:
+        return None
+    direct = _direct_import_bindings(tree.body, name)
+    if len(direct) != 1 or direct[0] is None:
+        return None
+    return direct[0][0], direct[0][1]
+
+def _str_targets_name(s: str, target_full: str) -> bool:
+    return (
+        s == target_full
+        or s.startswith(f"{target_full}.")
+        or target_full.startswith(f"{s}.")
+        or s == "sys.modules"
+        or s.startswith("sys.modules.")
+    )
+
+def _is_distinct_pkg_collaborator_patch(tree: ast.Module | None, fn: ast.FunctionDef | ast.AsyncFunctionDef, n: ast.Call, obj_name: str, target: str) -> bool:
+    if obj_name == target or not obj_name.isidentifier() or not target.isidentifier():
+        return False
+    if any(isinstance(a, ast.Starred) for a in n.args) or any(k.arg is None for k in n.keywords):
+        return False
+    if tree is not None and any(isinstance(nd, ast.ImportFrom) and any(a.name == "*" for a in nd.names) for nd in _walk_no_scopes(tree.body)):
+        return False
+    for nd in ast.walk(fn):
+        if isinstance(nd, ast.ImportFrom) and any(a.asname and a.name in _GUARDED_ALIAS_TAILS for a in nd.names):
+            return False
+        if isinstance(nd, ast.Import) and any(a.asname and a.name.rsplit(".", 1)[-1] in _GUARDED_ALIAS_TAILS for a in nd.names):
+            return False
+    obj_imp = _resolve_single_import(tree, fn, obj_name, n.lineno)
+    tgt_imp = _resolve_single_import(tree, fn, target, n.lineno)
+    if obj_imp is None or tgt_imp is None:
+        return False
+    _obj_full, obj_top = obj_imp
+    tgt_full, tgt_top = tgt_imp
+    if not obj_top or not tgt_top or obj_top == tgt_top or obj_top in _DISALLOWED_COLLAB_PKGS:
+        return False
+    parents = {id(ch): p for p in ast.walk(fn) for ch in ast.iter_child_nodes(p)}
+    for nd in ast.walk(fn):
+        if isinstance(nd, ast.Name) and nd.id == target and isinstance(nd.ctx, ast.Load):
+            par = parents.get(id(nd))
+            if not ((isinstance(par, ast.Call) and par.func is nd) or (isinstance(par, ast.Attribute) and par.value is nd and isinstance(par.ctx, ast.Load))):
+                return False
+        elif isinstance(nd, ast.Subscript) and isinstance(nd.ctx, (ast.Store, ast.Del)):
+            vch = _chain(nd.value)
+            if vch is not None and vch.rsplit(".", 1)[-1] in ("modules", "__dict__"):
+                return False
+        elif isinstance(nd, ast.Call) and (cch := _chain(nd.func)):
+            tail = cch.rsplit(".", 1)[-1]
+            if tail in _DYNAMIC_EXEC_NAMES:
+                return False
+            if tail in ("setitem", "delitem"):
+                ach = _chain(nd.args[0]) if nd.args else None
+                if not ach or ach.rsplit(".", 1)[-1] in ("modules", "__dict__"):
+                    return False
+                continue
+            if tail in _DICT_MUTATORS:
+                recv = cch.rsplit(".", 1)[0] if "." in cch else ""
+                if recv and recv.rsplit(".", 1)[-1] in ("modules", "__dict__"):
+                    return False
+                continue
+            is_str_patch = tail in _PATCH_STR_TAILS or cch.endswith(_PATCH_STR_ENDS)
+            is_attr_patch = tail in _PATCH_ATTR_TAILS or cch.endswith(_PATCH_ATTR_ENDS)
+            if not (is_str_patch or is_attr_patch):
+                continue
+            if any(isinstance(a, ast.Starred) for a in nd.args) or any(k.arg is None for k in nd.keywords):
+                return False
+            if is_str_patch:
+                t_arg = nd.args[0] if nd.args else next((k.value for k in nd.keywords if k.arg == "target"), None)
+                if not isinstance(t_arg, ast.Constant) or not isinstance(t_arg.value, str) or _str_targets_name(t_arg.value, tgt_full):
+                    return False
+            else:
+                is_mp_str = cch.endswith(("monkeypatch.setattr", "monkeypatch.delattr")) and (
+                    (len(nd.args) == 1) or (len(nd.args) == 2 and not any(k.arg == "value" for k in nd.keywords) and cch.endswith("monkeypatch.setattr"))
+                )
+                if is_mp_str:
+                    t_arg = nd.args[0]
+                    if not isinstance(t_arg, ast.Constant) or not isinstance(t_arg.value, str) or _str_targets_name(t_arg.value, tgt_full):
+                        return False
+                elif nd.args:
+                    ach = _chain(nd.args[0])
+                    if not ach or ach == target or ach.startswith(f"{target}.") or ach.rsplit(".", 1)[-1] in ("sys", "modules", "__dict__"):
+                        return False
+    return any(
+        isinstance(nd, ast.Call) and (fch := _chain(nd.func)) is not None and (fch == target or fch.startswith(f"{target}."))
+        for nd in _walk_no_scopes(fn.body)
+    )
+
+def _check_sut_mock(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, path: str, *, tree: ast.Module | None = None, site_spans: dict[int, tuple[int, int]] | None = None) -> list[Finding]:
     sut = fn.name.removeprefix("test_")
     if len(sut) < 3: return []
     out: list[Finding] = []
@@ -520,6 +686,8 @@ def _check_sut_mock(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, path
                 }
             if _is_passthrough_patch_object_spy(fn, n, obj_ch, n.args[1].value, with_items):
                 continue
+            if isinstance(n.args[0], ast.Name) and _matches_sut(sut, n.args[1].value, n.args[0].id) and _is_distinct_pkg_collaborator_patch(tree, fn, n, n.args[0].id, n.args[1].value):
+                continue
             root, target = (obj_ch.split(".", 1)[0] if obj_ch else None), n.args[1].value
         elif ch.endswith("monkeypatch.setattr") and n.args:
             is_attr = len(n.args) >= 3 or (len(n.args) == 2 and any(k.arg == "value" for k in n.keywords))
@@ -527,6 +695,8 @@ def _check_sut_mock(fn: ast.FunctionDef | ast.AsyncFunctionDef, qname: str, path
             if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                 obj_ch = _chain(n.args[0]) if is_attr else None
                 if _is_benign_monkeypatch_setattr(n, is_attr, obj_ch, arg.value): continue
+                if is_attr and isinstance(n.args[0], ast.Name) and _matches_sut(sut, arg.value, n.args[0].id) and _is_distinct_pkg_collaborator_patch(tree, fn, n, n.args[0].id, arg.value):
+                    continue
                 if is_attr:
                     root, target = (obj_ch.split(".", 1)[0] if obj_ch else None), arg.value
                 else:
@@ -1687,7 +1857,7 @@ def _scan_python_theater_with_sites(path: str, source: str) -> tuple[list[Findin
                 hf = Finding(RuleId.HOLLOW_ASSERTION, Severity.ERROR, path, ln, "hollow constant or tautological assertion", qname)
             findings.append(hf)
             site_spans[id(hf)] = hsp
-        findings.extend(_check_sut_mock(fn, qname, path, site_spans=site_spans))
+        findings.extend(_check_sut_mock(fn, qname, path, tree=tree, site_spans=site_spans))
         if bad := _check_destructive(fn, qname, path, mod_scope, mod_env, mod_helpers, owners.get(id(fn))): findings.append(bad)
     return findings, site_spans
 
