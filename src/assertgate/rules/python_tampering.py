@@ -704,11 +704,13 @@ def _has_unsafe_node(root: ast.AST, mod_a: dict[str, str] | dict[str, set[str]],
         if any(_walk_expr_al(ex, al, ve) for ex in _fn_hdr_exprs(root)): return True
         _bind_fn_params(root, al, al); return _walk_stmts_al(root.body, al, ve, vs)
     return _walk_stmts_al([root], al, ve, vs) if isinstance(root, ast.stmt) else _walk_expr_al(root, al, ve)
-def _count_assert_conjuncts(test: ast.expr) -> tuple[int, int] | None:
-    if _bool_val(test): return None
+def _count_assert_conjuncts(test: ast.expr, *, strict: bool = True) -> tuple[int, int] | None:
+    if strict and _bool_val(test): return None
     seen: set[object] = set(); chk = strong = 0
     for part in _and_conjuncts(test):
-        if _bool_val(part): return None
+        if _bool_val(part):
+            if strict: return None
+            continue
         if (tpairs := _tuple_eq_pairs(part)) is not None:
             for ae, be in tpairs:
                 if not _cmp_taut(ast.Eq(), ae, be) and (key := _pair_sig("eq", ae, be)) not in seen:
@@ -719,7 +721,7 @@ def _count_assert_conjuncts(test: ast.expr) -> tuple[int, int] | None:
                     seen.add(key); chk += 1; strong += 1
         elif (key := ("C", ast.dump(part))) not in seen:
             seen.add(key); chk += 1
-    return (chk, strong) if chk > 0 else None
+    return (chk, strong) if chk > 0 else (None if strict else (1, 0))
 def _count_cls_defs(stmts: list[ast.stmt], out: Counter[str]) -> None:
     [out.__setitem__(st.name, out[st.name] + 1) if isinstance(st, (*_FN, ast.ClassDef)) else _count_cls_defs(_sub_stmts(st), out) for st in stmts]
 def _has_sm_mut(tree: ast.Module, al_u: dict[str, set[str]]) -> bool:
@@ -2064,6 +2066,117 @@ def _collapsed_if_else_credit(ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: 
         if run[0] < max_c or run[1] < max_s or not any(c == max_c and s == max_s and d <= run[2] for c, s, d in branches): return 0
         credit += sum(c for c, _, _ in branches) - max_c; i += 1; j = k
     return credit if i == len(o_stmts) and j == len(n_stmts) else 0
+_EQ_CREDIT_CMP_OPS = (ast.Eq, ast.NotEq, ast.Is, ast.IsNot, ast.In, ast.NotIn, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+_EQ_CREDIT_STR_METH = frozenset({"startswith", "endswith"})
+_EQ_CREDIT_IMPURE = (ast.Call, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom, ast.Lambda)
+def _is_pure_chain_expr(node: ast.AST) -> bool:
+    cur: ast.AST = node
+    while True:
+        if isinstance(cur, ast.Name): return isinstance(cur.ctx, ast.Load)
+        if isinstance(cur, ast.Attribute) and isinstance(cur.ctx, ast.Load): cur = cur.value
+        elif isinstance(cur, ast.Subscript) and isinstance(cur.ctx, ast.Load) and (cv := _const_val(cur.slice))[0] and type(cv[1]) in (int, str): cur = cur.value
+        else: return False
+def _split_target_slices(target: ast.expr, lhs_sig: str) -> list[ast.expr] | None:
+    slices: list[ast.expr] = []; cur: ast.AST = target
+    while _op_sig(cur) != lhs_sig:
+        if not isinstance(cur, ast.Subscript): return None
+        slices.append(cur.slice); cur = cur.value
+    return list(reversed(slices))
+def _pure_cls_call(node: ast.AST, aliases: dict[str, str]) -> tuple[str, str, dict[str, ast.expr]] | None:
+    if not isinstance(node, ast.Call) or node.args or not node.keywords or (ch := _chain(node.func)) is None or not (sym := _resolve(node.func, aliases)): return None
+    kw_map: dict[str, ast.expr] = {}
+    for k in node.keywords:
+        if k.arg is None or k.arg in kw_map or not _is_pure_lit(k.value): return None
+        kw_map[k.arg] = k.value
+    return sym, ch.split(".", 1)[0], kw_map
+def _step_to_cls(rhs: ast.expr, slices: list[ast.expr], aliases: dict[str, str]) -> tuple[str, str, dict[str, ast.expr]] | None:
+    cur: ast.AST = rhs
+    for sl in slices:
+        if (nxt := _step_container(cur, sl)) is None: return None
+        cur = nxt
+    return _pure_cls_call(cur, aliases)
+def _fn_bound_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    out = set(_fn_args(fn))
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)): out.add(n.id)
+        elif isinstance(n, ast.alias): out.add(n.asname or n.name.split(".", 1)[0])
+        elif isinstance(n, _FN_CLS) and n is not fn: out.add(n.name)
+        elif isinstance(n, _GLOB_NONLOC): out.update(n.names)
+        elif isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name: out.add(n.name)
+        elif isinstance(n, ast.MatchMapping) and n.rest: out.add(n.rest)
+        elif _TYPE_ALIAS and isinstance(n, _TYPE_ALIAS) and isinstance(n.name, ast.Name): out.add(n.name.id)
+    return out
+def _cls_unshadowed(sym: str, roots: tuple[str, str], old_tree: ast.Module, new_tree: ast.Module, old_mr1: tuple[bool, set[str]], new_mr1: tuple[bool, set[str]], sh_o: set[str], sh_n: set[str]) -> bool:
+    bad_r = set(roots)
+    if bad_r & (old_mr1[1] | new_mr1[1] | sh_o | sh_n): return False
+    leaf = sym.rsplit(".", 1)[-1]; bad_l = bad_r | {leaf}
+    for tr in (old_tree, new_tree):
+        for n in ast.walk(tr):
+            if (isinstance(n, _FN_CLS) and n.name in bad_l) or (isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.attr == leaf): return False
+            if isinstance(n, ast.ClassDef) and any(bad_r & _block_binds(st) for st in n.body): return False
+            if isinstance(n, ast.Global) and (bad_r & set(n.names)): return False
+            if isinstance(n, ast.Call) and (ch := _chain(n.func)) is not None and ch.rsplit(".", 1)[-1] in _OS_CAP_PATCH_LEAVES:
+                if any(isinstance(sub, ast.Constant) and isinstance(sub.value, str) and (sub.value == sym or sub.value.rsplit(".", 1)[-1] in bad_l) for a in (*n.args, *(k.value for k in n.keywords)) for sub in ast.walk(a)): return False
+    return True
+def _parse_old_eq_check(test: ast.expr, old_a: dict[str, str], std_blk_o: frozenset[str], sh_o: set[str]) -> tuple[str, ast.expr, object] | None:
+    if isinstance(test, ast.Call) and isinstance(test.func, ast.Name) and test.func.id == "isinstance" and not test.keywords and len(test.args) == 2:
+        if "isinstance" in (std_blk_o | sh_o | old_a.keys()) or not _is_pure_chain_expr(test.args[0]) or (ch := _chain(test.args[1])) is None or not (sym := _resolve(test.args[1], old_a)): return None
+        return ("isinstance", test.args[0], (sym, ch.split(".", 1)[0]))
+    if isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute) and test.func.attr in _EQ_CREDIT_STR_METH and not test.keywords and len(test.args) == 1:
+        if _is_pure_chain_expr(test.func.value) and isinstance(test.func.value, ast.Attribute) and not any(isinstance(n, _EQ_CREDIT_IMPURE) for n in ast.walk(test.args[0])):
+            return ("field", test.func.value.value, test.func.value.attr)
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
+        op, lf, rt = test.ops[0], test.left, test.comparators[0]
+        if isinstance(op, ast.Eq) and "len" not in (std_blk_o | sh_o | old_a.keys()):
+            for lc, vc in ((lf, rt), (rt, lf)):
+                if isinstance(lc, ast.Call) and isinstance(lc.func, ast.Name) and lc.func.id == "len" and not lc.keywords and len(lc.args) == 1 and _is_pure_chain_expr(lc.args[0]) and (cv := _const_val(vc))[0] and type(cv[1]) is int:
+                    return ("len_eq", lc.args[0], cv[1])
+        if isinstance(op, _EQ_CREDIT_CMP_OPS):
+            for fc, oc in ((lf, rt), (rt, lf)):
+                if isinstance(fc, ast.Attribute) and _is_pure_chain_expr(fc) and not any(isinstance(n, _EQ_CREDIT_IMPURE) for n in ast.walk(oc)): return ("field", fc.value, fc.attr)
+    return None
+def _reachable_top_asserts(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.expr]:
+    out: list[ast.expr] = []
+    for st in fn.body:
+        if isinstance(st, (ast.Return, ast.Raise, ast.Break, ast.Continue)): break
+        if isinstance(st, ast.Assert): out.append(st.test)
+    return out
+def _consolidated_eq_credit(old_tree: ast.Module, new_tree: ast.Module, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, oa: int, na: int, old_a: dict[str, str], new_a: dict[str, str], old_mr1: tuple[bool, set[str]], new_mr1: tuple[bool, set[str]], old_std_blk: frozenset[str], old_dyn: bool, new_dyn: bool, sa_cache: dict[tuple[int, int], tuple[Counter[str], set[str]]] | None, sc_cache: dict[int, tuple[set[str], set[str], set[str]]] | None) -> int:
+    if old_mr1[0] or new_mr1[0] or old_dyn or new_dyn: return 0
+    old_top, new_top = _reachable_top_asserts(ofn), _reachable_top_asserts(nfn)
+    top_oa = sum((_count_assert_conjuncts(t, strict=False) or (1, 0))[0] for t in old_top)
+    top_na = sum((_count_assert_conjuncts(t, strict=False) or (1, 0))[0] for t in new_top)
+    if na != top_na: return 0
+    shared = Counter(ast.dump(t) for t in old_top) & Counter(ast.dump(t) for t in new_top)
+    def _rem(items: list[ast.expr]) -> list[ast.expr]:
+        left, out_ = Counter(shared), []
+        for t in items:
+            if left[(d := ast.dump(t))] > 0: left[d] -= 1
+            else: out_.append(t)
+        return out_
+    old_rem, new_rem = _rem(old_top), _rem(new_top)
+    if len(old_rem) < 2 or not new_rem: return 0
+    sh_o, sh_n = _fn_bound_names(ofn), _fn_bound_names(nfn)
+    parsed_old = [_parse_old_eq_check(t, old_a, old_std_blk, sh_o) for t in old_rem]
+    if not any(p is not None and p[0] == "isinstance" for p in parsed_old): return 0
+    ocnt, obad = _cached_single_assign(ofn, old_a, sa_cache, sc_cache); ncnt, nbad = _cached_single_assign(nfn, new_a, sa_cache, sc_cache)
+    used: set[int] = set(); credit = 0; cls_ok_cache: dict[tuple[str, tuple[str, str]], bool] = {}
+    for nt in new_rem:
+        if not (isinstance(nt, ast.Compare) and len(nt.ops) == 1 and isinstance(nt.ops[0], ast.Eq) and len(nt.comparators) == 1): continue
+        for lhs, rhs in ((nt.left, nt.comparators[0]), (nt.comparators[0], nt.left)):
+            if not _is_pure_chain_expr(lhs) or (root := _root_name(lhs)) is None or ocnt[root] > 1 or ncnt[root] > 1 or root in obad or root in nbad: continue
+            if not (isinstance(rhs, (ast.List, ast.Tuple)) and not any(isinstance(e, ast.Starred) for e in rhs.elts)) and _pure_cls_call(rhs, new_a) is None: continue
+            lhs_sig = _op_sig(lhs); matched_tgts: dict[str, dict[str, ast.expr]] = {}; inst_idxs: list[int] = []
+            for i, p in enumerate(parsed_old):
+                if i in used or p is None or p[0] != "isinstance": continue
+                osym, oroot = p[2]  # type: ignore[misc]
+                if (slices := _split_target_slices(p[1], lhs_sig)) is None or (hit := _step_to_cls(rhs, slices, new_a)) is None or hit[0] != osym: continue
+                if not cls_ok_cache.setdefault((osym, (oroot, hit[1])), _cls_unshadowed(osym, (oroot, hit[1]), old_tree, new_tree, old_mr1, new_mr1, sh_o, sh_n)): continue
+                inst_idxs.append(i); matched_tgts[_op_sig(p[1])] = hit[2]
+            if not inst_idxs: continue
+            hit_idxs = list(inst_idxs) + [i for i, p in enumerate(parsed_old) if i not in used and i not in inst_idxs and p is not None and ((p[0] == "field" and (km := matched_tgts.get(_op_sig(p[1]))) is not None and p[2] in km) or (p[0] == "len_eq" and _op_sig(p[1]) == lhs_sig and isinstance(rhs, (ast.List, ast.Tuple)) and len(rhs.elts) == p[2]))]
+            if len(hit_idxs) >= 2: used.update(hit_idxs); credit += len(hit_idxs) - 1; break
+    return credit if credit > 0 and top_na + credit >= top_oa and na + credit >= oa else 0
 def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autouse_ruled_out: bool = False, preset: str = "standard") -> tuple[list[Finding], list[tuple], list[tuple]]:
     """Scan Python test tampering and return (findings, deleted_moves, added_moves)."""
     if preset not in ("standard", "strict"): raise ValueError(f"invalid preset: {preset!r}")
@@ -2162,6 +2275,8 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
                 out.append(Finding(RuleId.ASSERTION_DELETED, Severity.WARNING, path, nfn.lineno, f"assertions replaced with raises check: {oa} -> {na} (raises: {ora} -> {nra})", nq))
             elif (br_credit := _collapsed_if_else_credit(ofn, nfn)) > 0 and na + br_credit >= oa:
                 out.append(Finding(RuleId.ASSERTION_DELETED, Severity.WARNING, path, nfn.lineno, f"if/else assertion branch collapsed into unconditional check: {oa} -> {na}", nq))
+            elif (eq_credit := _consolidated_eq_credit(old_tree, new_tree, ofn, nfn, oa, na, old_a, new_a, old_mr1, new_mr1, old_std_blk_fn(), old_dyn_fn(), new_dyn_fn(), sa_cache, sc_cache)) > 0 and na + eq_credit >= oa:
+                out.append(Finding(RuleId.ASSERTION_DELETED, Severity.WARNING, path, nfn.lineno, f"assertions consolidated into exact equality check: {oa} -> {na}", nq))
             else:
                 out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"assertions reduced: {oa} -> {na}", nq))
         if nra < ora: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nfn.lineno, f"raises checks dropped: {ora} -> {nra}", nq))
