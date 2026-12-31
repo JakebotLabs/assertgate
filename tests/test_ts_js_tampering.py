@@ -1420,6 +1420,111 @@ def test_verified_throws_replaces_assertions_and_fail_closed() -> None:
     assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("test/t.test.ts", old_pre, new_pre))
 
 
+def test_verified_assert_throws_and_rejects_fail_closed() -> None:
+    chai_hdr = "import { assert, test } from 'vitest';\n"
+    node_hdr = "import assert from 'node:assert/strict';\nimport test from 'node:test';\n"
+    old_chai = chai_hdr + (
+        "test('diagnoses missing init', () => {\n"
+        "  const error = readError();\n"
+        "  assert.include(error, 'https://svelte.dev/e/invalid_bundler_config');\n"
+        "  assert.include(error, 'side-effect-only imports');\n"
+        "  assert.include(error, 'sideEffects');\n"
+        "});\n"
+    )
+    # Matches sveltejs/svelte@26eb16d3 (initialization.test.ts:90): const binding + Chai string matcher.
+    new_chai = chai_hdr + (
+        "test('diagnoses missing init', () => {\n"
+        "  const error = assert.throws(() => app.read(document.body), 'https://svelte.dev/e/invalid_bundler_config');\n"
+        "  assert.include(error.message, 'side-effect-only imports');\n"
+        "  assert.include(error.message, 'sideEffects');\n"
+        "});\n"
+    )
+    fs_chai = scan_ts_tampering("test/init.test.ts", old_chai, new_chai, preset="standard")
+    assert not any(f.severity == Severity.ERROR for f in fs_chai), fs_chai
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.WARNING and "throws check" in f.message for f in fs_chai), fs_chai
+
+    # Two assertions replaced by one verified throw + matcher (2 -> 0) works for Chai string/regex/3-arg and Node regex/object/async-cb.
+    old_two = (
+        "test('fails', async () => {\n"
+        "  const res = run();\n"
+        "  assert.equal(res.ok, false);\n"
+        "  assert.include(res.err, 'boom error');\n"
+        "});\n"
+    )
+    for tag, hdr, body in (
+        ("chai_str", chai_hdr, "assert.throws(() => run(), 'boom error');"),
+        ("chai_rx", chai_hdr, "assert.throws(() => run(), /boom error/i);"),
+        ("chai_err_str", chai_hdr, "assert.throws(() => run(), TypeError, 'boom error');"),
+        ("chai_err_rx", chai_hdr, "assert.throws(() => run(), Error, /boom error/i);"),
+        ("chai_rej_str", chai_hdr, "await assert.rejects(runAsync(), 'boom error');"),
+        ("chai_rej_cb", chai_hdr, "const err = await assert.rejects(async () => runAsync(), 'boom error');"),
+        ("chai_ret_rej", chai_hdr, "return assert.rejects(runAsync(), /boom error/);"),
+        ("node_rx", node_hdr, "assert.throws(() => run(), /boom error/i);"),
+        ("node_rx_msg", node_hdr, "assert.throws(() => run(), /boom error/i, 'should fail');"),
+        ("node_obj", node_hdr, "assert.throws(() => run(), { code: 'ERR_BOOM' });"),
+        ("node_rej_obj", node_hdr, "await assert.rejects(async () => runAsync(), { name: 'BoomError', message: /boom error/ });"),
+        ("node_ns", "import * as assert from 'node:assert';\n", "assert.throws(() => run(), /boom error/);"),
+        ("node_strict_named", "import { strict as assert } from 'node:assert';\n", "assert.throws(() => run(), { code: 'ERR_BOOM' });"),
+        ("unimported_rx", "", "assert.throws(() => run(), /boom error/i);"),
+    ):
+        res = scan_ts_tampering("test/t.test.ts", hdr + old_two, hdr + f"test('fails', async () => {{\n  {body}\n}});\n", preset="standard")
+        assert not any(f.severity == Severity.ERROR for f in res), (tag, res)
+        assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.WARNING and "throws check" in f.message for f in res), (tag, res)
+
+    # Zero-arg assert.throws credits 1 only (2 -> 1 warns, 2 -> 0 stays ERROR).
+    old_one = chai_hdr + "test('t', () => {\n  assert.equal(run(), 1);\n  assert.equal(other(), 2);\n});\n"
+    new_one = chai_hdr + "test('t', () => {\n  assert.equal(other(), 2);\n  assert.throws(() => run());\n});\n"
+    assert not any(f.severity == Severity.ERROR for f in scan_ts_tampering("test/t.test.ts", old_one, new_one))
+    new_zero = chai_hdr + "test('t', () => {\n  assert.throws(() => run());\n});\n"
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("test/t.test.ts", old_one, new_zero))
+
+    # Fail-closed adversarial cases: Node string 2nd arg is a failure message (not matcher), plus bad imports, shadows, Promise.reject, self-throw.
+    bad_cases = (
+        ("node_str_not_matcher", node_hdr, "assert.throws(() => run(), 'failure message only');"),
+        ("unimported_str", "", "assert.throws(() => run(), 'boom error');"),
+        ("unimported_obj", "", "assert.throws(() => run(), { code: 'ERR_BOOM' });"),
+        ("chai_obj_not_matcher", chai_hdr, "assert.throws(() => run(), { code: 'ERR_BOOM' });"),
+        ("chai_default_bad", "import assert from 'vitest';\n", "assert.throws(() => run(), 'boom error');"),
+        ("chai_alias_bad", "import { vi as assert } from 'vitest';\n", "assert.throws(() => run(), 'boom error');"),
+        ("unknown_import", "import { assert } from './fake-assert';\n", "assert.throws(() => run(), 'boom error');"),
+        ("mixed_imports", chai_hdr + "import nodeA from 'node:assert';\n", "const assert = nodeA;\nassert.throws(() => run(), /boom error/);"),
+        ("dup_imports", chai_hdr + "import assert from 'node:assert';\n", "assert.throws(() => run(), /boom error/);"),
+        ("shadow_assert", chai_hdr + "const assert = fake;\n", "assert.throws(() => run(), 'boom error');"),
+        ("mut_assert", chai_hdr, "assert = fake;\nassert.throws(() => run(), 'boom error');"),
+        ("empty_cb", chai_hdr, "assert.throws(() => {}, 'boom error');"),
+        ("self_throw", chai_hdr, "assert.throws(() => { throw new Error('boom'); }, 'boom');"),
+        ("rej_cb_self_throw", node_hdr, "await assert.rejects(async () => { throw new Error('boom'); }, /boom error/);"),
+        ("rej_cb_promise_rej", node_hdr, "await assert.rejects(async () => Promise.reject(new Error('boom')), /boom error/);"),
+        ("unawaited_rej", chai_hdr, "assert.rejects(runAsync(), 'boom error');"),
+        ("async_sync_throws", chai_hdr, "assert.throws(async () => run(), 'boom error');"),
+        ("generic_error", node_hdr, "assert.throws(() => run(), Error);"),
+        ("empty_obj", node_hdr, "assert.throws(() => run(), {});"),
+        ("spread_obj", node_hdr, "assert.throws(() => run(), { ...x, code: 'ERR_BOOM' });"),
+        ("alt_regex", node_hdr, "assert.throws(() => run(), /foo|bar/);"),
+        ("comma_decl", chai_hdr, "const err = assert.throws(() => run(), 'boom error'), x = 1;"),
+        ("in_catch", chai_hdr, "try { assert.throws(() => run(), 'boom error'); } catch {}"),
+        ("dead_if", chai_hdr, "if (false) { assert.throws(() => run(), 'boom error'); }"),
+        ("spread_first_arg", chai_hdr, "assert.throws(...args);"),
+        ("global_mut", chai_hdr + "Object.defineProperty(globalThis, 'assert', {});\n", "assert.throws(() => run(), 'boom error');"),
+        ("assert_extra_args", node_hdr, "assert.throws(() => run(), /boom error/, 'msg', 'extra');"),
+        ("chai_unknown_2nd_id", chai_hdr, "assert.throws(() => run(), maybeEmptyStr, 'boom error');"),
+        ("node_fake_strict_as", "import { strict as assert } from './fake-assert';\n", "assert.throws(() => run(), /boom error/);"),
+        ("node_fake_ns_as", "import * as assert from './fake-assert';\n", "assert.throws(() => run(), /boom error/);"),
+    )
+    for tag, hdr, body in bad_cases:
+        res = scan_ts_tampering("test/t.test.ts", hdr + old_two, hdr + f"test('fails', async () => {{\n  {body}\n}});\n", preset="standard")
+        assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in res), (tag, res)
+
+    # Mixed expect().toThrow + assert.throws cannot stack past nra - ora or bypass prior throw counts.
+    old_pre = chai_hdr + "test('t', () => {\n  expect(() => a()).toThrow();\n  assert.equal(b(), 1);\n  assert.equal(c(), 2);\n});\n"
+    new_pre = chai_hdr + "test('t', () => {\n  assert.throws(() => a(), 'specific error');\n});\n"
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("test/t.test.ts", old_pre, new_pre))
+    # const binding with TypeScript return annotation also works.
+    typed_new = chai_hdr + "test('diagnoses missing init', () => {\n  const error: Error = assert.throws(() => app.read(document.body), 'https://svelte.dev/e/invalid_bundler_config');\n  assert.include(error.message, 'side-effect-only imports');\n  assert.include(error.message, 'sideEffects');\n});\n"
+    assert not any(f.severity == Severity.ERROR for f in scan_ts_tampering("test/init.test.ts", old_chai, typed_new, preset="standard"))
+
+
+
 
 
 
