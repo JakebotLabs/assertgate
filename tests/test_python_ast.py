@@ -656,3 +656,105 @@ def test_attr_identity_check_warns_only_with_real_assertion() -> None:
         head_sources={"tests/test_edit.py": "def test_edit(obj):\n    assert obj.val == 1\n    assert obj.prop is obj.prop\n"},
     )
     assert any(f.rule_id == RuleId.ASSERTION_WEAKENED and f.severity == Severity.ERROR for f in rep_add.findings)
+
+
+def test_patch_object_passthrough_spy_exempts_sut_mocking_only() -> None:
+    clean_cases = [
+        # Mirrors huggingface/transformers@71c2a8c1 (wraps exact target + real assertions)
+        (
+            "from unittest import mock\n"
+            "def test_decode(processor):\n"
+            "    with mock.patch.object(processor.audio_tokenizer, 'decode', wraps=processor.audio_tokenizer.decode) as spy:\n"
+            "        out = processor.decode([1, 2])\n"
+            "    assert spy.call_args.args[0] == [1, 2]\n"
+            "    assert out == [1, 2]\n"
+        ),
+        # Unbound with patch.object(..., side_effect=...)
+        (
+            "from unittest.mock import patch\n"
+            "def test_setup_defaults(WorkController, Worker):\n"
+            "    with patch.object(WorkController, 'setup_defaults', autospec=True, side_effect=WorkController.setup_defaults):\n"
+            "        w = Worker()\n"
+            "    assert w.ready is True\n"
+        ),
+        # Async with
+        (
+            "from unittest.mock import patch\n"
+            "async def test_fetch(client):\n"
+            "    async with patch.object(client, 'fetch', wraps=client.fetch) as spy:\n"
+            "        res = await client.fetch('/x')\n"
+            "    assert spy.call_count >= 0 and res == 'ok'\n"
+        ),
+        # Unbound direct call + safe read-only mock inspection on obj.attr
+        (
+            "from unittest.mock import patch\n"
+            "def test_decode(p):\n"
+            "    with patch.object(p, 'decode', wraps=p.decode):\n"
+            "        out = p.decode([1, 2])\n"
+            "        assert p.decode.call_count == 1\n"
+            "    assert out == [1, 2]\n"
+        ),
+        # Sequential spies on the same target
+        (
+            "from unittest.mock import patch\n"
+            "def test_decode(p):\n"
+            "    with patch.object(p, 'decode', wraps=p.decode) as spy1:\n"
+            "        r1 = p.decode(1)\n"
+            "    with patch.object(p, 'decode', wraps=p.decode) as spy2:\n"
+            "        r2 = p.decode(2)\n"
+            "    assert r1 == 1 and r2 == 2 and spy1.call_count == 1 and spy2.call_count == 1\n"
+        ),
+    ]
+    for src in clean_cases:
+        assert scan_python_theater("tests/test_spy.py", src) == [], src
+
+    # Mirrors celery/celery@8a2f3872: no sut_mocking, still caught by mock_only_theater
+    celery_src = (
+        "from unittest.mock import patch\n"
+        "def test_setup_defaults_called_once(WorkController, Worker):\n"
+        "    with patch.object(WorkController, 'setup_defaults', autospec=True, side_effect=WorkController.setup_defaults) as setup_defaults:\n"
+        "        Worker()\n"
+        "    setup_defaults.assert_called_once()\n"
+    )
+    assert _rules(scan_python_theater("tests/test_worker.py", celery_src)) == {RuleId.MOCK_ONLY_THEATER}
+
+    # Fail-closed cases that must still report sut_mocking
+    bad_cases = [
+        ("plain_patch", "def test_decode(p):\n    with patch.object(p, 'decode'):\n        assert p.decode() == 1\n"),
+        ("wrong_wraps", "def test_decode(p, q):\n    with patch.object(p, 'decode', wraps=q.decode):\n        assert p.decode() == 1\n"),
+        ("wrong_side_effect", "def test_decode(p):\n    with patch.object(p, 'decode', side_effect=lambda: 1):\n        assert p.decode() == 1\n"),
+        ("both_wraps_and_se", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode, side_effect=lambda: 1):\n        assert p.decode() == 1\n"),
+        ("return_value_override", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode, return_value=1):\n        assert p.decode() == 1\n"),
+        ("new_pos_arg", "def test_decode(p):\n    with patch.object(p, 'decode', lambda: 1, wraps=p.decode):\n        assert p.decode() == 1\n"),
+        ("unknown_kw", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode, _mock_return_value=1):\n        assert p.decode() == 1\n"),
+        ("kwargs_splat", "def test_decode(p, kw):\n    with patch.object(p, 'decode', wraps=p.decode, **kw):\n        assert p.decode() == 1\n"),
+        ("mutated_return_value", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode) as spy:\n        spy.return_value = 1\n        assert p.decode() == 1\n"),
+        ("mutated_side_effect", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode) as spy:\n        spy.side_effect = lambda: 1\n        assert p.decode() == 1\n"),
+        ("configure_mock", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode) as spy:\n        spy.configure_mock(return_value=1)\n        assert p.decode() == 1\n"),
+        ("spy_dunder_init", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode) as spy:\n        spy.__init__(return_value=99)\n        assert p.decode() == 99\n"),
+        ("spy_mangled_setter", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode) as spy:\n        spy._NonCallableMock__set_return_value(99)\n        assert p.decode() == 99\n"),
+        ("alias_escape", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode) as spy:\n        s = spy\n        assert p.decode() == 1\n"),
+        ("setattr_alias", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode) as spy:\n        setattr(spy, 'return_value', 1)\n        assert p.decode() == 1\n"),
+        ("unbound_direct_return_value", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode):\n        p.decode.return_value = 42\n        assert p.decode(1) == 42\n"),
+        ("bound_direct_return_value", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode) as spy:\n        p.decode.return_value = 42\n        assert p.decode(1) == 42\n"),
+        ("unbound_direct_side_effect", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode):\n        p.decode.side_effect = lambda: 42\n        assert p.decode() == 42\n"),
+        ("unbound_direct_configure_mock", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode):\n        p.decode.configure_mock(return_value=42)\n        assert p.decode() == 42\n"),
+        ("bound_direct_configure_mock", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode) as spy:\n        p.decode.configure_mock(return_value=42)\n        assert p.decode() == 42\n"),
+        ("unbound_direct_setattr", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode):\n        setattr(p.decode, 'return_value', 42)\n        assert p.decode() == 42\n"),
+        ("bound_direct_setattr", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode) as spy:\n        setattr(p.decode, 'return_value', 42)\n        assert p.decode() == 42\n"),
+        ("unbound_direct_alias", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode):\n        m = p.decode\n        m.return_value = 42\n        assert p.decode() == 42\n"),
+        ("bound_direct_alias", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode) as spy:\n        m = p.decode\n        m.return_value = 42\n        assert p.decode() == 42\n"),
+        ("unbound_direct_getattr", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode):\n        m = getattr(p, 'decode')\n        m.return_value = 42\n        assert p.decode() == 42\n"),
+        ("unbound_direct_dunder_init", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode):\n        p.decode.__init__(return_value=99)\n        assert p.decode() == 99\n"),
+        ("unbound_direct_mangled_setter", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode):\n        p.decode._NonCallableMock__set_return_value(99)\n        assert p.decode() == 99\n"),
+        ("target_mutated", "def test_decode(p):\n    p.decode = lambda: 1\n    with patch.object(p, 'decode', wraps=p.decode):\n        assert p.decode() == 1\n"),
+        ("target_setattr", "def test_decode(p):\n    setattr(p, 'decode', lambda: 1)\n    with patch.object(p, 'decode', wraps=p.decode):\n        assert p.decode() == 1\n"),
+        ("non_with_start", "def test_decode(p):\n    cm = patch.object(p, 'decode', wraps=p.decode)\n    m = cm.start()\n    m.return_value = 1\n    assert p.decode() == 1\n"),
+        ("decorator_form", "@patch.object(p, 'decode', wraps=p.decode)\ndef test_decode(m):\n    m.return_value = 1\n    assert p.decode() == 1\n"),
+        ("call_root", "def test_decode(get_p):\n    with patch.object(get_p(), 'decode', wraps=get_p().decode):\n        assert 1 + 1 == 2\n"),
+        ("tuple_alias", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode) as (spy,):\n        assert p.decode() == 1\n"),
+        ("reused_alias", "def test_decode(p):\n    with patch.object(p, 'decode', wraps=p.decode) as spy:\n        assert p.decode() == 1\n    with patch.object(p, 'decode', wraps=p.decode) as spy:\n        assert p.decode() == 1\n"),
+    ]
+    for label, src in bad_cases:
+        assert _rules(scan_python_theater("tests/test_bad_spy.py", src)) == {RuleId.SUT_MOCKING}, (label, src)
+
