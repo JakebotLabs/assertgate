@@ -25,6 +25,7 @@ _SAFE_NODE_CTOR_EXPORTS = {
 }
 _SAFE_NODE_MOCK_PREFIXES = ("stream/", "node:stream/", "events/", "node:events/")
 _MUT_ROOT_NAMES = _SAFE_FRESH_CTORS | {"Object", "Reflect"}
+_TRUSTED_EXPECT_MODS = frozenset({"vitest", "@jest/globals", "@playwright/test", "jest", "chai", "bun:test"})
 _DEFPROP_BLOCKED_TARGETS = _ASSERT_IDS | _MOCK_ROOTS | _MUT_ROOT_NAMES | frozenset({
     "globalThis", "window", "global", "self", "process", "Deno", "module", "exports",
     "require", "Function", "Proxy", "this", "arguments", "true", "false", "null", "undefined",
@@ -817,8 +818,67 @@ def _is_ts_type_colon(toks: list[Tok], c_idx: int, m: dict[int, int], rm: dict[i
     if id_i < 0 or toks[id_i].kind != "id": return False
     if (id_i > 0 and toks[id_i - 1].kind == "id" and toks[id_i - 1].val in ("const", "let", "var") and _is_bare(toks, id_i - 1)) or (is_fn_p and (id_i == k + 1 or toks[id_i - 1].val in ("(", ",", "...") or (toks[id_i - 1].kind == "id" and toks[id_i - 1].val in _CLS_MODS))): return True
     return _is_tb()
+def _expect_any_obj_safe(toks: list[Tok], m: dict[int, int], is_ts: bool) -> bool:
+    trusted_imp: set[int] = set(); trusted_mods: set[str] = set(); n, i = len(toks), 0
+    while i < n:
+        t = toks[i]; bare = t.kind == "id" and _is_bare(toks, i)
+        if bare and t.val == "import" and i + 1 < n and toks[i + 1].val not in ("(", ".") and toks[i + 1].kind != "str":
+            j, imp_ok, is_type_imp = i + 1, set(), (toks[i + 1].kind == "id" and toks[i + 1].val == "type")
+            while j < n and toks[j].val not in (";", "from") and not (j > i + 1 and toks[j].line > toks[j - 1].line and toks[j - 1].val != ","):
+                if toks[j].val == "{" and j in m:
+                    cb, k = m[j], j + 1
+                    while k < cb:
+                        if toks[k].val == ",": k += 1; continue
+                        end = k
+                        while end < cb and toks[end].val != ",": end += 1
+                        seg = toks[k:end]
+                        if len(seg) == 1 and seg[0].kind == "id" and seg[0].val == "expect": imp_ok.add(k)
+                        elif any(x.kind == "id" and x.val == "expect" for x in seg) and not (len(seg) >= 3 and seg[0].kind == "id" and seg[0].val == "expect" and seg[1].val == "as"):
+                            return False
+                        k = end + 1
+                    j = cb + 1
+                else:
+                    if toks[j].kind == "id" and toks[j].val == "expect" and (j + 1 >= n or toks[j + 1].val != "as"): return False
+                    j += 1
+            if imp_ok:
+                if is_type_imp or j + 1 >= n or toks[j].val != "from" or toks[j + 1].kind != "str" or (spec := unquote_str(toks[j + 1])) not in _TRUSTED_EXPECT_MODS: return False
+                trusted_imp.update(imp_ok); trusted_mods.add(spec)
+            i = j; continue
+        if bare and t.val in ("const", "let", "var") and i + 1 < n:
+            if any("expect" in _pat_ids(toks, a, b) for a, b, _, _ in _walk_decls(toks, i, n, m, is_ts)[0]): return False
+            i += 1; continue
+        if t.val in ("{", "[") and i in m and m[i] + 1 < n and toks[m[i] + 1].val in (_ASSIGN_OPS | {"of", "in"}) and "expect" in _pat_ids(toks, i + 1, m[i] - 1): return False
+        if t.val == "(" and i in m:
+            prev = toks[i - 1].val if i > 0 else ""
+            if (prev == "catch" or (prev not in _CTRL_KW and m[i] + 1 < n and (toks[m[i] + 1].val in ("=>", "{") or (is_ts and toks[m[i] + 1].val == ":")))) and any(toks[pi].val == "expect" for pi in _param_bind_idxs(toks, i, m[i], m, is_ts)): return False
+        elif bare and t.val in ("function", "class"):
+            ni = i + 1 + (t.val == "function" and i + 1 < n and toks[i + 1].val == "*")
+            if ni < n and toks[ni].kind == "id" and toks[ni].val == "expect": return False
+        elif bare and t.val == "expect" and i not in trusted_imp:
+            prev, nxt_v = (toks[i - 1].val if i > 0 else ""), (toks[i + 1].val if i + 1 < n else "")
+            if prev in ("delete", "++", "--"): return False
+            if nxt_v == "(": i += 1; continue
+            if nxt_v == "<":
+                g = skip_generic(toks, i + 1) if is_ts else -1
+                if g <= i + 1 or g >= n or toks[g].val != "(": return False
+                i += 1; continue
+            if nxt_v == "." and i + 2 < n and toks[i + 2].kind == "id":
+                if toks[i + 2].val == "extend" or (toks[i + 2].val == "any" and (i + 3 >= n or toks[i + 3].val != "(")): return False
+                j = i + 1
+                while j < n:
+                    if toks[j].val in (".", "?.") and j + 1 < n and toks[j + 1].kind == "id": j += 2
+                    elif toks[j].val == "[" and j in m: j = m[j] + 1
+                    elif toks[j].val == "?." and j + 1 < n and toks[j + 1].val == "[" and j + 1 in m: j = m[j + 1] + 1
+                    else: break
+                if j < n and toks[j].val in (_ASSIGN_OPS | {"++", "--"}): return False
+                i += 1; continue
+            return False
+        i += 1
+    if trusted_mods and any(spec in trusted_mods for _, spec, _, _ in _collect_imports_and_mocks(toks, m, is_ts, "")[1]):
+        return False
+    return True
 def _mut_roots_unsafe(toks: list[Tok], m: dict[int, int], is_ts: bool) -> set[str]:
-    bad: set[str] = set(); rm, n, i = {v: k for k, v in m.items()}, len(toks), 0
+    bad: set[str] = set(); any_obj_seen, rm, n, i = False, {v: k for k, v in m.items()}, len(toks), 0
     while i < n:
         t = toks[i]; bare = t.kind == "id" and _is_bare(toks, i)
         if bare and t.val == "import" and i + 1 < n and toks[i + 1].val not in ("(", ".") and toks[i + 1].kind != "str":
@@ -843,7 +903,23 @@ def _mut_roots_unsafe(toks: list[Tok], m: dict[int, int], is_ts: bool) -> set[st
         elif bare and t.val in _MUT_ROOT_NAMES:
             prev, nxt_v = (toks[i - 1].val if i > 0 else ""), (toks[i + 1].val if i + 1 < n else "")
             type_ok = prev in ("instanceof", "typeof", "extends") or (is_ts and (prev in _TS_ONLY_PREV or (prev == ":" and _is_ts_type_colon(toks, i - 1, m, rm, is_ts))))
-            if prev in ("delete", "++", "--") or nxt_v in (_ASSIGN_OPS | {"++", "--", "of", "in"}) or (i + 1 < n and toks[i + 1].val == "=>" and prev != ".") or (t.val in ("Object", "Reflect") and nxt_v not in (".", "?.") and not type_ok): bad.add(t.val)
+            any_obj_ok = (
+                t.val == "Object"
+                and i >= 4
+                and prev == "("
+                and nxt_v == ")"
+                and m.get(i - 1) == i + 1
+                and toks[i - 2].kind == "id"
+                and toks[i - 2].val == "any"
+                and toks[i - 3].val == "."
+                and toks[i - 4].kind == "id"
+                and toks[i - 4].val == "expect"
+                and _is_bare(toks, i - 4)
+                and not (i >= 5 and toks[i - 5].kind == "id" and toks[i - 5].val == "new")
+            )
+            if any_obj_ok:
+                any_obj_seen = True
+            elif prev in ("delete", "++", "--") or nxt_v in (_ASSIGN_OPS | {"++", "--", "of", "in"}) or (i + 1 < n and toks[i + 1].val == "=>" and prev != ".") or (t.val in ("Object", "Reflect") and nxt_v not in (".", "?.") and not type_ok): bad.add(t.val)
             elif i + 1 < n and toks[i + 1].val in (".", "?."):
                 j = i + 1
                 while j < n:
@@ -871,6 +947,7 @@ def _mut_roots_unsafe(toks: list[Tok], m: dict[int, int], is_ts: bool) -> set[st
                 if not safe_assign_create:
                     bad.add(t.val)
         i += 1
+    if any_obj_seen and not _expect_any_obj_safe(toks, m, is_ts): bad.add("Object")
     return bad
 def _safe_node_ctors(toks: list[Tok], m: dict[int, int], is_ts: bool) -> set[str]:
     mocked = _collect_imports_and_mocks(toks, m, is_ts, "")[1]

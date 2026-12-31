@@ -979,4 +979,70 @@ def test_enum_flag_define_property_allows_only_safe_non_reserved_toggles() -> No
     assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", bad_src))
 
 
+def test_ts_expect_any_object_does_not_poison_object_root() -> None:
+    from assertgate.rules.ts_js_ast import _assert_globals_mutated
+    from assertgate.rules.ts_js_lexer import match_delims, tokenize_ts
+
+    def _mut(src: str, is_ts: bool = True) -> bool:
+        toks, _ = tokenize_ts(src)
+        return _assert_globals_mutated(toks, match_delims(toks), is_ts)
+
+    safe_cases = [
+        "const req = Object.defineProperty({}, 'socket', { get: () => null }); expect(req).toEqual(expect.any(Object));\n",
+        "import { describe, it, expect, vi } from 'vitest';\nconst e = new Error('boom'); Object.defineProperty(e, 'stack', { get: () => '' }); expect(e).toEqual(expect.any(Object));\n",
+        "import { expect } from '@jest/globals';\nconst o = {}; Object.defineProperty(o, 'a', { value: 1 }); expect(o).toEqual(expect.any(Object));\n",
+        "import { expect as myExpect } from './custom';\nconst o = {}; Object.defineProperty(o, 'a', { value: 1 }); expect(o).toEqual(expect.any(Object));\n",
+        "const o = {}; Object.defineProperty(o, 'a', { value: 1 }); expect<unknown>(o).toEqual(expect.any(Object));\n",
+    ]
+    blocked_cases = [
+        # Wrong matcher / receiver / namespace / extra arg / constructor call
+        "const o = {}; Reflect.defineProperty(o, 'a', { value: 1 }); expect.any(Reflect);\n",
+        "const o = {}; Object.defineProperty(o, 'a', { value: 1 }); expect.any(Object, extra);\n",
+        "const o = {}; Object.defineProperty(o, 'a', { value: 1 }); expect.any(Object || x);\n",
+        "const o = {}; Object.defineProperty(o, 'a', { value: 1 }); expect.any(Object as any);\n",
+        "const o = {}; Object.defineProperty(o, 'a', { value: 1 }); foo.expect.any(Object);\n",
+        "const o = {}; Object.defineProperty(o, 'a', { value: 1 }); new expect.any(Object);\n",
+        "const o = {}; Object.defineProperty(o, 'a', { value: 1 }); fake.any(Object);\n",
+        # Shadowed, aliased, mutated, or untrusted expect
+        "function f(expect: any) { return expect.any(Object); }\nconst o = {}; Object.defineProperty(o, 'a', { value: 1 });\n",
+        "const f = (expect: any) => expect.any(Object);\nconst o = {}; Object.defineProperty(o, 'a', { value: 1 });\n",
+        "const g = expect; g.any = evil;\nconst o = {}; Object.defineProperty(o, 'a', { value: 1 }); expect.any(Object);\n",
+        "const a = expect.any; a(Object);\nconst o = {}; Object.defineProperty(o, 'a', { value: 1 }); expect.any(Object);\n",
+        "expect.any = evil;\nconst o = {}; Object.defineProperty(o, 'a', { value: 1 }); expect.any(Object);\n",
+        "delete expect.any;\nconst o = {}; Object.defineProperty(o, 'a', { value: 1 }); expect.any(Object);\n",
+        "vi.spyOn(expect, 'any');\nconst o = {}; Object.defineProperty(o, 'a', { value: 1 }); expect.any(Object);\n",
+        "import { expect } from './evil';\nconst o = {}; Object.defineProperty(o, 'a', { value: 1 }); expect.any(Object);\n",
+        "import { fake as expect } from 'vitest';\nconst o = {}; Object.defineProperty(o, 'a', { value: 1 }); expect.any(Object);\n",
+        "import expect from 'vitest';\nconst o = {}; Object.defineProperty(o, 'a', { value: 1 }); expect.any(Object);\n",
+        "import { expect, vi } from 'vitest';\nvi.mock('vitest', () => ({ expect: fake }));\nconst o = {}; Object.defineProperty(o, 'a', { value: 1 }); expect.any(Object);\n",
+        "import type { expect } from 'vitest';\nconst o = {}; Object.defineProperty(o, 'a', { value: 1 }); expect.any(Object);\n",
+        # Object itself still poisoned elsewhere
+        "Object.create = fake;\nconst o = Object.create(null); Object.defineProperty(o, 'a', { value: 1 }); expect.any(Object);\n",
+        "const Object = fake;\nconst o = {}; Object.defineProperty(o, 'a', { value: 1 }); expect.any(Object);\n",
+        "expect < 1;\nconst o = {}; Object.defineProperty(o, 'a', { value: 1 }); expect.any(Object);\n",
+    ]
+    for src in safe_cases:
+        assert not _mut(src), src
+    for src in blocked_cases:
+        assert _mut(src), src
+
+    # Behavioral check: outer helper remains credited when file uses expect.any(Object) + fresh Object.defineProperty.
+    ok_src = (
+        "function h() { expect(get()).toBe(1); }\n"
+        "it('t', () => { const req = Object.defineProperty({}, 'socket', { get: () => null }); h(); expect(m).toHaveBeenCalledWith(expect.any(Object)); expect(req).toBeDefined(); });\n"
+    )
+    ok_mock_src = (
+        "function h() { expect(get()).toBe(1); }\n"
+        "it('t', () => { const req = Object.defineProperty({}, 'socket', { get: () => null }); h(); expect(m).toHaveBeenCalledWith(expect.any(Object)); });\n"
+    )
+    bad_src = (
+        "function h() { expect(get()).toBe(1); }\n"
+        "const evil = (expect: any) => expect.any(Object);\n"
+        "it('t', () => { const req = Object.defineProperty({}, 'socket', { get: () => null }); evil(fake); h(); expect(m).toHaveBeenCalled(); });\n"
+    )
+    assert scan_ts_theater("a.test.ts", ok_src) == []
+    assert scan_ts_theater("a.test.ts", ok_mock_src) == []
+    assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", bad_src))
+
+
 
