@@ -136,15 +136,30 @@ def _is_zero_exit(call: ast.Call, aliases: dict[str, str]) -> bool:
     return v is None or v is False or (isinstance(v, int) and not isinstance(v, bool) and v == 0)
 _merge_ex = lambda dst, *srcs: [dst.update({k: v for k, v in br.items() if (v in _EXIT_ZERO_CALLS or v in _EXIT_ROOTS) and not dst.get(k)}) for br in srcs]
 _skip_hits = lambda expr, aliases: sum(1 for n in ast.walk(expr) if not isinstance(n, ast.Call) and isinstance(n, (ast.Attribute, ast.Name)) and _resolve(n, aliases) in _SKIP_DECORATORS)
+_STR_COND_BAD_NODES = (ast.Lambda, ast.NamedExpr, ast.Yield, ast.YieldFrom, ast.Await)
+_STR_COND_BAD_CALLS = frozenset({"eval", "exec", "compile", "globals", "locals", "vars", "__import__"})
+def _is_nonconst_cond(c: ast.AST, is_pytest_cond: bool) -> bool:
+    if is_pytest_cond and isinstance(c, ast.Constant) and isinstance(c.value, str):
+        if not c.value or len(c.value) > 512: return False
+        try: inner = ast.parse(c.value, mode="eval").body
+        except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError): return False
+        if isinstance(inner, (ast.List, ast.Tuple, ast.Set)) and inner.elts: return False
+        if isinstance(inner, ast.Dict) and inner.keys: return False
+        if isinstance(inner, ast.JoinedStr) and any(isinstance(v, ast.Constant) and isinstance(v.value, str) and v.value for v in inner.values): return False
+        for n in ast.walk(inner):
+            if isinstance(n, _STR_COND_BAD_NODES): return False
+            if isinstance(n, ast.Call) and (isinstance(n.func, (ast.Call, ast.Subscript)) or ((ch := _chain(n.func)) is not None and ch.rsplit(".", 1)[-1] in _STR_COND_BAD_CALLS)): return False
+        c = inner
+    return not _const_val(c)[0] and not _bool_val(c, True) and not _bool_val(c, False)
 def _is_reasoned_cond_skip(dec: ast.AST, aliases: dict[str, str]) -> bool:
     if not isinstance(dec, ast.Call) or (res := _resolve(dec.func, aliases)) not in _COND_SKIP_DECORATORS: return False
     if any(isinstance(a, ast.Starred) for a in dec.args) or any(k.arg is None for k in dec.keywords): return False
     kw = {k.arg: k.value for k in dec.keywords if k.arg}
-    if res == "pytest.mark.xfail" and dec.args and "condition" in kw: return False
     is_pytest_cond = res in ("pytest.mark.skipif", "pytest.mark.xfail")
+    if is_pytest_cond and dec.args and "condition" in kw: return False
     conds = (list(dec.args) or ([kw["condition"]] if "condition" in kw else [])) if is_pytest_cond else ([dec.args[0]] if dec.args else ([kw["condition"]] if "condition" in kw else []))
     reason = kw.get("reason") if is_pytest_cond else (dec.args[1] if len(dec.args) > 1 else kw.get("reason"))
-    return bool(conds) and isinstance(reason, ast.Constant) and isinstance(reason.value, str) and bool(reason.value.strip()) and all(not _const_val(c)[0] and not _bool_val(c, True) and not _bool_val(c, False) for c in conds)
+    return bool(conds) and isinstance(reason, ast.Constant) and isinstance(reason.value, str) and bool(reason.value.strip()) and all(_is_nonconst_cond(c, is_pytest_cond) for c in conds)
 def _is_nonempty_reason(node: ast.AST | None) -> bool:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return bool(node.value.strip())

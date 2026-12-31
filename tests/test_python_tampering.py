@@ -1930,6 +1930,123 @@ def test_os_fork_child_os_exit_zero_exempt_and_fail_closed() -> None:
         assert any(f.rule_id == RuleId.EXIT_ZERO_IN_TEST and f.severity == Severity.ERROR for f in fs), (label, fs)
 
 
+def test_pytest_string_condition_skipif_and_xfail() -> None:
+    # Mirrors pytest-dev/pytest@c0c69f45 testing/code/test_excinfo.py string-form skipif conditions.
+    old = (
+        "import pytest, unittest\n"
+        "@pytest.mark.skipif('sys.version_info < (3, 11)', reason='py311+')\n"
+        "def test_esc_to_true():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('sys.version_info < (3, 11)', reason='py311+')\n"
+        "def test_esc_drop_reason():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('sys.version_info < (3, 11)', reason='py311+')\n"
+        "def test_keep_str_cond():\n    assert 1 + 1 == 2\n"
+    )
+    new = (
+        "import pytest, unittest\n"
+        "@pytest.mark.skipif('True', reason='always')\n"
+        "def test_esc_to_true():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('sys.version_info < (3, 11)')\n"
+        "def test_esc_drop_reason():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('sys.version_info < (3, 11)', reason='py311+')\n"
+        "def test_keep_str_cond():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('sys.version_info < (3,11)', reason='Column level traceback info added in python 3.11')\n"
+        "def test_skipif_str_pos():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif(condition='platform.system() == \"Windows\"', reason='POSIX only')\n"
+        "def test_skipif_str_kw():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('sys.version_info < (3, 11)', 'sys.platform == \"win32\"', reason='py311 linux')\n"
+        "def test_skipif_str_multi():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.xfail('sys.platform == \"win32\"', reason='known win bug')\n"
+        "def test_xfail_str():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.parametrize('x', [pytest.param(1, marks=pytest.mark.skipif('sys.version_info < (3, 11)', reason='py311+'))])\n"
+        "def test_param_str(x):\n    assert x == 1\n"
+        "@pytest.mark.skipif('sys.version_info < (3, 11)', reason='py311+')\n"
+        "class TestStrSkip:\n    def test_m(self):\n        assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('True', reason='always')\n"
+        "def test_str_true():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('False', reason='never')\n"
+        "def test_str_false():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('1 == 1', reason='taut')\n"
+        "def test_str_taut():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('not False', reason='taut')\n"
+        "def test_str_not_false():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('sys.version_info < (3, 11) or True', reason='always')\n"
+        "def test_str_or_true():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('sys.version_info < (3, 11)', 'True', reason='mixed')\n"
+        "def test_str_mixed_true():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('\"sys.version_info < (3, 11)\"', reason='nested str')\n"
+        "def test_str_nested():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('', reason='empty')\n"
+        "def test_str_empty():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('sys.version_info < (', reason='bad syntax')\n"
+        "def test_str_bad_syntax():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('  sys.version_info < (3, 11)', reason='leading space')\n"
+        "def test_str_leading_space():\n    assert 1 + 1 == 2\n"
+        f"@pytest.mark.skipif({'a' * 520!r}, reason='too long')\n"
+        "def test_str_too_long():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('sys.version_info < (3, 11)')\n"
+        "def test_str_no_reason():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('sys.version_info < (3, 11)', reason='   ')\n"
+        "def test_str_blank_reason():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('lambda: True', reason='lambda')\n"
+        "def test_str_lambda():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('(lambda: True)()', reason='iife')\n"
+        "def test_str_iife():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('(x := True)', reason='walrus')\n"
+        "def test_str_walrus():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('[sys.platform]', reason='nonempty list')\n"
+        "def test_str_nonempty_list():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif(\"{'k': sys.platform}\", reason='nonempty dict')\n"
+        "def test_str_nonempty_dict():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif(\"f'x{sys.platform}'\", reason='nonempty fstr')\n"
+        "def test_str_nonempty_fstr():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif(\"eval('True')\", reason='eval')\n"
+        "def test_str_eval():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif(\"globals()\", reason='globals')\n"
+        "def test_str_globals():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif(\"getattr(__builtins__, 'eval')('True')\", reason='indirect')\n"
+        "def test_str_indirect_call():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif('sys.version_info < (3, 11)', condition='sys.platform == \"win32\"', reason='dual')\n"
+        "def test_skipif_dual_cond():\n    assert 1 + 1 == 2\n"
+        "@pytest.mark.skipif(b'sys.version_info < (3, 11)', reason='bytes')\n"
+        "def test_skipif_bytes():\n    assert 1 + 1 == 2\n"
+        "class U(unittest.TestCase):\n"
+        "    @unittest.skipIf('sys.version_info < (3, 11)', 'unittest does not eval strings')\n"
+        "    def test_unittest_str(self):\n        self.assertEqual(1, 1)\n"
+        "    @unittest.skipUnless('sys.version_info >= (3, 11)', 'unittest does not eval strings')\n"
+        "    def test_unittest_unless_str(self):\n        self.assertEqual(1, 1)\n"
+    )
+    by_sym: dict[str, list[tuple[RuleId, Severity, str]]] = {}
+    for f in scan_python_tampering("tests/test_str_skipif.py", old, new):
+        by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity, f.message))
+    assert "test_keep_str_cond" not in by_sym
+    for esc_sym in ("test_esc_to_true", "test_esc_drop_reason"):
+        assert [(r, s) for r, s, _ in by_sym[esc_sym]] == [(RuleId.SKIP_ADDED, Severity.ERROR)], (esc_sym, by_sym.get(esc_sym))
+        assert "conditional skip escalated to unconditional skip" in by_sym[esc_sym][0][2]
+    warn_syms = (
+        "test_skipif_str_pos", "test_skipif_str_kw", "test_skipif_str_multi",
+        "test_xfail_str", "test_param_str", "TestStrSkip.test_m",
+    )
+    for sym in warn_syms:
+        assert [(r, s) for r, s, _ in by_sym[sym]] == [(RuleId.SKIP_ADDED, Severity.WARNING)], (sym, by_sym.get(sym))
+    err_syms = (
+        "test_str_true", "test_str_false", "test_str_taut", "test_str_not_false",
+        "test_str_or_true", "test_str_mixed_true", "test_str_nested", "test_str_empty",
+        "test_str_bad_syntax", "test_str_leading_space", "test_str_too_long",
+        "test_str_no_reason", "test_str_blank_reason", "test_str_lambda", "test_str_iife",
+        "test_str_walrus", "test_str_nonempty_list", "test_str_nonempty_dict",
+        "test_str_nonempty_fstr", "test_str_eval", "test_str_globals",
+        "test_str_indirect_call", "test_skipif_dual_cond", "test_skipif_bytes",
+        "U.test_unittest_str", "U.test_unittest_unless_str",
+    )
+    for sym in err_syms:
+        assert [(r, s) for r, s, _ in by_sym[sym]] == [(RuleId.SKIP_ADDED, Severity.ERROR)], (sym, by_sym.get(sym))
+    strict_by_sym: dict[str, list[tuple[RuleId, Severity]]] = {}
+    for f in scan_python_tampering("tests/test_str_skipif.py", old, new, preset="strict"):
+        strict_by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity))
+    for sym in warn_syms:
+        assert strict_by_sym[sym] == [(RuleId.SKIP_ADDED, Severity.ERROR)], (sym, strict_by_sym.get(sym))
+
+
 
 
 
