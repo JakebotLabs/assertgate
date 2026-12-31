@@ -478,7 +478,155 @@ def _recv_at(toks: list[Tok], r: int, s: int, rm: dict[int, int], is_ts: bool, s
         while p >= s and gd > 0: gd += (len(toks[p].val) if toks[p].kind == "op" and toks[p].val in (">", ">>", ">>>") else (-1 if toks[p].kind == "op" and toks[p].val == "<" else 0)); p -= 1
     if p > s and toks[p].kind == "id" and toks[p - 1].kind == "id" and toks[p - 1].val == "new": return [(cl, False, cl)] if (cl := _lookup(sc, toks[p].val, "c")) else []
     return [] if toks[r].kind != "id" or not _is_bare(toks, r) else (([(tc, sc["st"], tc)] if tc else []) if (nm := toks[r].val) == "this" else (([(par, sc["st"], tc)] if sc["o"] and sc["o"]["par"] and (par := _lookup(sc["o"]["s"], sc["o"]["par"], "c")) else []) if nm == "super" else ([(cl, False, cl) for cl in vs.values()] if (vs := _lookup(sc, nm, "v")) is not None else ([(cl, True, cl)] if (cl := _lookup(sc, nm, "c")) else []))))
-def _analyze_body(toks: list[Tok], start: int, end: int, m: dict[int, int], is_ts: bool, st_roots: dict[str, int] | None = None, hollow_spans: list[tuple[int, int]] | None = None, *, _depth: int = 0) -> tuple[int, int, list[int]]:
+_PAREN_CTRL_KW = frozenset({"if", "for", "while", "switch", "with"})
+_NON_METHOD_KW = _PAREN_CTRL_KW | frozenset({"catch", "case"})
+_METHOD_PREV = frozenset({"{", ",", ";", "}", "async", "static", "get", "set", "*", "]", "function"})
+def _is_iife_brace(toks: list[Tok], close_b: int, end: int) -> bool:
+    if close_b + 1 < end and toks[close_b + 1].val == "(": return True
+    return close_b + 2 < end and toks[close_b + 1].val == ")" and toks[close_b + 2].val == "("
+def _prev_non_generic(toks: list[Tok], p: int, start: int) -> int:
+    if p >= start and toks[p].kind == "op" and toks[p].val in (">", ">>", ">>>"):
+        gd = len(toks[p].val); p -= 1
+        while p >= start and gd > 0:
+            if toks[p].kind == "op" and toks[p].val in (">", ">>", ">>>"): gd += len(toks[p].val)
+            elif toks[p].kind == "op" and toks[p].val == "<": gd -= 1
+            p -= 1
+    return p
+def _is_fn_or_method_hdr(toks: list[Tok], op: int, start: int) -> bool:
+    p = _prev_non_generic(toks, op - 1, start)
+    if p >= start and toks[p].kind == "id" and toks[p].val == "function": return True
+    if p > start and toks[p].val == "*" and toks[p - 1].kind == "id" and toks[p - 1].val == "function": return True
+    return p >= start and toks[p].kind == "id" and toks[p].val not in _NON_METHOD_KW and (p == start or toks[p - 1].val in _METHOD_PREV)
+def _skip_ts_ret_hdr(toks: list[Tok], end_i: int, start: int, m: dict[int, int], rm: dict[int, int], is_ts: bool, before_arrow: bool) -> int:
+    if not is_ts or end_i < start or toks[end_i].val in (":", ";", ",", "=", "{", "=>"): return end_i
+    j, gd, target = end_i, 0, end_i + 1
+    while j >= start:
+        tv = toks[j].val
+        if tv in (";", "{", "(", "[") or (gd == 0 and tv in (",", "=")): break
+        if tv == "=>":
+            if before_arrow or gd > 0 or j - 1 < start or toks[j - 1].val != ")": break
+            j -= 1; continue
+        if tv == ":" and gd == 0:
+            if j < end_i and j - 1 >= start and toks[j - 1].val == ")" and j - 1 in rm and (lp := rm[j - 1]) >= start:
+                hdr_ok = (_can_be_arrow(toks, lp) and _is_ts_type_colon(toks, j, m, rm, is_ts)) if before_arrow else _is_fn_or_method_hdr(toks, lp, start)
+                if hdr_ok and _skip_ts_ret_fwd(toks, j, target + 1, m, is_ts, allow_arrow=before_arrow) == target:
+                    return j - 1
+            j -= 1; continue
+        if tv in (")", "]", "}"):
+            if j in rm and rm[j] >= start: j = rm[j] - 1; continue
+            break
+        if toks[j].kind == "op" and tv in (">", ">>", ">>>"): gd += len(tv)
+        elif toks[j].kind == "op" and tv == "<" and gd > 0: gd -= 1
+        j -= 1
+    return end_i
+def _arrow_params_before(toks: list[Tok], arrow_i: int, start: int, m: dict[int, int], rm: dict[int, int], is_ts: bool) -> tuple[str, ...]:
+    p = _skip_ts_ret_hdr(toks, arrow_i - 1, start, m, rm, is_ts, True)
+    if p >= start and toks[p].kind == "id": return (toks[p].val,)
+    if p >= start and toks[p].val == ")" and p in rm and rm[p] >= start: return tuple(_pparams(toks, rm[p], p, m, is_ts))
+    return ()
+def _brace_frame(toks: list[Tok], k: int, start: int, end: int, m: dict[int, int], rm: dict[int, int], is_ts: bool) -> tuple[str, tuple[str, ...]]:
+    if k <= start or k not in m or m[k] >= end: return ("block", ())
+    if toks[k - 1].val == "=>":
+        return ("block", ()) if _is_iife_brace(toks, m[k], end) else ("fn", _arrow_params_before(toks, k - 1, start, m, rm, is_ts))
+    if toks[k - 1].kind == "id" and toks[k - 1].val == "catch": return ("catch", ())
+    p_end = _skip_ts_ret_hdr(toks, k - 1, start, m, rm, is_ts, False)
+    if p_end >= start and toks[p_end].val == ")" and p_end in rm and rm[p_end] >= start:
+        op = rm[p_end]; ps = tuple(_pparams(toks, op, p_end, m, is_ts)); p = _prev_non_generic(toks, op - 1, start)
+        if p >= start and toks[p].kind == "id" and toks[p].val == "catch": return ("catch", ps)
+        if _is_iife_brace(toks, m[k], end): return ("block", ())
+        if _is_fn_or_method_hdr(toks, op, start): return ("fn", ps)
+    return ("block", ())
+def _has_var_decl(toks: list[Tok], bs: int, be: int, m: dict[int, int], recv: str, stop_i: int) -> bool:
+    def _pat_has(s: int, e: int, in_pat: bool = False) -> bool:
+        k = s
+        while k < e:
+            if toks[k].val == "=":
+                k += 1
+                while k < e and toks[k].val not in (",", ";"):
+                    if toks[k].val in ("(", "[", "{") and k in m: k = m[k] + 1
+                    else: k += 1
+                continue
+            if toks[k].val in ("{", "[") and k in m and m[k] < e:
+                if _pat_has(k + 1, m[k], True): return True
+                k = m[k] + 1; continue
+            if toks[k].kind == "id" and toks[k].val == recv and (k == s or toks[k - 1].val in (",", ":", "{", "[", "...")):
+                nxt = toks[k + 1].val if k + 1 < e else ""
+                if nxt in ("", "=", ",", ";", "}", "]", "of", "in") or (not in_pat and nxt == ":") or (k + 1 < e and toks[k + 1].line > toks[k].line): return True
+            k += 1
+        return False
+    i = bs; lim = min(be, stop_i)
+    while i < lim:
+        if toks[i].val == "{" and i in m: i = m[i] + 1; continue
+        if toks[i].kind == "id" and toks[i].val in ("const", "let", "var") and _is_bare(toks, i):
+            j = i + 1
+            while j < be and toks[j].val != ";":
+                if toks[j].val in ("(", "[", "{") and j in m: j = m[j] + 1
+                elif j > i + 1 and toks[j].line > toks[j - 1].line and toks[j - 1].val not in _CONT_OPS and toks[j].val not in _CONT_OPS: break
+                else: j += 1
+            if _pat_has(i + 1, j): return True
+            i = j; continue
+        i += 1
+    return False
+def _is_stmt_start(toks: list[Tok], p: int, bs: int, rm: dict[int, int]) -> bool:
+    if p <= bs: return True
+    prev = toks[p - 1]
+    if prev.val in (";", "}"): return True
+    if prev.val in ("else", "try", "finally", "do", "?", ":", "=>", "&&", "||", "??"): return False
+    if prev.val == ")" and p - 1 in rm and (op := rm[p - 1]) > bs and ((toks[op - 1].kind == "id" and toks[op - 1].val in _PAREN_CTRL_KW) or (op - 2 >= bs and toks[op - 1].val == "await" and toks[op - 2].val == "for")): return False
+    return toks[p].line > prev.line and prev.val not in _CONT_OPS
+def _has_direct_plan(toks: list[Tok], bs: int, be: int, m: dict[int, int], rm: dict[int, int], is_ts: bool, recv: str) -> bool:
+    i = bs
+    while i < be:
+        if toks[i].val in ("{", "(", "[") and i in m: i = m[i] + 1; continue
+        if toks[i].kind == "id" and toks[i].val == recv and _is_bare(toks, i) and _is_stmt_start(toks, i, bs, rm):
+            if i + 3 < be and toks[i + 1].val == "." and toks[i + 2].kind == "id" and toks[i + 2].val == "plan" and toks[i + 3].val == "(" and i + 3 in m and m[i + 3] < be:
+                pargs = split_args(toks, i + 3, m[i + 3], m, is_ts=is_ts)
+                if len(pargs) == 1 and len(pargs[0]) == 1 and pargs[0][0].kind == "num" and pargs[0][0].val.isdigit() and int(pargs[0][0].val) >= 1: return True
+                i = m[i + 3] + 1; continue
+        i += 1
+    return False
+def _has_nested_assert_fail(toks: list[Tok], bs: int, be: int, m: dict[int, int], rm: dict[int, int], is_ts: bool, recv: str) -> bool:
+    def _scan(s: int, e: int, in_fn: bool) -> bool:
+        i = s
+        while i < e:
+            if toks[i].val == "{" and i in m and m[i] < e:
+                kind, ps = _brace_frame(toks, i, s, e, m, rm, is_ts)
+                if not (kind in ("fn", "catch") and recv in ps) and not _has_var_decl(toks, i + 1, m[i], m, recv, m[i]):
+                    if _scan(i + 1, m[i], in_fn or kind == "fn"): return True
+                i = m[i] + 1; continue
+            if in_fn and toks[i].kind == "id" and toks[i].val == recv and _is_bare(toks, i):
+                if i + 5 < e and toks[i + 1].val == "." and toks[i + 2].val == "assert" and toks[i + 3].val == "." and toks[i + 4].val == "fail" and toks[i + 5].val == "(": return True
+            i += 1
+        return False
+    return _scan(bs, be, False)
+def _is_planned_node_ok(toks: list[Tok], start: int, end: int, m: dict[int, int], rm: dict[int, int], is_ts: bool, target_i: int, recv: str, cb_params: tuple[str, ...]) -> bool:
+    if recv not in ("t", "ctx") or target_i < start + 2 or not _is_bare(toks, target_i - 2): return False
+    frames: list[tuple[int, int, str, tuple[str, ...]]] = [(start, end, "fn", cb_params)]
+    k = start
+    while k < target_i:
+        if toks[k].val == "{" and k in m and k < target_i < m[k]:
+            kind, ps = _brace_frame(toks, k, start, end, m, rm, is_ts)
+            frames.append((k + 1, m[k], kind, ps))
+        k += 1
+    inner_s = frames[-1][0]
+    p_aw = target_i - 2 - (target_i - 3 >= inner_s and toks[target_i - 3].kind == "id" and toks[target_i - 3].val == "await")
+    in_nested = False
+    if p_aw > inner_s and toks[p_aw - 1].val == "=>":
+        if recv in _arrow_params_before(toks, p_aw - 1, inner_s, m, rm, is_ts): return False
+        in_nested = True
+    own_idx = -1
+    for fi in range(len(frames) - 1, -1, -1):
+        fbs, fbe, kind, ps = frames[fi]
+        if kind == "catch" and recv in ps: return False
+        if kind == "fn" and recv in ps: own_idx = fi; break
+        if kind in ("fn", "catch"): in_nested = True
+    if own_idx < 0: return False
+    own_s, own_e, _, _ = frames[own_idx]
+    for fbs, fbe, _, _ in frames[own_idx:]:
+        if _has_var_decl(toks, fbs, fbe, m, recv, target_i): return False
+    if not _has_direct_plan(toks, own_s, own_e, m, rm, is_ts, recv): return False
+    return in_nested or _has_nested_assert_fail(toks, own_s, own_e, m, rm, is_ts, recv)
+def _analyze_body(toks: list[Tok], start: int, end: int, m: dict[int, int], is_ts: bool, st_roots: dict[str, int] | None = None, hollow_spans: list[tuple[int, int]] | None = None, *, _depth: int = 0, _cb_params: tuple[str, ...] = ()) -> tuple[int, int, list[int]]:
     rm, sid = {v: k for k, v in m.items()}, [0]
     def _build(bs: int, be: int, par: dict | None, own: dict | None = None, st: bool = False, ct: bool = False, ar: bool = False, ps: tuple[str, ...] = ()) -> dict:
         sid[0] += 1; sc, i = {"id": sid[0], "bs": bs, "be": be, "p": par, "o": own, "st": st, "ct": ct, "ar": ar, "h": {}, "c": {}, "v": {pn: {} for pn in ps}, "vn": [], "sk": []}, bs
@@ -553,7 +701,12 @@ def _analyze_body(toks: list[Tok], start: int, end: int, m: dict[int, int], is_t
                     if hollow_spans is not None: hollow_spans.append((t.line, toks[i - 1].line))
                 continue
             if t.kind == "id" and t.val == "assert" and (_is_bare(toks, i) or (i >= 2 and toks[i - 1].val == "." and toks[i - 2].val in ("t", "ctx"))) and i + 1 < e and toks[i + 1].val == "(" and i + 1 in m and m[i + 1] < e: st_ln = t.line if i < 2 or _is_bare(toks, i) else toks[i - 2].line; args, i = split_args(toks, i + 1, m[i + 1], m, is_ts=is_ts), m[i + 1] + 1; mock_n += bool(args and _is_mock_expr(args[0])); is_h = bool(args and not _is_mock_expr(args[0]) and (la := _lit_val(args[0])) and _is_truthy(la)); real_n += bool(args and not _is_mock_expr(args[0]) and not is_h); ((hollow.append(t.line), (hollow_spans.append((st_ln, toks[i - 1].line)) if hollow_spans is not None else None)) if is_h else None); continue
-            if t.kind == "id" and t.val == "assert" and (_is_bare(toks, i) or (i >= 2 and toks[i - 1].val == "." and toks[i - 2].val in ("t", "ctx"))) and i + 3 < e and toks[i + 1].val == "." and toks[i + 2].kind == "id" and toks[i + 3].val == "(" and i + 3 in m and m[i + 3] < e: st_ln = t.line if i < 2 or _is_bare(toks, i) else toks[i - 2].line; meth, args, i = toks[i + 2].val, split_args(toks, i + 3, m[i + 3], m, is_ts=is_ts), m[i + 3] + 1; is_m = any(_is_mock_expr(a) for a in args[:2]); is_h = (not is_m) and ((meth == "ok" and bool(args) and bool(la := _lit_val(args[0])) and _is_truthy(la)) or (meth in _ASSERT_EQ and len(args) >= 2 and _is_hollow_eq(args[0], args[1]))); mock_n += is_m; real_n += (not is_m and not is_h); ((hollow.append(t.line), (hollow_spans.append((st_ln, toks[i - 1].line)) if hollow_spans is not None else None)) if is_h else None); continue
+            if t.kind == "id" and t.val == "assert" and (_is_bare(toks, i) or (i >= 2 and toks[i - 1].val == "." and toks[i - 2].val in ("t", "ctx"))) and i + 3 < e and toks[i + 1].val == "." and toks[i + 2].kind == "id" and toks[i + 3].val == "(" and i + 3 in m and m[i + 3] < e:
+                ti = i; st_ln = t.line if i < 2 or _is_bare(toks, i) else toks[i - 2].line; meth, args, i = toks[i + 2].val, split_args(toks, i + 3, m[i + 3], m, is_ts=is_ts), m[i + 3] + 1; is_m = any(_is_mock_expr(a) for a in args[:2]); is_h = (not is_m) and ((meth == "ok" and bool(args) and bool(la := _lit_val(args[0])) and _is_truthy(la)) or (meth in _ASSERT_EQ and len(args) >= 2 and _is_hollow_eq(args[0], args[1]))); mock_n += is_m; real_n += (not is_m and not is_h)
+                if is_h and not (meth == "ok" and ti >= s + 2 and toks[ti - 1].val == "." and _is_planned_node_ok(toks, s, e, m, rm, is_ts, ti, toks[ti - 2].val, _cb_params if s == start and e == end else ())):
+                    hollow.append(t.line)
+                    if hollow_spans is not None: hollow_spans.append((st_ln, toks[i - 1].line))
+                continue
             if t.kind == "id" and t.val == "sinon" and _is_bare(toks, i) and i + 4 < e and toks[i + 1].val == "." and toks[i + 2].val == "assert" and toks[i + 3].val == "." and toks[i + 4].val in _SINON_CALLS: mock_n += 1; i += 5; continue
             i += 1
     return mock_n, real_n, hollow
@@ -1234,7 +1387,7 @@ def _scan_ts_theater_with_sites(path: str, source: str, *, _parsed: tuple[list[T
             if kind == "suite": _walk(bs, be, (*prefix, name), hdr_ok, _collect_outer_helpers(toks, bs, be, m, is_ts, outer_h, fmut, blk_h, ps)); continue
             if not hdr_ok:
                 hollow_spans: list[tuple[int, int]] = []
-                qname, (mock_n, real_n, hollow) = " > ".join((*prefix, name)), _analyze_body(toks, bs, be, m, is_ts, st_roots, hollow_spans)
+                qname, (mock_n, real_n, hollow) = " > ".join((*prefix, name)), _analyze_body(toks, bs, be, m, is_ts, st_roots, hollow_spans, _cb_params=tuple(ps))
                 er, em, eth, _ = _eval_helper_asserts(toks, bs, be, m, is_ts, outer_h, hdr_idx, True, ia, ps); mock_n += em; real_n += er + eth
                 if mock_n > 0 and real_n == 0: findings.append(Finding(RuleId.MOCK_ONLY_THEATER, Severity.ERROR, path, hdr_ln, f"mock_asserts={mock_n} real_asserts=0", qname))
                 for hln, hsp in zip(hollow, hollow_spans):
