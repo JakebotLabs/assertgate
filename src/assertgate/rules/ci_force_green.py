@@ -145,13 +145,17 @@ def _scan_shell(lines: list[tuple[int, str]], scope: str, folded: bool = False, 
             elif cmd == "exit" and args and args[0] == "0": hits.append((scope, "seq-exit-0", "exit 0", cln, "CI step masks prior command with exit 0"))
         saw_cmd = True
     return hits, cmts
-def _collect(source: str, path: str) -> tuple[list[_Hit], list[Finding], set[int], set[int], list[tuple | None], bool]:
+def _collect(source: str, path: str) -> tuple[list[_Hit], list[Finding], set[int], set[int], list[tuple | None], bool, list[int | None], dict]:
     lines, hits, hit_steps, unallowed, reasoned, cmt_only, stack = source.splitlines(), [], [], [], set(), set(), []
-    job_ctx: dict[str, list[str]] = {}; job_bad: set[str] = set()
+    job_ctx: dict[str, list[str]] = {}; job_rename_ctx: dict[str, list[str]] = {}; job_bad: set[str] = set(); job_unsafe: set[str] = set()
+    job_counts: Counter[str] = Counter(); flow_jobs: set[str] = set(); jobs_flow = False; job_step_ids: dict[str, list[int]] = {}
     step_ctx: dict[int, list[str]] = {}; step_bad: set[int] = set(); step_job: dict[int, str] = {}
     top_ctx: list[str] = []; top_bad = False; cur_step: int | None = None; next_step = 0
     blk = q_buf = flow_buf = None
-    def add_ctx(tgt: tuple[str, object] | None, text: str, is_run: bool = False) -> None:
+    def mark_step_bad(sid: int) -> None:
+        step_bad.add(sid)
+        if sid in step_job: job_unsafe.add(step_job[sid])
+    def add_ctx(tgt: tuple[str, object] | None, text: str, is_run: bool = False, add_rename: bool = True) -> None:
         nonlocal top_bad
         if tgt is None or not (st := text.strip()): return
         kind_t, tid = tgt
@@ -159,11 +163,12 @@ def _collect(source: str, path: str) -> tuple[list[_Hit], list[Finding], set[int
         if kind_t == "step":
             assert isinstance(tid, int)
             step_ctx.setdefault(tid, []).append(st)
-            if bad_a: step_bad.add(tid)
+            if bad_a: mark_step_bad(tid)
         elif kind_t == "job":
             assert isinstance(tid, str)
             job_ctx.setdefault(tid, []).append(st)
-            if bad_a: job_bad.add(tid)
+            if add_rename: job_rename_ctx.setdefault(tid, []).append(st)
+            if bad_a: job_bad.add(tid); job_unsafe.add(tid)
         elif kind_t == "top":
             top_ctx.append(st)
             if bad_a: top_bad = True
@@ -186,7 +191,7 @@ def _collect(source: str, path: str) -> tuple[list[_Hit], list[Finding], set[int
         elif k == "if" and _FALSE_RE.match(v.strip()):
             hits.append((scope, "if-false", "if: false", ln, "if: false disables CI job or step")); hit_steps.append(step_id)
             if step_id is not None: step_bad.add(step_id)
-            elif scope not in ("<root>", "runs"): job_bad.add(scope)
+            elif scope not in ("<root>", "runs"): job_bad.add(scope); job_unsafe.add(scope)
         elif allow_run and k == "run" and v.strip(): run_sh([(ln, p) for p in _unquote(v, fold=fold).splitlines()], scope, step_id=step_id)
     def scan_flow(ln: int, raw: str, scope: str, pkey: str) -> None:
         if (s := raw.strip()).startswith("[") and s.endswith("]"): [scan_flow(iln, it, scope, pkey) for iln, it in _split_flow(s[1:-1], ln)]
@@ -213,8 +218,8 @@ def _collect(source: str, path: str) -> tuple[list[_Hit], list[Finding], set[int
             i += 1
         if flow_buf[7] is not None:
             tk, tid = flow_buf[7]
-            if tk == "step": step_bad.add(tid)
-            elif tk == "job": job_bad.add(tid)
+            if tk == "step": mark_step_bad(tid)
+            elif tk == "job": job_bad.add(tid); job_unsafe.add(tid)
             elif tk == "top":
                 nonlocal top_bad
                 top_bad = True
@@ -228,7 +233,7 @@ def _collect(source: str, path: str) -> tuple[list[_Hit], list[Finding], set[int
             if ok:
                 if tail_c := _split_cmt(raw[end - 1 :])[1]: rec_cmt(ln, tail_c, False)
                 if ln in reasoned: reasoned.add(q_ln)
-                if q_sid is not None: step_bad.add(q_sid)
+                if q_sid is not None: mark_step_bad(q_sid)
                 run_sh([(q_ln, p) for p in _unquote(q_ch + q_txt + "\n" + raw[: end - 1], fold=True).splitlines()], q_sc, step_id=q_sid); q_buf = None
             else: q_buf = (q_ch, q_ln, q_sc, q_txt + "\n" + raw, q_sid)
             continue
@@ -248,7 +253,7 @@ def _collect(source: str, path: str) -> tuple[list[_Hit], list[Finding], set[int
         body, item_ind = (lstr[2:] if lstr.startswith("- ") else ("" if is_item else lstr)), (ind + 2 if is_item else ind)
         in_job_steps = len(keys) >= 3 and keys[0] == "jobs" and keys[2] == "steps"
         if not in_job_steps: cur_step = None
-        elif len(keys) == 3 and is_item: cur_step = next_step; next_step += 1; step_job[cur_step] = keys[1]
+        elif len(keys) == 3 and is_item: cur_step = next_step; next_step += 1; step_job[cur_step] = keys[1]; job_step_ids.setdefault(keys[1], []).append(cur_step)
         ctx_tgt: tuple[str, object] | None = None
         if in_job_steps and cur_step is not None: ctx_tgt = ("step", cur_step)
         elif len(keys) >= 3 and keys[0] == "jobs" and keys[2] in _JOB_CTX_KEYS: ctx_tgt = ("job", keys[1])
@@ -259,25 +264,32 @@ def _collect(source: str, path: str) -> tuple[list[_Hit], list[Finding], set[int
         ignored = any(k in _SKIP_SECS and not (i > 0 and stack[i - 1][1] == "jobs") for i, (_ind, k) in enumerate(stack))
         if body.strip().startswith(("{", "[")):
             if ctx_tgt is not None: add_ctx(ctx_tgt, body.strip())
+            if in_job_steps and cur_step is not None: job_unsafe.add(step_job[cur_step])
             start_flow(ln, body.strip(), cur_scope(), keys[-1] if keys else "", not ignored, ctx_tgt); continue
         if (kv := _split_kv(body)) is None:
             if ctx_tgt is not None: add_ctx(ctx_tgt, body.strip())
             continue
         key, val, parent = kv[0], kv[1], (keys[-1] if keys else "")
+        if parent == "jobs" and not ignored:
+            job_counts[key] += 1
+            if val != "": job_unsafe.add(key); flow_jobs.add(key)
+        elif not keys and key == "jobs" and val.startswith(("{", "[")):
+            jobs_flow = True
         if ctx_tgt is None:
             if len(keys) == 2 and keys[0] == "jobs" and key in _JOB_CTX_KEYS: ctx_tgt = ("job", keys[1])
             elif not keys and key in _TOP_CTX_KEYS: ctx_tgt = ("top", "top")
-        if ctx_tgt is not None: add_ctx(ctx_tgt, body.strip())
+        skip_rename = (len(keys) == 2 and keys[0] == "jobs" and key == "continue-on-error" and bool(_TRUE_RE.match(val.strip()))) or (len(keys) == 3 and keys[0] == "jobs" and keys[2] == "strategy" and key == "fail-fast" and bool(_TRUE_RE.match(val.strip()) or _FALSE_RE.match(val.strip())))
+        if ctx_tgt is not None: add_ctx(ctx_tgt, body.strip(), add_rename=not skip_rename)
         if bm := _BLOCK_HDR_RE.match(val):
             is_run = key == "run" and not ignored and (parent == "steps" or is_item)
             if ctx_tgt is not None and not is_run and key in ("if", "continue-on-error"):
-                (step_bad.add(ctx_tgt[1]) if ctx_tgt[0] == "step" else (job_bad.add(ctx_tgt[1]) if ctx_tgt[0] == "job" else None))
+                (mark_step_bad(ctx_tgt[1]) if ctx_tgt[0] == "step" else ((job_bad.add(ctx_tgt[1]), job_unsafe.add(ctx_tgt[1])) if ctx_tgt[0] == "job" else None))
             blk = (item_ind, is_run, bm.group(1) == ">", cur_scope(), [], cur_step if in_job_steps else None, ctx_tgt)
         elif val == "": stack.append((item_ind, key))
         elif key == "run" and val and val[0] in ("'", '"') and not _scan_q(val, 0, val[0])[1]:
             if not ignored and (parent == "steps" or is_item): q_buf = (val[0], ln, cur_scope(), val[1:], cur_step if in_job_steps else None)
         elif key in ("if", "continue-on-error") and val and val[0] in ("'", '"') and not _scan_q(val, 0, val[0])[1]:
-            if ctx_tgt is not None: (step_bad.add(ctx_tgt[1]) if ctx_tgt[0] == "step" else (job_bad.add(ctx_tgt[1]) if ctx_tgt[0] == "job" else None))
+            if ctx_tgt is not None: (mark_step_bad(ctx_tgt[1]) if ctx_tgt[0] == "step" else ((job_bad.add(ctx_tgt[1]), job_unsafe.add(ctx_tgt[1])) if ctx_tgt[0] == "job" else None))
         elif val.startswith(("{", "[")): start_flow(ln, val, _sub_scope(key, parent, cur_scope()), key, not ignored and not (key in _SKIP_SECS and parent != "jobs"), ctx_tgt)
         elif not ignored and (is_item or parent == "steps" or (len(stack) >= 2 and stack[-2][1] == "jobs")):
             if len(keys) == 2 and keys[0] == "jobs" and key in ("if", "continue-on-error"):
@@ -290,21 +302,53 @@ def _collect(source: str, path: str) -> tuple[list[_Hit], list[Finding], set[int
             move_sigs.append((tuple(top_ctx), tuple(job_ctx.get(sc, ())), tuple(step_ctx.get(sid, ()))))
         else:
             move_sigs.append(None)
-    return hits, unallowed, reasoned, cmt_only, move_sigs, top_bad
+    job_info = {
+        "bad_top": top_bad or jobs_flow or bool(flow_jobs),
+        "top_ctx": tuple(top_ctx),
+        "counts": job_counts,
+        "unsafe": job_unsafe,
+        "ctx": {j: tuple(v) for j, v in job_rename_ctx.items()},
+        "steps": {j: tuple(tuple(step_ctx.get(sid, ())) for sid in sids) for j, sids in job_step_ids.items()},
+    }
+    return hits, unallowed, reasoned, cmt_only, move_sigs, top_bad, hit_steps, job_info
+def _job_rename_match(new_job: str, old_job: str, old_info: dict, new_info: dict) -> bool:
+    if old_info["bad_top"] or new_info["bad_top"] or old_info["top_ctx"] != new_info["top_ctx"]:
+        return False
+    if old_info["counts"][new_job] != 0 or new_info["counts"][old_job] != 0:
+        return False
+    if old_info["counts"][old_job] != 1 or new_info["counts"][new_job] != 1:
+        return False
+    if old_job in old_info["unsafe"] or new_job in new_info["unsafe"]:
+        return False
+    if old_info["ctx"].get(old_job, ()) != new_info["ctx"].get(new_job, ()):
+        return False
+    old_steps, new_steps = old_info["steps"].get(old_job, ()), new_info["steps"].get(new_job, ())
+    if len(old_steps) < 2 or len(new_steps) < 2:
+        return False
+    new_c = Counter(new_steps)
+    score = sum((Counter(old_steps) & new_c).values())
+    if score < 3 or score * 2 < max(len(old_steps), len(new_steps)):
+        return False
+    return all(
+        oj == old_job or sum((Counter(old_info["steps"].get(oj, ())) & new_c).values()) < score
+        for oj in old_info["counts"]
+    )
 def scan_ci_force_green(path: str, old_src: str, new_src: str) -> list[Finding]:
     """Flag newly added CI force-green bypasses in workflow or composite action YAML."""
-    old_hits, old_un, old_r, old_co, old_ms, _ = _collect(old_src, path); new_hits, new_un, new_r, new_co, new_ms, _ = _collect(new_src, path)
+    old_hits, old_un, old_r, old_co, old_ms, _, old_sids, old_info = _collect(old_src, path)
+    new_hits, new_un, new_r, new_co, new_ms, _, new_sids, new_info = _collect(new_src, path)
     old_lines, new_lines, old_entries, rem_new, out = old_src.splitlines(), new_src.splitlines(), [], [], []
-    for (s, k, d, ln, _m), ms in zip(old_hits, old_ms):
-        if ln not in old_r and (ln - 1) not in old_co: old_entries.append([s, k, d, old_lines[ln - 1].strip() if 0 < ln <= len(old_lines) else "", ms, False])
-    for (s, k, d, ln, msg), ms in zip(new_hits, new_ms):
+    for (s, k, d, ln, _m), ms, sid in zip(old_hits, old_ms, old_sids):
+        if ln not in old_r and (ln - 1) not in old_co: old_entries.append([s, k, d, old_lines[ln - 1].strip() if 0 < ln <= len(old_lines) else "", ms, False, sid])
+    for (s, k, d, ln, msg), ms, sid in zip(new_hits, new_ms, new_sids):
         if ln in new_r or (ln - 1) in new_co: continue
         txt = new_lines[ln - 1].strip() if 0 < ln <= len(new_lines) else ""
         if (oe := next((e for e in old_entries if not e[5] and e[0] == s and e[1] == k and e[2] == d and e[3] == txt), None)) is not None: oe[5] = True
-        else: rem_new.append((s, k, d, txt, ms, ln, msg))
+        else: rem_new.append((s, k, d, txt, ms, ln, msg, sid))
     still_new = []
-    for s, k, d, txt, ms, ln, msg in rem_new:
+    for s, k, d, txt, ms, ln, msg, sid in rem_new:
         if ms is not None and (oe := next((e for e in old_entries if not e[5] and e[4] is not None and e[0] != s and e[1] == k and e[2] == d and e[3] == txt and e[4] == ms), None)) is not None: oe[5] = True
+        elif sid is None and k == "continue-on-error" and s not in ("<root>", "runs") and (oe := next((e for e in old_entries if not e[5] and e[6] is None and e[0] != s and e[1] == k and e[2] == d and e[3] == txt and _job_rename_match(s, e[0], old_info, new_info)), None)) is not None: oe[5] = True
         else: still_new.append((s, k, d, ln, msg))
     for s, k, d, ln, msg in still_new:
         if (oe := next((e for e in old_entries if not e[5] and e[0] == s and e[1] == k and e[2] == d), None)) is not None: oe[5] = True
