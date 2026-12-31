@@ -1125,6 +1125,142 @@ def test_topass_nested_expects_count_and_guardrails() -> None:
     assert any(f.rule_id == RuleId.ASSERTION_WEAKENED and "rewritten" in f.message for f in cap_f), cap_f
 
 
+def test_tocontain_merge_on_provably_string_const() -> None:
+    hdr = "import { expect, test } from 'vitest';\nfunction runFailing(s: string): string { return s; }\n"
+    old = hdr + (
+        "test('merged', () => {\n"
+        "  const stderr = runFailing('x');\n"
+        "  expect(stderr).toContain('version 7.0.2, has no compiler');\n"
+        "  expect(stderr).toContain('needs TypeScript 5 or 6.');\n"
+        "  expect(stderr).toContain('changed no file.');\n"
+        "});\n"
+    )
+    new = hdr + (
+        "test('merged', () => {\n"
+        "  const stderr = runFailing('x');\n"
+        "  expect(stderr).toContain('found version 7.0.2, has no compiler: needs TypeScript 5 or 6.');\n"
+        "  expect(stderr).toContain('changed no file.');\n"
+        "});\n"
+    )
+    assert scan_ts_tampering("tests/m.test.ts", old, new) == []
+    # Typed const string and String() / literal forms also qualify.
+    t_old = (
+        "test('typed', () => {\n"
+        "  const out: string = getOut();\n"
+        "  expect(out).toContain('alpha');\n"
+        "  expect(out).toContain('beta');\n"
+        "});\n"
+    )
+    t_new = (
+        "test('typed', () => {\n"
+        "  const out: string = getOut();\n"
+        "  expect(out).toContain('alpha and beta');\n"
+        "});\n"
+    )
+    assert scan_ts_tampering("tests/t.test.ts", t_old, t_new) == []
+    s_old = (
+        "test('strfn', () => {\n"
+        "  const out = String(getOut());\n"
+        "  expect(out).toContain('foo');\n"
+        "  expect(out).toContain('bar');\n"
+        "});\n"
+    )
+    s_new = (
+        "test('strfn', () => {\n"
+        "  const out = String(getOut());\n"
+        "  expect(out).toContain('foo:bar');\n"
+        "});\n"
+    )
+    assert scan_ts_tampering("tests/s.test.js", s_old, s_new) == []
+    # Missing one old substring still fails.
+    drop_one = hdr + (
+        "test('merged', () => {\n"
+        "  const stderr = runFailing('x');\n"
+        "  expect(stderr).toContain('found version 7.0.2, has no compiler only');\n"
+        "  expect(stderr).toContain('changed no file.');\n"
+        "});\n"
+    )
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("tests/m.test.ts", old, drop_one))
+    # Untyped / potentially array receiver must fail closed.
+    arr_old = (
+        "test('arr', () => {\n"
+        "  const items = getItems();\n"
+        "  expect(items).toContain('alpha');\n"
+        "  expect(items).toContain('beta');\n"
+        "});\n"
+    )
+    arr_new = (
+        "test('arr', () => {\n"
+        "  const items = getItems();\n"
+        "  expect(items).toContain('alpha beta');\n"
+        "});\n"
+    )
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("tests/a.test.ts", arr_old, arr_new))
+    # Changing the initializer RHS (e.g. hardcoding) must fail closed.
+    hard_new = hdr + (
+        "test('merged', () => {\n"
+        "  const stderr = 'version 7.0.2, has no compiler needs TypeScript 5 or 6.';\n"
+        "  expect(stderr).toContain('version 7.0.2, has no compiler needs TypeScript 5 or 6.');\n"
+        "  expect(stderr).toContain('changed no file.');\n"
+        "});\n"
+    )
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("tests/m.test.ts", old, hard_new))
+    # Conditional or post-return toContain in new body must fail closed.
+    cond_new = hdr + (
+        "test('merged', () => {\n"
+        "  const stderr = runFailing('x');\n"
+        "  if (flag) { expect(stderr).toContain('version 7.0.2, has no compiler needs TypeScript 5 or 6.'); }\n"
+        "  expect(stderr).toContain('changed no file.');\n"
+        "});\n"
+    )
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("tests/m.test.ts", old, cond_new))
+    ret_new = hdr + (
+        "test('merged', () => {\n"
+        "  const stderr = runFailing('x');\n"
+        "  if (flag) return;\n"
+        "  expect(stderr).toContain('version 7.0.2, has no compiler needs TypeScript 5 or 6.');\n"
+        "  expect(stderr).toContain('changed no file.');\n"
+        "});\n"
+    )
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("tests/m.test.ts", old, ret_new))
+    # Negated toContain and let bindings must fail closed.
+    neg_new = hdr + (
+        "test('merged', () => {\n"
+        "  const stderr = runFailing('x');\n"
+        "  expect(stderr).not.toContain('version 7.0.2, has no compiler needs TypeScript 5 or 6.');\n"
+        "  expect(stderr).toContain('changed no file.');\n"
+        "});\n"
+    )
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("tests/m.test.ts", old, neg_new))
+    # Async or overloaded function return types must fail closed.
+    ov_old = "function getOut(): string { return 'a b'; }\nfunction getOut(): string[] { return ['a']; }\n" + (
+        "test('ov', () => {\n  const out = getOut();\n  expect(out).toContain('a');\n  expect(out).toContain('b');\n});\n"
+    )
+    ov_new = "function getOut(): string { return 'a b'; }\nfunction getOut(): string[] { return ['a']; }\n" + (
+        "test('ov', () => {\n  const out = getOut();\n  expect(out).toContain('a b');\n});\n"
+    )
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("tests/o.test.ts", ov_old, ov_new))
+    # Escaped strings and shadowing of expect/String must fail closed.
+    esc_old = "test('esc', () => {\n  const s: string = getS();\n  expect(s).toContain('a\\\\nb');\n  expect(s).toContain('c');\n});\n"
+    esc_new = "test('esc', () => {\n  const s: string = getS();\n  expect(s).toContain('a\\\\nb c');\n});\n"
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("tests/e.test.ts", esc_old, esc_new))
+    sh_new = "const String = (x: unknown) => [x];\n" + s_new
+    sh_old = "const String = (x: unknown) => [x];\n" + s_old
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("tests/s.test.js", sh_old, sh_new))
+    ex_old = "const expect = fake;\n" + t_old
+    ex_new = "const expect = fake;\n" + t_new
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("tests/t.test.ts", ex_old, ex_new))
+    # Reusing a pre-existing combined toContain, mutating globalThis, or shadowing inside a const initializer fail closed.
+    pre_old = hdr + "test('pre', () => {\n  const stderr = runFailing('x');\n  expect(stderr).toContain('alpha');\n  expect(stderr).toContain('beta');\n  expect(stderr).toContain('alpha beta');\n});\n"
+    pre_new = hdr + "test('pre', () => {\n  const stderr = runFailing('x');\n  expect(stderr).toContain('alpha beta');\n});\n"
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("tests/p.test.ts", pre_old, pre_new))
+    init_sh = "const h = () => { function runFailing(): string[] { return []; } };\n"
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("tests/m.test.ts", init_sh + old, init_sh + new))
+    glob_sh = "globalThis.expect = fake;\n"
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("tests/m.test.ts", glob_sh + old, glob_sh + new))
+
+
+
 
 
 

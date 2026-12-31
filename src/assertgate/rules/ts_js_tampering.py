@@ -1113,6 +1113,140 @@ def _exit_hits(toks: list[Tok], m: dict[int, int], is_ts: bool, spans: list[tupl
             k += 1
         return al
     _scan(0, len(toks), (), base); return hits
+_TOCONTAIN_CONT = frozenset({".", "?.", "&&", "||", "??", "?", ":"})
+_EXPECT_MODS = frozenset({"vitest", "@jest/globals", "@playwright/test"})
+def _collect_str_fns(toks: list[Tok], m: dict[int, int], is_ts: bool) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    good: set[str] = set(); bad: set[str] = set(); imp: set[str] = set(); n, i = len(toks), 0
+    while i < n:
+        t = toks[i]
+        if t.val in ("{", "[") and i in m and m[i] + 1 < n and toks[m[i] + 1].val in _INC_ASSIGN_OPS:
+            bad.update(x.val for x in toks[i + 1 : m[i]] if x.kind == "id")
+        if t.kind != "id" or not _is_bare(toks, i):
+            if _is_arrow_start(toks, i, 0, n, m, is_ts) and (cb := _extract_cb(toks, i, n, m, is_ts, True)) is not None:
+                bad.update(_cb_shadow_params(toks, i, n, cb, m, is_ts))
+            i += 1; continue
+        prev, nxt_v = (toks[i - 1].val if i > 0 else ""), (toks[i + 1].val if i + 1 < n else "")
+        if prev in ("delete", "++", "--") or (nxt_v in _INC_ASSIGN_OPS and not (prev == "const" and nxt_v == "=")) or (prev == "const" and nxt_v in ("of", "in")):
+            bad.add(t.val)
+        if t.val == "import" and i + 1 < n and toks[i + 1].val not in ("(", "."):
+            j, imp_ex, mod_tok = i + 1 + (toks[i + 1].kind == "id" and toks[i + 1].val == "type"), False, None
+            while j < n and toks[j].val != ";" and not (j > i + 1 and toks[j].line > toks[j - 1].line and toks[j - 1].val not in (",", "{", "from", "as")):
+                if toks[j].val == "from":
+                    mod_tok = toks[j + 1] if j + 1 < n and toks[j + 1].kind == "str" else None; j += 1 + (mod_tok is not None); break
+                if toks[j].val == "{" and j in m and m[j] < n:
+                    for ea, eb in _arg_bounds(toks, j, m[j], m, is_ts):
+                        sp = [x for x in toks[ea:eb] if not (x.kind == "id" and x.val == "type")]
+                        if len(sp) >= 3 and sp[1].val == "as" and sp[2].kind == "id":
+                            imp.add(sp[2].val)
+                            if sp[2].val == "expect" and sp[0].val != "expect": bad.add("expect")
+                        elif sp and sp[0].kind == "id":
+                            imp.add(sp[0].val); imp_ex |= (sp[0].val == "expect")
+                    j = m[j] + 1; continue
+                if toks[j].val == "*" and j + 2 < n and toks[j + 1].val == "as" and toks[j + 2].kind == "id":
+                    imp.add(toks[j + 2].val); (bad.add("expect") if toks[j + 2].val == "expect" else None); j += 3; continue
+                if toks[j].kind == "id" and toks[j].val not in ("as", "type"):
+                    imp.add(toks[j].val); (bad.add("expect") if toks[j].val == "expect" else None)
+                j += 1
+            if imp_ex and (mod_tok is None or unquote_str(mod_tok) not in _EXPECT_MODS): bad.add("expect")
+            i = max(i + 1, j); continue
+        if t.val in ("const", "let", "var") and i + 1 < n and toks[i + 1].val != ":":
+            ds, _ = _walk_decls(toks, i, n, m, is_ts)
+            for a, b, _, _ in ds:
+                for nm, _ in _pattern_ids(toks, a, a + 1 if a == b else b + 1, m, is_ts): bad.add(nm)
+            i += 1; continue
+        if t.val == "class" and i + 1 < n and toks[i + 1].kind == "id": bad.add(toks[i + 1].val)
+        elif t.val == "catch" and i + 1 < n and toks[i + 1].val == "(" and i + 1 in m and m[i + 1] < n:
+            for nm, _ in _pattern_ids(toks, i + 2, m[i + 1], m, is_ts): bad.add(nm)
+        elif t.val == "function":
+            is_async = prev == "async" and i > 0 and _is_bare(toks, i - 1); is_gen = i + 1 < n and toks[i + 1].val == "*"
+            ni = i + 1 + is_gen; fn_name = toks[ni].val if ni < n and toks[ni].kind == "id" else None
+            p = (skip_generic(toks, ni + 1) if is_ts and ni + 1 < n and toks[ni + 1].val == "<" else ni + 1) if fn_name else ni
+            if p < n and toks[p].val == "(" and p in m and m[p] < n:
+                bad.update(toks[pk].val for pk in _param_bind_idxs(toks, p, m[p], m, is_ts))
+                if fn_name:
+                    is_expr = prev in (":", "=", "(", ",", "return", "=>", "[", "&&", "||", "??", "?", "!")
+                    ret_str = is_ts and not is_async and not is_gen and not is_expr and m[p] + 3 < n and toks[m[p] + 1].val == ":" and toks[m[p] + 2].kind == "id" and toks[m[p] + 2].val == "string" and toks[m[p] + 3].val == "{"
+                    (good if ret_str else bad).add(fn_name)
+            elif fn_name: bad.add(fn_name)
+        elif _is_arrow_start(toks, i, 0, n, m, is_ts) and (cb := _extract_cb(toks, i, n, m, is_ts, True)) is not None:
+            bad.update(_cb_shadow_params(toks, i, n, cb, m, is_ts))
+        i += 1
+    return frozenset(good - bad - imp), frozenset(bad), frozenset(imp)
+def _stmt_has_exit(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool) -> bool:
+    rm, i = {v: k for k, v in m.items()}, s
+    while i < e:
+        t = toks[i]
+        if t.val == "{" and _fn_body_params(toks, i, s, e, m, rm, is_ts) is not None: i = m[i] + 1; continue
+        if _is_arrow_start(toks, i, s, e, m, is_ts) and (cb := _extract_cb(toks, i, e, m, is_ts, True)) is not None: i = _cb_next(toks, cb, m, is_ts); continue
+        if t.kind == "id" and _is_bare(toks, i):
+            if t.val == "function" and (cb := _extract_cb(toks, i, e, m, is_ts)) is not None: i = cb[2]; continue
+            if t.val in ("return", "throw"): return True
+        i += 1
+    return False
+def _scan_str_consts_and_tocontain(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool, str_fns: frozenset[str], bad: frozenset[str], imp: frozenset[str], cb_params: tuple[str, ...]) -> tuple[dict[str, tuple[tuple[str, str], ...]], dict[str, Counter[str]]]:
+    if "expect" in bad or "expect" in cb_params: return {}, {}
+    dead, mut, str_ok = _dead_spans(toks, bs, be, m, is_ts), _collect_mutated_ids(toks, bs, be, m, is_ts), ("String" not in bad and "String" not in imp)
+    consts: dict[str, tuple[tuple[str, str], ...]] = {}; seen_decl: Counter[str] = Counter(); calls: dict[str, Counter[str]] = {}; saw_exit = False; i = bs
+    while i < be:
+        if hit := next((de for ds, de in dead if ds <= i < de), None): i = hit; continue
+        t = toks[i]
+        if t.val == ";": i += 1; continue
+        bare = t.kind == "id" and _is_bare(toks, i)
+        if bare and t.val in ("if", "for", "while", "switch", "with", "try", "do", "function", "class"):
+            end_i = _skip_stmt_body(toks, i, be, m, is_ts)
+            if t.val not in ("function", "class") and _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
+            i = max(i + 1, end_i); continue
+        if bare and t.val in ("return", "throw"):
+            saw_exit = True; i = max(i + 1, _stmt_rhs_end(toks, i + 1, be, m, is_ts)); continue
+        if t.val == "{" and i in m and m[i] < be:
+            if _stmt_has_exit(toks, i + 1, m[i], m, is_ts): saw_exit = True
+            i = m[i] + 1; continue
+        if bare and t.val in ("const", "let", "var") and i + 1 < be and toks[i + 1].kind == "id":
+            nm = toks[i + 1].val; seen_decl[nm] += 1; q = i + 2
+            typed_str = is_ts and q + 2 < be and toks[q].val == ":" and toks[q + 1].kind == "id" and toks[q + 1].val == "string" and toks[q + 2].val == "="
+            q = (q + 2) if typed_str else _skip_type(toks, i + 2, be, m, is_ts, ("=", ";", ","))
+            re_ = _stmt_rhs_end(toks, q + 1, be, m, is_ts) if q < be and toks[q].val == "=" else q
+            if t.val == "const" and seen_decl[nm] == 1 and nm not in mut and q < be and toks[q].val == "=" and (re_ >= be or toks[re_].val != ","):
+                rhs = _unwrap(toks[q + 1 : re_])
+                if rhs and not any(x.kind == "id" and x.val == nm for x in rhs):
+                    rm = match_delims(rhs)
+                    if typed_str or (len(rhs) == 1 and rhs[0].kind == "str") or (len(rhs) >= 3 and rhs[0].kind == "id" and rhs[1].val == "(" and rm.get(1) == len(rhs) - 1 and ((rhs[0].val == "String" and str_ok) or rhs[0].val in str_fns)):
+                        consts[nm] = tuple((x.kind, x.val) for x in rhs)
+            else: consts.pop(nm, None)
+            if t.val == "const" and _stmt_has_exit(toks, q + 1, re_, m, is_ts): saw_exit = True
+            i = max(i + 1, re_ + (re_ < be and toks[re_].val == ";")); continue
+        if (not saw_exit and bare and t.val == "expect" and i + 8 < be and toks[i + 1].val == "(" and m.get(i + 1) == i + 3 and toks[i + 2].kind == "id"
+            and toks[i + 4].val == "." and toks[i + 5].kind == "id" and toks[i + 5].val == "toContain" and toks[i + 6].val == "(" and toks[i + 7].kind == "str"):
+            arg_end = i + 8 + (i + 8 < be and toks[i + 8].val == ","); end_i = arg_end + 1
+            if m.get(i + 6) == arg_end and (end_i >= be or toks[end_i].val == ";" or (toks[end_i].line > toks[end_i - 1].line and toks[end_i].val not in _TOCONTAIN_CONT)):
+                nm = toks[i + 2].val
+                if seen_decl[nm] == 1 and nm in consts and (lit := unquote_str(toks[i + 7])) is not None and lit and "\\" not in lit:
+                    calls.setdefault(nm, Counter())[lit] += 1; i = end_i + (end_i < be and toks[end_i].val == ";"); continue
+        re_ = _stmt_rhs_end(toks, i, be, m, is_ts)
+        if _stmt_has_exit(toks, i, re_, m, is_ts): saw_exit = True
+        i = max(i + 1, re_ + (re_ < be and toks[re_].val == ";"))
+    return consts, calls
+def _tocontain_merge_credit(
+    otoks: list[Tok], obs: int, obe: int, om: dict[int, int], ntoks: list[Tok], nbs: int, nbe: int, nm: dict[int, int],
+    is_ts: bool, old_sf: tuple[frozenset[str], frozenset[str], frozenset[str]], new_sf: tuple[frozenset[str], frozenset[str], frozenset[str]],
+    *, old_cb_params: tuple[str, ...] = (), cb_params: tuple[str, ...] = (),
+) -> int:
+    if _assert_globals_mutated(otoks, om, is_ts) or _assert_globals_mutated(ntoks, nm, is_ts): return 0
+    common_fns = old_sf[0] & new_sf[0]
+    oc, ocalls = _scan_str_consts_and_tocontain(otoks, obs, obe, om, is_ts, common_fns, old_sf[1], old_sf[2], old_cb_params)
+    if not ocalls: return 0
+    nc, ncalls = _scan_str_consts_and_tocontain(ntoks, nbs, nbe, nm, is_ts, common_fns, new_sf[1], new_sf[2], cb_params)
+    credit = 0
+    for ident, olits in ocalls.items():
+        if ident not in ncalls or oc.get(ident) != nc.get(ident): continue
+        common = olits & ncalls[ident]; left_old = Counter(olits - common); rem_new = ncalls[ident] - common
+        if sum(left_old.values()) < 2 or not rem_new: continue
+        for big in sorted(rem_new.elements(), key=len, reverse=True):
+            hits = [s for s in left_old if s in big]; covered = sum(left_old[s] for s in hits)
+            if len(hits) >= 2 and covered >= 2:
+                credit += covered - 1
+                for s in hits: del left_old[s]
+    return credit
 def _scan_ts_tampering_moves(
     path: str, old_src: str, new_src: str, *,
     _old_parsed: tuple[list[Tok], list[Comment], dict[int, int]] | None = None,
@@ -1145,6 +1279,7 @@ def _scan_ts_tampering_moves(
         return (base_m[0] + er + em, base_m[1] + eth, st, sl, wk, base_m[5], tt, eq, ra, om_, no, mc_, nm_, base_m[13])
     unmatched: dict[tuple[tuple[str, str], ...], list[str]] = {}; [unmatched.setdefault(v[3], []).append(nq) for nq, v in new_t.items() if nq not in old_t]
     out, del_moves, add_moves, matched, renames, used_for = [], [], [], {q for q in old_t if q in new_t}, {}, set()
+    sf_cache: list[tuple[tuple[frozenset[str], frozenset[str], frozenset[str]], tuple[frozenset[str], frozenset[str], frozenset[str]]] | None] = [None]
     def _match_for_of(oq: str, opref: tuple[str, ...]) -> tuple[str, dict[str, list[Tok]]] | None:
         if (om_ := old_meta.get(oq)) is None or (otitle := om_[0][2]) is None: return None
         for nq, nv in new_t.items():
@@ -1168,7 +1303,12 @@ def _scan_ts_tampering_moves(
         matched.add(nq); (nbs, nbe), nsk_t, nok, _, nhln, _, _, _, _, _, nusk_t, _, _ = new_t[nq]; (renames.__setitem__(oq, nq) if nq != oq else None)
         if nok: continue
         na, nra, ns, nsl, nw, nsk, nt, n_eq, _, n_obj, _, _, n_nth, nbusk = _h_add(ntoks, nm, nbs, nbe, new_th, nq, _body_metrics(ntoks, nbs, nbe, nm, is_ts, extra_env, st_roots=new_st, skip_env=new_th[nq][3], cb_params=new_th[nq][2][1]), extra_env, st_roots=new_st); nusk = nbusk + nusk_t; nsk += nsk_t
-        if na < oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"assertions reduced: {oa} -> {na}", nq))
+        if na < oa:
+            if sf_cache[0] is None:
+                sf_cache[0] = (_collect_str_fns(otoks, om, is_ts), _collect_str_fns(ntoks, nm, is_ts))
+            tc_credit = _tocontain_merge_credit(otoks, obs, obe, om, ntoks, nbs, nbe, nm, is_ts, sf_cache[0][0], sf_cache[0][1], old_cb_params=old_th[oq][2][1], cb_params=new_th[nq][2][1])
+            if na + tc_credit < oa:
+                out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"assertions reduced: {oa} -> {na}", nq))
         if nra < ora: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"throws/rejects checks dropped: {ora} -> {nra}", nq))
         if nsk > osk or nusk > ousk:
             if nusk > ousk:
