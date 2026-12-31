@@ -902,4 +902,81 @@ def test_named_test_distinct_parent_mock_is_not_sut() -> None:
         assert _rules(scan_ts_theater(path, src)) == {RuleId.SUT_MOCKING}, (path, src)
 
 
+def test_enum_flag_define_property_allows_only_safe_non_reserved_toggles() -> None:
+    from assertgate.rules.ts_js_ast import _assert_globals_mutated
+    from assertgate.rules.ts_js_lexer import match_delims, tokenize_ts
+
+    def _mut(src: str, is_ts: bool = True) -> bool:
+        toks, _ = tokenize_ts(src)
+        return _assert_globals_mutated(toks, match_delims(toks), is_ts)
+
+    safe_cases = [
+        # Mirrors colinhacks/zod@741981ff compile.test.ts:1717
+        '(o: Record<PropertyKey, unknown>) => Object.defineProperty(o, "b", { enumerable: false });\n',
+        'function hide(o) { Object.defineProperty(o, "field_2", { enumerable: true, }); }\n',
+        'function hide(o) { Reflect.defineProperty(o, "b", { enumerable: false }); }\n',
+        "Object.defineProperty(obj, 'hidden', { enumerable: false });\n",
+    ]
+    blocked_cases = [
+        # Reserved/global targets
+        'Object.defineProperty(expect, "b", { enumerable: false });\n',
+        'Object.defineProperty(assert, "b", { enumerable: false });\n',
+        'Object.defineProperty(sinon, "b", { enumerable: false });\n',
+        'Object.defineProperty(globalThis, "b", { enumerable: false });\n',
+        'Object.defineProperty(window, "b", { enumerable: false });\n',
+        'Object.defineProperty(Object, "b", { enumerable: false });\n',
+        'Object.defineProperty(Object.prototype, "b", { enumerable: false });\n',
+        'Object.defineProperty(this, "b", { enumerable: false });\n',
+        'Object.defineProperty(getTarget(), "b", { enumerable: false });\n',
+        # Reserved, escaped, template, non-identifier, or matcher keys
+        'Object.defineProperty(o, "expect", { enumerable: false });\n',
+        'Object.defineProperty(o, "__proto__", { enumerable: false });\n',
+        'Object.defineProperty(o, "prototype", { enumerable: false });\n',
+        'Object.defineProperty(o, "constructor", { enumerable: false });\n',
+        'Object.defineProperty(o, "toBe", { enumerable: false });\n',
+        'Object.defineProperty(o, "assertEqual", { enumerable: false });\n',
+        'Object.defineProperty(o, "not", { enumerable: false });\n',
+        'Object.defineProperty(o, "calls", { enumerable: false });\n',
+        'Object.defineProperty(o, "b\\u0061", { enumerable: false });\n',
+        'Object.defineProperty(o, "\\u0065xpect", { enumerable: false });\n',
+        'Object.defineProperty(o, `b`, { enumerable: false });\n',
+        'Object.defineProperty(o, keyVar, { enumerable: false });\n',
+        'Object.defineProperty(o, "a-b", { enumerable: false });\n',
+        # Descriptor must be strictly `{ enumerable: true | false }`
+        'Object.defineProperty(o, "b", { enumerable: false, value: fake });\n',
+        'Object.defineProperty(o, "b", { enumerable: false, get() { return 1; } });\n',
+        'Object.defineProperty(o, "b", { writable: false });\n',
+        'Object.defineProperty(o, "b", { configurable: false });\n',
+        'Object.defineProperty(o, "b", { enumerable: cond });\n',
+        'Object.defineProperty(o, "b", { enumerable });\n',
+        'Object.defineProperty(o, "b", { "enumerable": false });\n',
+        'Object.defineProperty(o, "b", { enumerable: false, ...rest });\n',
+        'Object.defineProperty(o, "b", { enumerable: false }, extra);\n',
+        # Wrong method or poisoned Object/Reflect root
+        'Object.defineProperties(o, { b: { enumerable: false } });\n',
+        'Object.setPrototypeOf(o, other);\n',
+        'const O = Object; O.defineProperty = evil; Object.defineProperty(o, "b", { enumerable: false });\n',
+        'const R = Reflect; R.defineProperty = evil; Reflect.defineProperty(o, "b", { enumerable: false });\n',
+        'const Object = fake; Object.defineProperty(o, "b", { enumerable: false });\n',
+    ]
+    for src in safe_cases:
+        assert not _mut(src), src
+    for src in blocked_cases:
+        assert _mut(src), src
+
+    # Behavioral check: outer helper remains credited when file has only safe enum toggle.
+    ok_src = (
+        "function h() { expect(get()).toBe(1); }\n"
+        "const hide = (o: Record<PropertyKey, unknown>) => Object.defineProperty(o, 'b', { enumerable: false });\n"
+        "it('t', () => { const d = { b: 1 }; hide(d); h(); expect(m).toHaveBeenCalled(); });\n"
+    )
+    bad_src = (
+        "function h() { expect(get()).toBe(1); }\n"
+        "const hide = (o: Record<PropertyKey, unknown>) => Object.defineProperty(o, 'b', { enumerable: false, value: 0 });\n"
+        "it('t', () => { const d = { b: 1 }; hide(d); h(); expect(m).toHaveBeenCalled(); });\n"
+    )
+    assert scan_ts_theater("a.test.ts", ok_src) == []
+    assert RuleId.MOCK_ONLY_THEATER in _rules(scan_ts_theater("a.test.ts", bad_src))
+
+
 

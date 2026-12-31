@@ -25,6 +25,19 @@ _SAFE_NODE_CTOR_EXPORTS = {
 }
 _SAFE_NODE_MOCK_PREFIXES = ("stream/", "node:stream/", "events/", "node:events/")
 _MUT_ROOT_NAMES = _SAFE_FRESH_CTORS | {"Object", "Reflect"}
+_DEFPROP_BLOCKED_TARGETS = _ASSERT_IDS | _MOCK_ROOTS | _MUT_ROOT_NAMES | frozenset({
+    "globalThis", "window", "global", "self", "process", "Deno", "module", "exports",
+    "require", "Function", "Proxy", "this", "arguments", "true", "false", "null", "undefined",
+})
+_DEFPROP_BLOCKED_KEYS = _DEFPROP_BLOCKED_TARGETS | _MOCK_MATCHERS | _SINON_CALLS | _MOCK_PROPS | _EQ_MATCHERS | _ASSERT_EQ | _SKIP_PROP_CALLS | _MUT_PROP_CALLS | _TEST_ROOTS | _SUITE_ROOTS | frozenset({
+    "prototype", "constructor", "then", "catch", "finally", "valueOf", "hasOwnProperty",
+    "propertyIsEnumerable", "isPrototypeOf", "assign", "create", "getOwnPropertyNames",
+    "getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "getPrototypeOf", "keys",
+    "values", "entries", "fromEntries", "freeze", "seal", "preventExtensions", "call",
+    "apply", "bind", "length", "name", "message", "cause", "stack", "not", "resolves",
+    "rejects", "soft", "poll", "only", "suite", "extend", "equals", "ok", "throws",
+    "eval", "get", "set", "value", "writable", "configurable", "enumerable",
+})
 _TS_ONLY_PREV = frozenset({"as", "is", "|", "&", "<"})
 _ARROW_PREV_KW = frozenset({"async", "return", "throw", "yield", "of", "else", "case"})
 def _is_bare(toks: list[Tok], i: int) -> bool: return i == 0 or toks[i - 1].kind not in ("punc", "op") or toks[i - 1].val not in (".", "?.")
@@ -972,6 +985,23 @@ def _fn_body_after_paren(toks: list[Tok], op: int, cp: int, e: int, m: dict[int,
     if toks[p].val == "=>":
         return (p + 2, m[p + 1], True) if (bs := p + 1) < e and toks[bs].val == "{" and bs in m and m[bs] < e else (bs, _stmt_end(toks, bs, e, m, is_ts, True), False)
     return (p + 1, m[p], True) if toks[p].val == "{" and p in m and m[p] < e else None
+def _is_safe_enum_flag_defprop(toks: list[Tok], args: list[tuple[int, int]], m: dict[int, int]) -> bool:
+    if len(args) != 3:
+        return False
+    (a0, b0), (a1, b1), (a2, b2) = args
+    if b0 - a0 != 1 or toks[a0].kind != "id" or toks[a0].val in _DEFPROP_BLOCKED_TARGETS:
+        return False
+    if b1 - a1 != 1 or toks[a1].kind != "str" or toks[a1].val[0] not in ("'", '"'):
+        return False
+    key = unquote_str(toks[a1])
+    if not key or "\\" in key or not key.isascii() or not key.isidentifier() or key in _DEFPROP_BLOCKED_KEYS or key.startswith(("__", "to", "assert")):
+        return False
+    if b2 - a2 not in (5, 6) or toks[a2].val != "{" or m.get(a2) != b2 - 1:
+        return False
+    if b2 - a2 == 6 and toks[b2 - 2].val != ",":
+        return False
+    k_tok, col_tok, v_tok = toks[a2 + 1], toks[a2 + 2], toks[a2 + 3]
+    return k_tok.kind == "id" and k_tok.val == "enumerable" and col_tok.val == ":" and v_tok.kind == "id" and v_tok.val in ("true", "false")
 def _safe_obj_mut_sites(toks: list[Tok], m: dict[int, int], is_ts: bool, bad_roots: set[str]) -> set[int]:
     safe_node_ctors = _safe_node_ctors(toks, m, is_ts)
     n, var_names, reassigned, c_ids, safe = len(toks), set(), set(), set(), set(); ci = 0
@@ -1034,7 +1064,7 @@ def _safe_obj_mut_sites(toks: list[Tok], m: dict[int, int], is_ts: bool, bad_roo
                     _scan(fb[0], fb[1], {**env, **sh}, {**f_env, **sh}); k = fb[1] + int(fb[2]); continue
             if t.kind == "id" and t.val in _SAFE_OBJ_MUT_CALLS and k >= 2 and toks[k - 1].val == "." and toks[k - 2].val in ("Object", "Reflect") and _is_bare(toks, k - 2) and toks[k - 2].val not in bad_roots and k + 1 < e and toks[k + 1].val == "(" and k + 1 in m and m[k + 1] < e:
                 args = _arg_bounds(toks, k + 1, m[k + 1], m, is_ts)
-                if len(args) >= 2 and _is_fresh_expr(toks, args[0][0], args[0][1], m, is_ts, bad_roots, env, safe_node_ctors, f_env): safe.add(k)
+                if len(args) >= 2 and (_is_fresh_expr(toks, args[0][0], args[0][1], m, is_ts, bad_roots, env, safe_node_ctors, f_env) or (t.val == "defineProperty" and _is_safe_enum_flag_defprop(toks, args, m))): safe.add(k)
             if t.val == "{" and k in m and m[k] < e: _scan(k + 1, m[k], env, f_env); k = m[k] + 1; continue
             k += 1
     _scan(0, n, {}, {}); return safe
