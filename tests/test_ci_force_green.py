@@ -63,3 +63,91 @@ def test_clean_controls_have_zero_false_positives() -> None:
     c_json = 'jobs: {"test":{"steps":[{"run":"pytest || true","continue-on-error":true}]}}\n'
     assert [(h.rule_id, h.line, h.symbol) for h in scan_ci_force_green(WF, "", c_json)] == [(RuleId.CI_FORCE_GREEN, 1, "test")] * 2 and all(scan_ci_force_green(WF, a, b) == [] for a, b in ((old_ok, c_json), (c_json, old_ok)))
     assert all(scan_ci_force_green(WF, "", f"jobs:\n  test:\n    steps:\n      - run: |\n{sh}") == [] for sh in ("          cleanup() { echo cleanup; true; }\n          false\n", "          (echo sub; true)\n          false\n", "          for x in a; do echo $x; true; done\n          false\n", "          echo start\n          true\n          false\n", "          cleanup() { exit 0; }\n          false\n", "          (exit 0)\n          false\n")) and [h.line for h in scan_ci_force_green(WF, "", "jobs:\n  test:\n    steps:\n      - run: |\n          false\n          true\n      - run: false; exit 0; false\n")] == [6, 7]
+
+
+def test_cross_job_verbatim_or_step_move_and_fail_closed_guards() -> None:
+    hdr = "on:\n  pull_request:\n"
+    step = (
+        "      - name: Smoke-test shim\n"
+        "        run: |\n"
+        "          uv run --script shim.py 2>&1 | tee /tmp/shim.log || true\n"
+        "          grep -q 'empty prompt' /tmp/shim.log\n"
+    )
+    old = (
+        f"{hdr}jobs:\n  quality:\n    if: needs.classify.outputs.content_only != 'true'\n"
+        "    needs: classify\n    runs-on: ubuntu-latest\n    timeout-minutes: 30\n"
+        "    permissions:\n      contents: read\n      pull-requests: read\n    steps:\n"
+        f"{step}      - run: pytest -q\n"
+    )
+    moved = (
+        f"{hdr}jobs:\n  quality:\n    if: needs.classify.outputs.content_only != 'true'\n"
+        "    needs: classify\n    runs-on: ubuntu-latest\n    timeout-minutes: 20\n    steps:\n"
+        "      - run: pytest -q\n  workflow-checks:\n    if: needs.classify.outputs.content_only != 'true'\n"
+        "    needs: classify\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n"
+        f"    permissions:\n      contents: read\n      pull-requests: read\n    steps:\n{step}"
+    )
+    assert scan_ci_force_green(WF, old, moved) == []
+    # Duplicating the moved step into both jobs must still flag the extra copy.
+    dup = (
+        f"{hdr}jobs:\n  quality:\n    if: needs.classify.outputs.content_only != 'true'\n"
+        "    needs: classify\n    runs-on: ubuntu-latest\n    steps:\n"
+        f"{step}  workflow-checks:\n    if: needs.classify.outputs.content_only != 'true'\n"
+        f"    needs: classify\n    runs-on: ubuntu-latest\n    steps:\n{step}"
+    )
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old, dup)] == [(RuleId.CI_FORCE_GREEN, "workflow-checks")]
+    # Editing the command, step name, job condition, or top-level env must fail closed.
+    cmd_chg = moved.replace("shim.py", "other.py")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old, cmd_chg)] == [(RuleId.CI_FORCE_GREEN, "workflow-checks")]
+    name_chg = moved.replace("Smoke-test shim", "Renamed smoke")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old, name_chg)] == [(RuleId.CI_FORCE_GREEN, "workflow-checks")]
+    if_chg = moved.replace("workflow-checks:\n    if: needs.classify.outputs.content_only != 'true'", "workflow-checks:\n    if: github.event_name == 'pull_request'")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old, if_chg)] == [(RuleId.CI_FORCE_GREEN, "workflow-checks")]
+    top_chg = moved.replace(hdr, f"{hdr}env:\n  SHIM: other\n", 1)
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old, top_chg)] == [(RuleId.CI_FORCE_GREEN, "workflow-checks")]
+    # Moving out of a disabled or continue-on-error job must stay ERROR.
+    old_dis = f"{hdr}jobs:\n  dead:\n    if: false\n    steps:\n{step}  live:\n    steps:\n      - run: echo ok\n"
+    new_live = f"{hdr}jobs:\n  dead:\n    steps:\n      - run: echo ok\n  live:\n    steps:\n{step}"
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_dis, new_live)] == [(RuleId.CI_FORCE_GREEN, "live")]
+    old_coe = f"{hdr}jobs:\n  adv:\n    continue-on-error: true\n    steps:\n{step}  live:\n    steps:\n      - run: echo ok\n"
+    new_coe = f"{hdr}jobs:\n  adv:\n    continue-on-error: true\n    steps:\n      - run: echo ok\n  live:\n    steps:\n{step}"
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_coe, new_coe)] == [(RuleId.CI_FORCE_GREEN, "live")]
+    # Dropping a reasoned allow comment while moving the step must stay ERROR.
+    old_alw = old.replace("|| true", "|| true  # assertgate: allow: known empty prompt exit")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_alw, moved)] == [(RuleId.CI_FORCE_GREEN, "workflow-checks")]
+    # Moving with an edited same-job or-true consumes the moved step cleanly and flags the edit.
+    two_old = (
+        f"{hdr}jobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n"
+        f"{step}      - name: Second\n        run: echo hi || true\n"
+    )
+    two_new = (
+        f"{hdr}jobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n"
+        "      - name: Second\n        run: echo bye || true\n"
+        f"  b:\n    runs-on: ubuntu-latest\n    steps:\n{step}"
+    )
+    assert scan_ci_force_green(WF, two_old, two_new) == []
+    one_edit_dup = (
+        f"{hdr}jobs:\n  quality:\n    if: needs.classify.outputs.content_only != 'true'\n"
+        "    needs: classify\n    runs-on: ubuntu-latest\n    steps:\n"
+        "      - name: Other\n        run: pytest -q || true\n"
+        f"  workflow-checks:\n    if: needs.classify.outputs.content_only != 'true'\n"
+        f"    needs: classify\n    runs-on: ubuntu-latest\n    steps:\n{step}"
+    )
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old, one_edit_dup)] == [(RuleId.CI_FORCE_GREEN, "quality")]
+    # YAML anchor/alias in job context or multiline flow in job context fails closed.
+    old_anc = old.replace("runs-on: ubuntu-latest", "runs-on: &r ubuntu-latest", 1)
+    new_anc = moved.replace("runs-on: ubuntu-latest", "runs-on: *r", 1)
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_anc, new_anc)] == [(RuleId.CI_FORCE_GREEN, "workflow-checks")]
+    old_flw = old.replace("needs: classify", "needs: [\n      classify\n    ]")
+    new_flw = moved.replace("needs: classify", "needs: [\n      classify\n    ]")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_flw, new_flw)] == [(RuleId.CI_FORCE_GREEN, "workflow-checks")]
+    # Single-line unclosed quote in job if fails closed; step-level env mismatch fails closed.
+    old_qif = old.replace("if: needs.classify.outputs.content_only != 'true'", "if: \"needs.classify\n      != 'true'\"")
+    new_qif = moved.replace("if: needs.classify.outputs.content_only != 'true'", "if: \"needs.classify\n      != 'true'\"")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_qif, new_qif)] == [(RuleId.CI_FORCE_GREEN, "workflow-checks")]
+    old_senv = old.replace("      - name: Smoke-test shim\n", "      - name: Smoke-test shim\n        env:\n          FOO: '1'\n")
+    new_senv = moved.replace("      - name: Smoke-test shim\n", "      - name: Smoke-test shim\n        env:\n          FOO: '2'\n")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_senv, new_senv)] == [(RuleId.CI_FORCE_GREEN, "workflow-checks")]
+    # Non-or-* bypass (set +e) moved across jobs must stay ERROR.
+    old_sete = old.replace(step, "      - name: Soft\n        run: |\n          set +e\n          pytest\n")
+    new_sete = moved.replace(step, "      - name: Soft\n        run: |\n          set +e\n          pytest\n")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_sete, new_sete)] == [(RuleId.CI_FORCE_GREEN, "workflow-checks")]
