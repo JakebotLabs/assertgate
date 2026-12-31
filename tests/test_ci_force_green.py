@@ -151,3 +151,85 @@ def test_cross_job_verbatim_or_step_move_and_fail_closed_guards() -> None:
     old_sete = old.replace(step, "      - name: Soft\n        run: |\n          set +e\n          pytest\n")
     new_sete = moved.replace(step, "      - name: Soft\n        run: |\n          set +e\n          pytest\n")
     assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_sete, new_sete)] == [(RuleId.CI_FORCE_GREEN, "workflow-checks")]
+
+
+def test_renamed_job_continue_on_error_and_fail_closed_guards() -> None:
+    hdr = "on:\n  pull_request:\n"
+    s1 = "      - uses: actions/checkout@v4\n"
+    s2 = "      - run: pnpm install\n"
+    s3 = "      - run: pnpm build\n"
+    s4_old = "      - run: pnpm exec tsgo --noEmit\n"
+    s4_new = "      - run: node node_modules/typescript-7/bin/tsc --noEmit\n"
+    s5 = "      - run: pnpm list pkg\n"
+    old_job = (
+        "  test-types-preview:\n"
+        "    needs: [build]\n"
+        "    runs-on: ubuntu-latest\n"
+        "    continue-on-error: true\n"
+        "    strategy:\n"
+        "      matrix:\n"
+        "        node: ['24.x']\n"
+        "    steps:\n"
+        f"{s1}{s2}{s3}{s4_old}{s5}"
+    )
+    new_job = (
+        "  test-types-ts7:\n"
+        "    needs: [build]\n"
+        "    runs-on: ubuntu-latest\n"
+        "    continue-on-error: true\n"
+        "    strategy:\n"
+        "      fail-fast: false\n"
+        "      matrix:\n"
+        "        node: ['24.x']\n"
+        "    steps:\n"
+        f"{s1}{s2}{s3}{s4_new}{s5}"
+    )
+    old_wf = f"{hdr}jobs:\n{old_job}"
+    new_wf = f"{hdr}jobs:\n{new_job}"
+    # Clean job rename preserving pre-existing continue-on-error: true passes.
+    assert scan_ci_force_green(WF, old_wf, new_wf) == []
+    # Keeping the old job alongside the new job fails closed.
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, f"{old_wf}{new_job}")] == [(RuleId.CI_FORCE_GREEN, "test-types-ts7")]
+    # Applying continue-on-error: true onto an already-existing job fails closed.
+    existing = "  test-unit:\n    needs: [build]\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n"
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, f"{old_wf}{existing}", f"{hdr}jobs:\n{existing.replace('    steps:', '    continue-on-error: true\n    steps:')}")] == [(RuleId.CI_FORCE_GREEN, "test-unit")]
+    # Another old job matching at least as many steps blocks transferring continue-on-error: true.
+    rival = old_job.replace("test-types-preview", "test-types-real").replace("    continue-on-error: true\n", "")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, f"{old_wf}{rival}", f"{new_wf}{rival}")] == [(RuleId.CI_FORCE_GREEN, "test-types-ts7")]
+    # Changing job-level if, matrix, runs-on, or top-level env fails closed.
+    if_chg = new_wf.replace("    needs: [build]\n", "    needs: [build]\n    if: github.event_name == 'push'\n")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, if_chg)] == [(RuleId.CI_FORCE_GREEN, "test-types-ts7")]
+    mat_chg = new_wf.replace("node: ['24.x']", "node: ['22.x', '24.x']")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, mat_chg)] == [(RuleId.CI_FORCE_GREEN, "test-types-ts7")]
+    os_chg = new_wf.replace("ubuntu-latest", "macos-latest")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, os_chg)] == [(RuleId.CI_FORCE_GREEN, "test-types-ts7")]
+    top_chg = new_wf.replace(hdr, f"{hdr}env:\n  FOO: bar\n", 1)
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, top_chg)] == [(RuleId.CI_FORCE_GREEN, "test-types-ts7")]
+    # Insufficient step overlap (<50% or <3 shared steps) fails closed.
+    low_ov = new_wf.replace(f"{s1}{s2}{s3}{s4_new}{s5}", f"{s1}{s2}      - run: a\n      - run: b\n      - run: c\n")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, low_ov)] == [(RuleId.CI_FORCE_GREEN, "test-types-ts7")]
+    # Step-level continue-on-error: true added on a renamed job is still flagged.
+    step_coe = new_wf.replace(s4_new, f"      - run: pytest\n        continue-on-error: true\n")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, step_coe)] == [(RuleId.CI_FORCE_GREEN, "test-types-ts7")]
+    # Dropping a reasoned allow comment while renaming fails closed.
+    old_alw = old_wf.replace("continue-on-error: true", "continue-on-error: true  # assertgate: allow: preview only")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_alw, new_wf)] == [(RuleId.CI_FORCE_GREEN, "test-types-ts7")]
+    # YAML anchor/alias, flow job, or quote mismatch fails closed.
+    anc_old = old_wf.replace("runs-on: ubuntu-latest", "runs-on: &r ubuntu-latest")
+    anc_new = new_wf.replace("runs-on: ubuntu-latest", "runs-on: *r")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, anc_old, anc_new)] == [(RuleId.CI_FORCE_GREEN, "test-types-ts7")]
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, new_wf.replace("continue-on-error: true", 'continue-on-error: "true"'))] == [(RuleId.CI_FORCE_GREEN, "test-types-ts7")]
+    # Duplicate renamed jobs sharing one deleted advisory job only exempt one copy.
+    new_job2 = new_job.replace("test-types-ts7", "test-types-ts8")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, f"{new_wf}{new_job2}")] == [(RuleId.CI_FORCE_GREEN, "test-types-ts8")]
+    # Flow-defined jobs anywhere under jobs: fail closed.
+    flw_extra = "  helper: { runs-on: ubuntu-latest, steps: [{ run: echo hi }] }\n"
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, f"{old_wf}{flw_extra}", f"{new_wf}{flw_extra}")] == [(RuleId.CI_FORCE_GREEN, "test-types-ts7")]
+    # Nested env.fail-fast change is still caught (only strategy.fail-fast is ignored).
+    old_env = old_wf.replace("    needs: [build]\n", "    needs: [build]\n    env:\n      fail-fast: true\n")
+    new_env = new_wf.replace("    needs: [build]\n", "    needs: [build]\n    env:\n      fail-fast: false\n")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_env, new_env)] == [(RuleId.CI_FORCE_GREEN, "test-types-ts7")]
+    # Anchor on strategy.fail-fast still fails closed.
+    old_ff_a = old_wf.replace("      matrix:\n", "      fail-fast: &ff false\n      matrix:\n")
+    new_ff_a = new_wf.replace("      fail-fast: false\n", "      fail-fast: *ff\n")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_ff_a, new_ff_a)] == [(RuleId.CI_FORCE_GREEN, "test-types-ts7")]
