@@ -1871,6 +1871,66 @@ def test_collapsed_if_else_branch_bypasses_still_error() -> None:
         assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR and "assertions reduced" in f.message for f in fs), (label, fs)
 
 
+def test_os_fork_child_os_exit_zero_exempt_and_fail_closed() -> None:
+    clean_cases = [
+        ("eq_child", "import os\ndef test_f():\n    copy = os.fork()\n    if copy == 0:\n        os._exit(0)\n    os.waitpid(copy, 0)\n    assert 1 + 1 == 2\n"),
+        ("yoda_child", "import os\ndef test_f():\n    pid = os.fork()\n    if 0 == pid:\n        if True:\n            os._exit(0)\n    os.waitpid(pid, 0)\n"),
+        ("not_child", "import os\ndef test_f():\n    pid: int = os.fork()\n    if not pid:\n        with open('/dev/null'):\n            os._exit(0)\n    os.waitpid(pid, 0)\n"),
+        ("ne_else_child", "import os\ndef test_f():\n    pid = os.fork()\n    if pid != 0:\n        os.waitpid(pid, 0)\n    else:\n        os._exit(0)\n"),
+        ("truthy_else_child", "import os\ndef test_f():\n    pid = os.fork()\n    if pid:\n        os.waitpid(pid, 0)\n    else:\n        os._exit(0)\n"),
+        ("alias_os_and_other_mp", "import os as _os\ndef test_other(monkeypatch):\n    monkeypatch.setattr(_os, 'kill', lambda *a: None)\n    assert vars(object) is not None\ndef test_f():\n    pid = _os.fork()\n    if pid == 0:\n        _os._exit(0)\n    _os.waitpid(pid, 0)\n"),
+        ("mp_2arg_os_kill", "import os\ndef test_other(monkeypatch):\n    monkeypatch.setattr('os.kill', lambda *a: None)\n    monkeypatch.setattr('mymod.helper', lambda: 1)\n    delattr(object, 'other') if False else None\ndef test_f():\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n    os.waitpid(pid, 0)\n"),
+        ("from_os_import_fork_clean", "from os import fork, _exit, waitpid\ndef test_f():\n    pid = fork()\n    if pid == 0:\n        _exit(0)\n    waitpid(pid, 0)\n"),
+        ("mp_setitem_os_environ_and_sys_modules_read", "import os, sys\ndef test_other(monkeypatch):\n    monkeypatch.setitem(os.environ, 'AG_TEST', '1')\n    assert 'os' in sys.modules\n    assert vars(object()) is not None\ndef test_f():\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n    os.waitpid(pid, 0)\n"),
+    ]
+    for label, src in clean_cases:
+        fs = scan_python_tampering(f"tests/test_{label}.py", "", src)
+        assert not [f for f in fs if f.rule_id == RuleId.EXIT_ZERO_IN_TEST], (label, fs)
+
+    bad_cases = [
+        ("sys_exit_in_child", "import os, sys\ndef test_f():\n    pid = os.fork()\n    if pid == 0:\n        sys.exit(0)\n    os.waitpid(pid, 0)\n"),
+        ("os_exit_false_in_child", "import os\ndef test_f():\n    pid = os.fork()\n    if pid == 0:\n        os._exit(False)\n    os.waitpid(pid, 0)\n"),
+        ("os_exit_in_else", "import os\ndef test_f():\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n    else:\n        os._exit(0)\n"),
+        ("os_exit_after_if", "import os\ndef test_f():\n    pid = os.fork()\n    if pid == 0:\n        pass\n    os._exit(0)\n"),
+        ("nested_def_in_child", "import os\ndef test_f():\n    pid = os.fork()\n    if pid == 0:\n        def inner():\n            os._exit(0)\n        inner()\n"),
+        ("lambda_in_child", "import os\ndef test_f():\n    pid = os.fork()\n    if pid == 0:\n        fn = lambda: os._exit(0)\n        fn()\n"),
+        ("genexpr_in_child", "import os\ndef test_f():\n    pid = os.fork()\n    if pid == 0:\n        g = (os._exit(0) for _ in [1])\n        next(g)\n"),
+        ("reassigned_pid", "import os\ndef test_f():\n    pid = os.fork()\n    pid = 0\n    if pid == 0:\n        os._exit(0)\n"),
+        ("bool_zero_cmp", "import os\ndef test_f():\n    pid = os.fork()\n    if pid == False:\n        os._exit(0)\n"),
+        ("fork_with_arg", "import os\ndef test_f():\n    pid = os.fork(1)\n    if pid == 0:\n        os._exit(0)\n"),
+        ("module_level_fork", "import os\npid = os.fork()\nif pid == 0:\n    os._exit(0)\n"),
+        ("patched_os_fork", "import os\nfrom unittest.mock import patch\ndef test_f():\n    with patch('os.fork', return_value=0):\n        pid = os.fork()\n        if pid == 0:\n            os._exit(0)\n"),
+        ("mp_os_fork", "import os\ndef test_f(monkeypatch):\n    monkeypatch.setattr(os, 'fork', lambda: 0)\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n"),
+        ("mp_2arg_os_fork", "import os\ndef test_f(monkeypatch):\n    monkeypatch.setattr('os.fork', lambda: 0)\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n"),
+        ("mp_delattr_os_fork", "import os\ndef test_f(monkeypatch):\n    monkeypatch.delattr('os.fork')\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n"),
+        ("unknown_setattr_shape", "import os\ndef test_f(mp):\n    mp.setattr('os.kill', lambda *a: None)\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n"),
+        ("delattr_os_fork", "import os\ndef test_f():\n    delattr(os, 'fork') if False else None\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n"),
+        ("aliased_patch", "import os\nfrom unittest.mock import patch as p\ndef test_f():\n    with p('os.kill', lambda *a: None):\n        pid = os.fork()\n        if pid == 0:\n            os._exit(0)\n"),
+        ("exec_call", "import os\ndef test_f():\n    exec('')\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n"),
+        ("os_shadow_in_branch", "import os\ndef test_f(flag):\n    global os\n    if flag:\n        os = object()\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n"),
+        ("from_os_fork_if_rebind", "from os import fork, _exit\ndef test_f():\n    if True:\n        fork = lambda: 0\n    pid = fork()\n    if pid == 0:\n        _exit(0)\n"),
+        ("from_os_fork_helper_global", "from os import fork, _exit\ndef helper():\n    global fork\n    fork = lambda: 0\ndef test_f():\n    helper()\n    pid = fork()\n    if pid == 0:\n        _exit(0)\n"),
+        ("from_os_fork_global_if", "from os import fork, _exit\ndef test_f():\n    global fork\n    if True:\n        fork = lambda: 0\n    pid = fork()\n    if pid == 0:\n        _exit(0)\n"),
+        ("from_os_fork_noncall_ref", "from os import fork, _exit\ndef test_f():\n    fn = fork\n    pid = fn()\n    if pid == 0:\n        _exit(0)\n"),
+        ("patch_dict_os_dunder_dict", "import os, unittest.mock\ndef test_f():\n    with unittest.mock.patch.dict('os.__dict__', {'fork': lambda: 0}):\n        pid = os.fork()\n        if pid == 0:\n            os._exit(0)\n"),
+        ("mp_setitem_os_dunder_dict", "import os\ndef test_f(monkeypatch):\n    monkeypatch.setitem(os.__dict__, 'fork', lambda: 0)\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n"),
+        ("mp_setitem_sys_modules", "import os, sys\ndef test_f(monkeypatch):\n    monkeypatch.setitem(sys.modules, 'os', object())\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n"),
+        ("os_dunder_dict_setitem", "import os\ndef test_f():\n    os.__dict__.__setitem__('fork', lambda: 0)\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n"),
+        ("os_dunder_setattr", "import os\ndef test_f():\n    os.__setattr__('fork', lambda: 0)\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n"),
+        ("object_dunder_setattr_os", "import os\ndef test_f():\n    object.__setattr__(os, 'fork', lambda: 0)\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n"),
+        ("sys_modules_update", "import os, sys\ndef test_f():\n    sys.modules.update({'os': object()})\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n"),
+        ("vars_os", "import os\ndef test_f():\n    _ = vars(os)\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n"),
+        ("os_fork_attr_store", "import os\ndef test_f():\n    os.fork = lambda: 0\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n"),
+        ("fork_assigned_in_branch", "import os\ndef test_f(flag):\n    if flag:\n        pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n"),
+        ("param_pid", "import os\ndef test_f(pid):\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n"),
+        ("mp_dynamic_attr", "import os\ndef test_f(monkeypatch, attr):\n    monkeypatch.setattr(os, attr, lambda: 0)\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n"),
+    ]
+    for label, src in bad_cases:
+        fs = scan_python_tampering(f"tests/test_{label}.py", "", src)
+        assert any(f.rule_id == RuleId.EXIT_ZERO_IN_TEST and f.severity == Severity.ERROR for f in fs), (label, fs)
+
+
+
 
 
 

@@ -1506,51 +1506,221 @@ def _hit_stats(link) -> tuple[Counter[str], int, Counter[str]]:
             if isinstance(n, (ast.stmt, ast.expr)) and not isinstance(getattr(n, "ctx", None), ast.Store) and not isinstance(n, ast.Pass) and not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)): d = ast.dump(n); cnt[d] += 1; tot += 1; chk.update(() if _const_val(n)[0] or (isinstance(n, ast.Assign) and all(isinstance(t, ast.Name) for t in n.targets) and _const_val(n.value)[0]) else (d,))
     return cnt, tot, chk
 _moved = lambda o, n: bool(o[1] & (n[2] - o[2])) or (n[3] < o[3] and n[4] > o[4]) or (bool(o[5] - n[5]) and bool(n[2] - o[2]))
+_FORK_BAD_ALIAS_LEAF = frozenset({"fork", "_exit", "patch", "setattr", "delattr", "setitem", "delitem", "getattr", "vars", "exec", "eval", "globals", "locals", "import_module", "__import__"})
+_FORK_EXEC_LEAF = frozenset({"exec", "eval", "globals", "locals", "import_module", "__import__"})
+_FORK_GUARD_NAMES = frozenset({"patch", "setattr", "delattr", "setitem", "delitem", "getattr", "vars"}) | _FORK_EXEC_LEAF
+_FORK_GUARD_ATTRS = frozenset({"fork", "_exit", "patch", "setattr", "delattr", "setitem", "delitem"})
+_FORK_QUAL_METHODS = frozenset({"object", "dict", "multiple", "setattr", "delattr", "setitem", "delitem"})
+_FORK_BAD_ATTRS = frozenset({"fork", "_exit", "__dict__", "os", "modules"})
+_FORK_DUNDER_MUTATORS = frozenset({"__setitem__", "__delitem__", "__setattr__", "__delattr__"})
+_FORK_SAFE_MOD_READS = frozenset({"get", "keys", "values", "items"})
+def _is_int_zero(nd: ast.AST) -> bool:
+    return isinstance(nd, ast.Constant) and type(nd.value) is int and nd.value == 0
+def _bad_fork_target(nd: ast.AST) -> bool:
+    if not isinstance(nd, ast.Constant) or not isinstance(nd.value, str): return True
+    parts = nd.value.split(".")
+    return parts[-1] == "os" or any(p in ("fork", "_exit", "__dict__") or p in _FORK_BAD_ALIAS_LEAF for p in parts) or ("sys" in parts and "modules" in parts)
+def _is_bad_dict_target(nd: ast.AST, os_names: set[str], sys_names: set[str]) -> bool:
+    dch = _chain(nd) or ""; parts = dch.split(".") if dch else []
+    return not dch or (parts[0] in (os_names | sys_names) and dch != f"{parts[0]}.environ") or "modules" in parts or "__dict__" in parts
+def _os_fork_tampered(tree: ast.Module) -> bool:
+    os_names = {"os"}; sys_names = {"sys"}; fork_direct: set[str] = set(); mod_direct: set[str] = set()
+    direct_funcs: set[int] = set(); safe_sys_mods: set[int] = set()
+    imps: list[ast.Import | ast.ImportFrom] = []
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            imps.append(n)
+            for a in n.names:
+                leaf = a.name.rsplit(".", 1)[-1]
+                if a.asname and leaf in _FORK_BAD_ALIAS_LEAF: return True
+                if isinstance(n, ast.Import):
+                    if a.name == "os" and a.asname: os_names.add(a.asname)
+                    elif a.name == "sys" and a.asname: sys_names.add(a.asname)
+                elif n.level == 0:
+                    if n.module == "os":
+                        if a.name == "*": return True
+                        if a.name in ("fork", "_exit"): fork_direct.add(a.asname or a.name)
+                    elif n.module == "sys" and a.name == "modules": mod_direct.add(a.asname or a.name)
+    for imp in imps:
+        for a in imp.names:
+            bound = a.asname or (a.name.split(".", 1)[0] if isinstance(imp, ast.Import) else a.name)
+            if isinstance(imp, ast.Import):
+                if (bound in os_names and a.name != "os") or (bound in sys_names and a.name != "sys") or bound in (fork_direct | mod_direct): return True
+            elif bound in (os_names | sys_names) or (bound in fork_direct and not (imp.module == "os" and imp.level == 0 and a.name == bound)) or (bound in mod_direct and not (imp.module == "sys" and imp.level == 0 and a.name == bound)): return True
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Compare):
+            for op, comp in zip(n.ops, n.comparators):
+                if isinstance(op, (ast.In, ast.NotIn)): safe_sys_mods.add(id(comp))
+        elif isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Load):
+            if not (isinstance(n.slice, ast.Constant) and n.slice.value == "os"): safe_sys_mods.add(id(n.value))
+        elif isinstance(n, ast.Call):
+            direct_funcs.add(id(n.func))
+            if isinstance(n.func, ast.Attribute):
+                if n.func.attr in _FORK_QUAL_METHODS: direct_funcs.add(id(n.func.value))
+                if n.func.attr in _FORK_SAFE_MOD_READS and not (n.func.attr == "get" and n.args and isinstance(n.args[0], ast.Constant) and n.args[0].value == "os"): safe_sys_mods.add(id(n.func.value))
+            ch = _chain(n.func) or ""; leaf = ch.rsplit(".", 1)[-1]
+            if leaf in _FORK_EXEC_LEAF: return True
+            is_star = any(isinstance(a, ast.Starred) for a in n.args) or any(k.arg is None for k in n.keywords)
+            if leaf == "vars":
+                if len(n.args) != 1 or n.keywords: return True
+                if any((isinstance(s, ast.Name) and s.id in (os_names | sys_names | mod_direct)) or (isinstance(s, ast.Attribute) and s.attr in ("modules", "__dict__")) for s in ast.walk(n.args[0])): return True
+            elif leaf == "getattr":
+                if is_star or any(k.arg in ("object", "name") for k in n.keywords): return True
+                ach = _chain(n.args[0]) if n.args else None
+                a1_str = len(n.args) >= 2 and isinstance(n.args[1], ast.Constant) and isinstance(n.args[1].value, str)
+                if a1_str and n.args[1].value in _FORK_BAD_ATTRS: return True
+                if (not ach or ach.split(".", 1)[0] in (os_names | sys_names) or "modules" in ach.split(".")) and not a1_str: return True
+            elif leaf in ("update", "pop", "setdefault", "popitem", "clear") and ("modules" in ch or "__dict__" in ch): return True
+            is_builtin_attr = ch in ("setattr", "builtins.setattr", "delattr", "builtins.delattr")
+            is_patch_obj = ch == "patch.object" or ch.endswith(".patch.object")
+            is_mp_set = ch == "monkeypatch.setattr" or ch.endswith(".monkeypatch.setattr")
+            is_mp_del = ch == "monkeypatch.delattr" or ch.endswith(".monkeypatch.delattr")
+            if is_builtin_attr or is_patch_obj or is_mp_set or is_mp_del:
+                if is_star or any(k.arg in ("name", "attribute", "target") for k in n.keywords): return True
+                is_attr = is_builtin_attr or is_patch_obj or (is_mp_set and (len(n.args) >= 3 or (len(n.args) == 2 and any(k.arg == "value" for k in n.keywords)))) or (is_mp_del and len(n.args) >= 2)
+                if is_attr:
+                    if len(n.args) < 2 or not isinstance(n.args[1], ast.Constant) or not isinstance(n.args[1].value, str) or n.args[1].value in _FORK_BAD_ATTRS: return True
+                elif not n.args or _bad_fork_target(n.args[0]): return True
+            elif leaf in ("setattr", "delattr"): return True
+            elif ch == "monkeypatch.setitem" or ch.endswith(".monkeypatch.setitem") or ch == "monkeypatch.delitem" or ch.endswith(".monkeypatch.delitem"):
+                if is_star or any(k.arg in ("dic", "name", "target", "attribute") for k in n.keywords) or len(n.args) < 2: return True
+                if _is_bad_dict_target(n.args[0], os_names, sys_names): return True
+                if not isinstance(n.args[1], ast.Constant) or not isinstance(n.args[1].value, str) or n.args[1].value in _FORK_BAD_ATTRS: return True
+            elif leaf in ("setitem", "delitem"): return True
+            elif leaf in _FORK_DUNDER_MUTATORS:
+                if is_star or n.keywords or not n.args: return True
+                recv = _chain(n.func.value) if isinstance(n.func, ast.Attribute) else ""
+                rparts = recv.split(".") if recv else []
+                is_attr_d = leaf in ("__setattr__", "__delattr__")
+                unbound_types = ("object", "type", "builtins.object", "builtins.type", "super") if is_attr_d else ("dict", "builtins.dict")
+                need_args = 3 if leaf in ("__setattr__", "__setitem__") else 2
+                is_unbound = recv in unbound_types or len(n.args) >= need_args
+                if is_attr_d:
+                    if not recv or rparts[0] in (os_names | sys_names) or "modules" in rparts or "__dict__" in rparts: return True
+                elif _is_bad_dict_target(n.func.value, os_names, sys_names) if isinstance(n.func, ast.Attribute) else True:
+                    if not is_unbound: return True
+                if is_unbound:
+                    if len(n.args) < 2: return True
+                    if is_attr_d:
+                        ach = _chain(n.args[0]) or ""; ap = ach.split(".") if ach else []
+                        if not ach or ap[0] in (os_names | sys_names) or "modules" in ap or "__dict__" in ap: return True
+                    elif _is_bad_dict_target(n.args[0], os_names, sys_names): return True
+                    key_arg = n.args[1]
+                else:
+                    key_arg = n.args[0]
+                if not isinstance(key_arg, ast.Constant) or not isinstance(key_arg.value, str) or key_arg.value in _FORK_BAD_ATTRS: return True
+            elif ch == "patch.multiple" or ch.endswith(".patch.multiple"):
+                if is_star or not n.args or _bad_fork_target(n.args[0]) or any(k.arg in ("fork", "_exit") for k in n.keywords): return True
+            elif ch == "patch.dict" or ch.endswith(".patch.dict") or leaf == "patch":
+                if is_star or not n.args or any(k.arg in ("target", "in_dict", "attribute") for k in n.keywords) or _bad_fork_target(n.args[0]): return True
+    tracked = os_names | sys_names | fork_direct | mod_direct
+    guard_names = _FORK_GUARD_NAMES | fork_direct
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name):
+            if isinstance(n.ctx, (ast.Store, ast.Del)) and n.id in tracked: return True
+            if n.id in guard_names and id(n) not in direct_funcs: return True
+            if n.id in mod_direct and id(n) not in safe_sys_mods: return True
+        elif isinstance(n, ast.Attribute):
+            if isinstance(n.ctx, (ast.Store, ast.Del)) and n.attr in ("fork", "_exit", "__dict__", "modules"): return True
+            if n.attr in _FORK_GUARD_ATTRS and id(n) not in direct_funcs: return True
+            if n.attr == "modules" and isinstance(n.value, ast.Name) and n.value.id in sys_names and id(n) not in safe_sys_mods: return True
+            if n.attr == "__dict__" and any((isinstance(s, ast.Name) and s.id in (os_names | sys_names | mod_direct)) or (isinstance(s, ast.Attribute) and s.attr == "modules") for s in ast.walk(n.value)): return True
+        elif isinstance(n, ast.Subscript) and isinstance(n.ctx, (ast.Store, ast.Del)) and isinstance(n.slice, ast.Constant) and n.slice.value in _FORK_BAD_ATTRS: return True
+        elif isinstance(n, ast.arg) and n.arg in tracked: return True
+        elif isinstance(n, _FN_CLS) and n.name in tracked: return True
+        elif isinstance(n, ast.ExceptHandler) and n.name in tracked: return True
+        elif isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name in tracked: return True
+        elif isinstance(n, ast.MatchMapping) and n.rest in tracked: return True
+    return False
+def _has_fork_call(fn: ast.AST) -> bool:
+    return any(isinstance(n, ast.Call) and ((isinstance(n.func, ast.Attribute) and n.func.attr == "fork") or (isinstance(n.func, ast.Name) and n.func.id == "fork")) for n in ast.walk(fn))
+def _single_fork_pids(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[str]:
+    binds: Counter[str] = Counter(); bad: set[str] = set(); cands: set[str] = set()
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Call): cands.add(n.targets[0].id)
+        elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and isinstance(n.value, ast.Call): cands.add(n.target.id)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            binds[n.id] += 1
+            if isinstance(n.ctx, ast.Del): bad.add(n.id)
+        elif isinstance(n, ast.arg): bad.add(n.arg)
+        elif isinstance(n, (ast.Global, ast.Nonlocal)): bad.update(n.names)
+        elif isinstance(n, _FN_CLS) and n is not fn: bad.add(n.name)
+        elif isinstance(n, ast.ExceptHandler) and n.name: bad.add(n.name)
+        elif isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name: bad.add(n.name)
+        elif isinstance(n, ast.MatchMapping) and n.rest: bad.add(n.rest)
+        elif isinstance(n, ast.alias): bad.add(n.asname or n.name.split(".", 1)[0])
+    return frozenset(nm for nm in cands if binds[nm] == 1 and nm not in bad)
+def _is_zero_arg_os_fork(nd: ast.AST | None, aliases: dict[str, str]) -> bool:
+    return isinstance(nd, ast.Call) and not nd.args and not nd.keywords and _resolve(nd.func, aliases) == "os.fork"
+def _is_os_exit_zero(call: ast.Call, aliases: dict[str, str]) -> bool:
+    return not call.keywords and len(call.args) == 1 and _is_int_zero(call.args[0]) and _resolve(call.func, aliases) == "os._exit"
+def _fork_branch_flags(test: ast.AST, fork_pids: frozenset[str]) -> tuple[bool, bool]:
+    if not fork_pids: return False, False
+    if isinstance(test, ast.Name) and test.id in fork_pids: return False, True
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and isinstance(test.operand, ast.Name) and test.operand.id in fork_pids: return True, False
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
+        op, l, r = test.ops[0], test.left, test.comparators[0]
+        is_pair = (isinstance(l, ast.Name) and l.id in fork_pids and _is_int_zero(r)) or (isinstance(r, ast.Name) and r.id in fork_pids and _is_int_zero(l))
+        if is_pair and isinstance(op, ast.Eq): return True, False
+        if is_pair and isinstance(op, ast.NotEq): return False, True
+    return False, False
 def _exit_zero_hits(tree: ast.Module, *, sc_cache: dict[int, tuple[set[str], set[str], set[str]]] | None = None) -> dict[_ExitKey, list[_ExitHit]]:
-    hits: dict[_ExitKey, list[_ExitHit]] = {}; mod_a: dict[str, str] = {}
-    def w_ex(sc: str, expr: ast.AST, cond: tuple[str, ...], aliases: dict[str, str], pre=None, post=None) -> None:
+    hits: dict[_ExitKey, list[_ExitHit]] = {}; mod_a: dict[str, str] = {}; fork_tampered: bool | None = None
+    def _is_fork_safe() -> bool:
+        nonlocal fork_tampered
+        if fork_tampered is None: fork_tampered = _os_fork_tampered(tree)
+        return not fork_tampered
+    def w_ex(sc: str, expr: ast.AST, cond: tuple[str, ...], aliases: dict[str, str], pre=None, post=None, in_fork_child: bool = False) -> None:
         et = type(expr)
         if et is ast.Name or isinstance(expr, _SCOPE_LEAVES): return
-        if et is ast.IfExp: t = ast.dump(expr.test); w_ex(sc, expr.test, cond, aliases, pre, post); w_ex(sc, expr.body, (*cond, f"ifexp:{t}"), aliases, pre, post); w_ex(sc, expr.orelse, (*cond, f"ifexp_else:{t}"), aliases, pre, post); return
+        if et is ast.IfExp: t = ast.dump(expr.test); w_ex(sc, expr.test, cond, aliases, pre, post, in_fork_child); w_ex(sc, expr.body, (*cond, f"ifexp:{t}"), aliases, pre, post, in_fork_child); w_ex(sc, expr.orelse, (*cond, f"ifexp_else:{t}"), aliases, pre, post, in_fork_child); return
         if et is ast.BoolOp:
             bc, op = cond, type(expr.op).__name__
-            for v in expr.values: w_ex(sc, v, bc, aliases, pre, post); bc = (*bc, f"{op}:{ast.dump(v)}")
+            for v in expr.values: w_ex(sc, v, bc, aliases, pre, post, in_fork_child); bc = (*bc, f"{op}:{ast.dump(v)}")
             return
-        if et is ast.Lambda: [w_ex(sc, d, cond, aliases, pre, post) for d in (*expr.args.defaults, *(x for x in expr.args.kw_defaults if x))]; la = dict(aliases); _pop_fn_args(la, expr); w_ex(sc, expr.body, (*cond, "lambda"), la); return
+        if et is ast.Lambda: [w_ex(sc, d, cond, aliases, pre, post, in_fork_child) for d in (*expr.args.defaults, *(x for x in expr.args.kw_defaults if x))]; la = dict(aliases); _pop_fn_args(la, expr); w_ex(sc, expr.body, (*cond, "lambda"), la); return
         if isinstance(expr, _COMPS):
             ca, cc, cp, elts = dict(aliases), (*cond, "comp"), pre, ((expr.key, expr.value) if et is ast.DictComp else (expr.elt,))
+            comp_child = False if et is ast.GeneratorExp else in_fork_child
             for g in expr.generators:
-                w_ex(sc, g.iter, cc, ca, cp, (post, elts, 0, len(elts))); cp = (cp, (g.iter,), 0, 1); ca = _bind(ca, g.target)
-                for fl in g.ifs: w_ex(sc, fl, cc, ca, cp, post); cc = (*cc, f"if:{ast.dump(fl)}")
-            for ch in elts: w_ex(sc, ch, cc, ca, cp, post)
+                w_ex(sc, g.iter, cc, ca, cp, (post, elts, 0, len(elts)), comp_child); cp = (cp, (g.iter,), 0, 1); ca = _bind(ca, g.target)
+                for fl in g.ifs: w_ex(sc, fl, cc, ca, cp, post, comp_child); cc = (*cc, f"if:{ast.dump(fl)}")
+            for ch in elts: w_ex(sc, ch, cc, ca, cp, post, comp_child)
             return
-        if et is ast.Call and _is_zero_exit(expr, aliases): pc, pt, pk = _hit_stats(pre); qc, qt, _ = _hit_stats(post); hits.setdefault((sc, cond, _resolve(expr.func, aliases) == "os._exit"), []).append((expr.lineno, pc, qc, pt, qt, pk))
+        if et is ast.Call and _is_zero_exit(expr, aliases) and not (in_fork_child and _is_os_exit_zero(expr, aliases)): pc, pt, pk = _hit_stats(pre); qc, qt, _ = _hit_stats(post); hits.setdefault((sc, cond, _resolve(expr.func, aliases) == "os._exit"), []).append((expr.lineno, pc, qc, pt, qt, pk))
         kids = _expr_children(expr)
         if not kids: return
-        if len(kids) == 1: w_ex(sc, kids[0], cond, aliases, pre, post); return
-        for i, ch in enumerate(kids): w_ex(sc, ch, cond, aliases, (pre, kids, 0, i), (post, kids, i + 1, len(kids)))
-    def scan(sc: str, stmts: list[ast.stmt], cond: tuple[str, ...], base: dict[str, str], encl_a: dict[str, str] | None, in_cls: bool, pre=None, post=None) -> dict[str, str]:
+        if len(kids) == 1: w_ex(sc, kids[0], cond, aliases, pre, post, in_fork_child); return
+        for i, ch in enumerate(kids): w_ex(sc, ch, cond, aliases, (pre, kids, 0, i), (post, kids, i + 1, len(kids)), in_fork_child)
+    def scan(sc: str, stmts: list[ast.stmt], cond: tuple[str, ...], base: dict[str, str], encl_a: dict[str, str] | None, in_cls: bool, pre=None, post=None, fork_single: frozenset[str] = frozenset(), fork_assigned: frozenset[str] = frozenset(), in_fork_child: bool = False) -> dict[str, str]:
         aliases, st_t = dict(base), tuple(stmts)
         for i, s in enumerate(stmts):
-            pp, pq = (pre, st_t, 0, i), (post, st_t, i + 1, len(st_t)); go = lambda b, c, a: scan(sc, b, c, a, encl_a, in_cls, pp, pq)
+            pp, pq = (pre, st_t, 0, i), (post, st_t, i + 1, len(st_t)); go = lambda b, c, a, fa=fork_assigned, ic=in_fork_child: scan(sc, b, c, a, encl_a, in_cls, pp, pq, fork_single, fa, ic)
             if isinstance(s, _FN_CLS):
-                _apply_alias(aliases, s); [w_ex(sc, d, cond, aliases, pp, pq) for d in s.decorator_list]
-                if isinstance(s, ast.ClassDef): [w_ex(sc, b, cond, aliases, pp, pq) for b in s.bases]; scan(f"{sc}.{s.name}", s.body, cond, dict(aliases), encl_a if in_cls else aliases, True)
+                _apply_alias(aliases, s); [w_ex(sc, d, cond, aliases, pp, pq, in_fork_child) for d in s.decorator_list]
+                if isinstance(s, ast.ClassDef): [w_ex(sc, b, cond, aliases, pp, pq, in_fork_child) for b in s.bases]; scan(f"{sc}.{s.name}", s.body, cond, dict(aliases), encl_a if in_cls else aliases, True)
                 else:
-                    [w_ex(sc, d, cond, aliases, pp, pq) for d in (*s.args.defaults, *(x for x in s.args.kw_defaults if x))]; outer = encl_a if (in_cls and encl_a is not None) else aliases; globs, nonlocs, locs = _cached_scope(s, sc_cache); sub_a = dict(outer)
-                    sub_a.update({nm: mod_a.get(nm, nm) for nm in globs}); sub_a.update({nm: encl_a[nm] for nm in nonlocs if encl_a is not None and nm in encl_a}); sub_a.update({nm: "" for nm in locs}); _pop_fn_args(sub_a, s); scan(f"{sc}.{s.name}", s.body, (), sub_a, outer if in_cls else aliases, False)
-            elif isinstance(s, (ast.If, ast.While)): t, pfx = ast.dump(s.test), "if" if isinstance(s, ast.If) else "while"; w_ex(sc, s.test, cond, aliases, pp, pq); _merge_ex(aliases, go(s.body, (*cond, f"{pfx}:{t}"), aliases), go(s.orelse, (*cond, f"{pfx}else:{t}"), aliases))
-            elif isinstance(s, (ast.For, ast.AsyncFor)): it_d = ast.dump(s.iter); w_ex(sc, s.iter, cond, aliases, pp, pq); _merge_ex(aliases, go(s.body, (*cond, f"for:{ast.dump(s.target)}:{it_d}"), _bind(aliases, s.target)), go(s.orelse, (*cond, f"forelse:{it_d}"), aliases))
+                    [w_ex(sc, d, cond, aliases, pp, pq, in_fork_child) for d in (*s.args.defaults, *(x for x in s.args.kw_defaults if x))]; outer = encl_a if (in_cls and encl_a is not None) else aliases; globs, nonlocs, locs = _cached_scope(s, sc_cache); sub_a = dict(outer)
+                    sub_a.update({nm: mod_a.get(nm, nm) for nm in globs}); sub_a.update({nm: encl_a[nm] for nm in nonlocs if encl_a is not None and nm in encl_a}); sub_a.update({nm: "" for nm in locs}); _pop_fn_args(sub_a, s); sub_fs = _single_fork_pids(s) if _has_fork_call(s) and _is_fork_safe() else frozenset(); scan(f"{sc}.{s.name}", s.body, (), sub_a, outer if in_cls else aliases, False, fork_single=sub_fs)
+            elif isinstance(s, (ast.If, ast.While)):
+                t, pfx = ast.dump(s.test), "if" if isinstance(s, ast.If) else "while"; w_ex(sc, s.test, cond, aliases, pp, pq, in_fork_child)
+                b_child, e_child = _fork_branch_flags(s.test, fork_assigned) if isinstance(s, ast.If) else (False, False)
+                _merge_ex(aliases, go(s.body, (*cond, f"{pfx}:{t}"), aliases, fork_assigned, in_fork_child or b_child), go(s.orelse, (*cond, f"{pfx}else:{t}"), aliases, fork_assigned, in_fork_child or e_child))
+            elif isinstance(s, (ast.For, ast.AsyncFor)): it_d = ast.dump(s.iter); w_ex(sc, s.iter, cond, aliases, pp, pq, in_fork_child); _merge_ex(aliases, go(s.body, (*cond, f"for:{ast.dump(s.target)}:{it_d}"), _bind(aliases, s.target)), go(s.orelse, (*cond, f"forelse:{it_d}"), aliases))
             elif isinstance(s, (ast.With, ast.AsyncWith)):
                 wa, wc = aliases, cond
-                for it in s.items: w_ex(sc, it.context_expr, wc, wa, pp, pq); wc = (*wc, f"with:{ast.dump(it.context_expr)}"); wa = _bind(wa, it.optional_vars)
+                for it in s.items: w_ex(sc, it.context_expr, wc, wa, pp, pq, in_fork_child); wc = (*wc, f"with:{ast.dump(it.context_expr)}"); wa = _bind(wa, it.optional_vars)
                 _merge_ex(aliases, go(s.body, wc, wa))
             elif isinstance(s, (ast.Try, ast.TryStar)): _merge_ex(aliases, go(s.body, (*cond, "try"), aliases), go(s.orelse, (*cond, "tryelse"), aliases), go(s.finalbody, (*cond, "finally"), aliases), *(go(h.body, (*cond, f"except:{ast.dump(h.type) if h.type else '*'}"), {**aliases, h.name: ""} if h.name else aliases) for h in s.handlers))
             elif isinstance(s, ast.Match):
-                sd, outs = ast.dump(s.subject), []; w_ex(sc, s.subject, cond, aliases, pp, pq)
-                for mc in s.cases: ca, cc = _case_aliases(aliases, mc.pattern), (*cond, f"case:{sd}:{ast.dump(mc.pattern)}:{ast.dump(mc.guard) if mc.guard else ''}"); (w_ex(sc, mc.guard, cc, ca, pp, pq) if mc.guard is not None else None); outs.append(go(mc.body, cc, ca))
+                sd, outs = ast.dump(s.subject), []; w_ex(sc, s.subject, cond, aliases, pp, pq, in_fork_child)
+                for mc in s.cases: ca, cc = _case_aliases(aliases, mc.pattern), (*cond, f"case:{sd}:{ast.dump(mc.pattern)}:{ast.dump(mc.guard) if mc.guard else ''}"); (w_ex(sc, mc.guard, cc, ca, pp, pq, in_fork_child) if mc.guard is not None else None); outs.append(go(mc.body, cc, ca))
                 _merge_ex(aliases, *outs)
-            else: w_ex(sc, s, cond, aliases, pp, pq); _apply_alias(aliases, s)
+            else:
+                w_ex(sc, s, cond, aliases, pp, pq, in_fork_child)
+                if fork_single and isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name) and s.targets[0].id in fork_single and _is_zero_arg_os_fork(s.value, aliases): fork_assigned = fork_assigned | {s.targets[0].id}
+                elif fork_single and isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name) and s.target.id in fork_single and _is_zero_arg_os_fork(s.value, aliases): fork_assigned = fork_assigned | {s.target.id}
+                _apply_alias(aliases, s)
             if sc == "<module>": _apply_alias(mod_a, s) if isinstance(s, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign)) else _merge_ex(mod_a, aliases)
         return aliases
     scan("<module>", tree.body, (), {}, None, False); return hits
