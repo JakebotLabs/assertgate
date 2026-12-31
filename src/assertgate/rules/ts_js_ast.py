@@ -26,6 +26,7 @@ _SAFE_NODE_CTOR_EXPORTS = {
 _SAFE_NODE_MOCK_PREFIXES = ("stream/", "node:stream/", "events/", "node:events/")
 _MUT_ROOT_NAMES = _SAFE_FRESH_CTORS | {"Object", "Reflect"}
 _TRUSTED_EXPECT_MODS = frozenset({"vitest", "@jest/globals", "@playwright/test", "jest", "chai", "bun:test"})
+_NODE_ASSERT_MODS = frozenset({"assert", "node:assert", "assert/strict", "node:assert/strict"})
 _WIN_EVENT_NAMES = frozenset({"window", "Event"})
 _WIN_EVENT_MUT_CALLS = frozenset({
     "assign", "spyOn", "stub", "replace", "set", "defineProperty", "defineProperties", "setPrototypeOf",
@@ -1221,6 +1222,18 @@ def _window_event_safe(toks: list[Tok], m: dict[int, int], is_ts: bool) -> bool:
                 return False
         i += 1
     return True
+def _is_safe_node_assert_as(toks: list[Tok], i: int, m: dict[int, int]) -> bool:
+    if toks[i].val != "assert" or i < 3 or toks[i - 1].val != "as": return False
+    n = len(toks)
+    if toks[i - 2].val == "*" and toks[i - 3].kind == "id" and toks[i - 3].val == "import" and _is_bare(toks, i - 3):
+        return i + 2 < n and toks[i + 1].kind == "id" and toks[i + 1].val == "from" and toks[i + 2].kind == "str" and unquote_str(toks[i + 2]) in _NODE_ASSERT_MODS
+    if toks[i - 2].kind == "id" and toks[i - 2].val == "strict" and toks[i - 3].val in ("{", ",") and i + 1 < n and toks[i + 1].val in (",", "}"):
+        p = i - 3
+        while p >= 0 and toks[p].val not in ("{", ";", "}"): p -= 1
+        if p >= 1 and toks[p].val == "{" and p in m and m[p] > i and toks[p - 1].kind == "id" and toks[p - 1].val == "import" and _is_bare(toks, p - 1):
+            cb = m[p]
+            return cb + 2 < n and toks[cb + 1].kind == "id" and toks[cb + 1].val == "from" and toks[cb + 2].kind == "str" and unquote_str(toks[cb + 2]) in _NODE_ASSERT_MODS
+    return False
 def _assert_globals_mutated(toks: list[Tok], m: dict[int, int], is_ts: bool = False) -> bool:
     _da = lambda a, b: any(x.kind == "id" and x.val in _ASSERT_IDS and _is_bare(toks[a:b], j) and (a + j + 1 >= b or toks[a + j + 1].val != ":") for j, x in enumerate(toks[a:b]))
     safe_mut: set[int] | None = None
@@ -1238,7 +1251,7 @@ def _assert_globals_mutated(toks: list[Tok], m: dict[int, int], is_ts: bool = Fa
                 if win_event_ok is None: win_event_ok = _window_event_safe(toks, m, is_ts)
                 if win_event_ok: continue
             return True
-        if (t.val in ("eval", "with") and _is_bare(toks, i) and i + 1 < len(toks) and toks[i + 1].val == "(") or (t.val == "Function" and prev == "new") or (t.val == "stubGlobal" and i >= 2 and toks[i - 1].val == "." and toks[i - 2].val in _MOCK_ROOTS) or (t.val == "assign" and i >= 2 and i + 1 < len(toks) and toks[i - 1].val == "." and toks[i - 2].val == "Object" and _is_bare(toks, i - 2) and toks[i + 1].val == "(" and i + 1 in m and any(x.kind == "id" and x.val in ("globalThis", "window", "global") for x in toks[i + 2 : m[i + 1]])) or (t.val in _ASSERT_IDS and ((prev == "as") or (_is_bare(toks, i) and (prev in ("function", "class", "const", "let", "var", "delete", "++", "--") or (i >= 2 and prev == "*" and toks[i - 2].val == "function") or (i + 1 < len(toks) and toks[i + 1].val in (_ASSIGN_OPS | {"++", "--"})) or (prev == "(" and i >= 2 and toks[i - 2].val in ("for", "await") and i + 1 < len(toks) and toks[i + 1].val in ("of", "in")))))) or (t.val in _ASSERT_IDS and i >= 1 and i + 2 < len(toks) and toks[i - 1].val == "." and toks[i + 1].val == "extend") or (t.val == "extend" and i >= 2 and toks[i - 1].val == "." and toks[i - 2].val == "expect") or (t.val in ("const", "let", "var") and _is_bare(toks, i) and any((a == b and toks[a].val in _ASSERT_IDS) or (a < b and _da(a + 1, b)) for a, b, _, _ in _walk_decls(toks, i, len(toks), m, is_ts)[0])): return True
+        if (t.val in ("eval", "with") and _is_bare(toks, i) and i + 1 < len(toks) and toks[i + 1].val == "(") or (t.val == "Function" and prev == "new") or (t.val == "stubGlobal" and i >= 2 and toks[i - 1].val == "." and toks[i - 2].val in _MOCK_ROOTS) or (t.val == "assign" and i >= 2 and i + 1 < len(toks) and toks[i - 1].val == "." and toks[i - 2].val == "Object" and _is_bare(toks, i - 2) and toks[i + 1].val == "(" and i + 1 in m and any(x.kind == "id" and x.val in ("globalThis", "window", "global") for x in toks[i + 2 : m[i + 1]])) or (t.val in _ASSERT_IDS and (((prev == "as") and not _is_safe_node_assert_as(toks, i, m)) or (_is_bare(toks, i) and (prev in ("function", "class", "const", "let", "var", "delete", "++", "--") or (i >= 2 and prev == "*" and toks[i - 2].val == "function") or (i + 1 < len(toks) and toks[i + 1].val in (_ASSIGN_OPS | {"++", "--"})) or (prev == "(" and i >= 2 and toks[i - 2].val in ("for", "await") and i + 1 < len(toks) and toks[i + 1].val in ("of", "in")))))) or (t.val in _ASSERT_IDS and i >= 1 and i + 2 < len(toks) and toks[i - 1].val == "." and toks[i + 1].val == "extend") or (t.val == "extend" and i >= 2 and toks[i - 1].val == "." and toks[i - 2].val == "expect") or (t.val in ("const", "let", "var") and _is_bare(toks, i) and any((a == b and toks[a].val in _ASSERT_IDS) or (a < b and _da(a + 1, b)) for a, b, _, _ in _walk_decls(toks, i, len(toks), m, is_ts)[0])): return True
     return False
 def _file_mutated_names(toks: list[Tok], m: dict[int, int], is_ts: bool = False) -> set[str]:
     bad: set[str] = set(); c_ids: set[int] = set(); n, ci = len(toks), 0

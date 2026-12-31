@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import Counter
 import math, re
 from assertgate.models import Finding, RuleId, Severity
-from assertgate.rules.ts_js_ast import _ASSERT_EQ, _ASSERT_IDS, _CALL_MODS, _DECL_PREV, _EQ_MATCHERS, _H_TYPE, _MOCK_MATCHERS, _SINON_CALLS, _SUITE_MODS, _SUITE_ROOTS, _TEST_MODS, _TEST_ROOTS, _arg_bounds, _assert_globals_mutated, _collect_outer_helpers, _eval_helper_asserts, _extract_cb, _file_mutated_names, _is_allowed, _is_bare, _is_chained_expect, _is_hollow_eq, _is_hollow_expect, _is_mock_expr, _is_truthy, _lit_val, _non_suite_end, _param_bind_idxs, _parse_num, _skip_stmt_body, _skip_tpl, _skip_ts_ret_back, _step, _supertest_roots, _to_pass_cb, _unwrap, _walk_decls
+from assertgate.rules.ts_js_ast import _ASSERT_EQ, _ASSERT_IDS, _CALL_MODS, _DECL_PREV, _EQ_MATCHERS, _H_TYPE, _MOCK_MATCHERS, _NODE_ASSERT_MODS, _SAFE_FRESH_CTORS, _SINON_CALLS, _SUITE_MODS, _SUITE_ROOTS, _TEST_MODS, _TEST_ROOTS, _arg_bounds, _assert_globals_mutated, _collect_outer_helpers, _eval_helper_asserts, _extract_cb, _file_mutated_names, _is_allowed, _is_bare, _is_chained_expect, _is_hollow_eq, _is_hollow_expect, _is_mock_expr, _is_truthy, _lit_val, _non_suite_end, _param_bind_idxs, _parse_num, _skip_stmt_body, _skip_tpl, _skip_ts_ret_back, _step, _supertest_roots, _to_pass_cb, _unwrap, _walk_decls
 from assertgate.rules.ts_js_lexer import Comment, Tok, is_ts_path, match_delims, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str
 _SKIP_TEST_A, _SKIP_SUITE_A, _SKIP_MODS, _OPT_KEYS = frozenset({"xit", "xtest", "fit", "ftest"}), frozenset({"xdescribe", "xsuite", "fdescribe", "fsuite"}), frozenset({"skip", "only", "fixme", "todo"}), frozenset({"skip", "only", "todo"})
 _STRONG_M = frozenset({"toBe", "toEqual", "toStrictEqual", "toMatchObject", "toHaveLength", "toHaveProperty", "toHaveText", "toHaveValue", "toBeNull", "toBeUndefined", "toBeNaN", "toBeEmpty", "toMatchSnapshot", "toMatchInlineSnapshot"})
@@ -1501,6 +1501,7 @@ def _tobedefined_keys_eq_credit(
 _REGEX_PROBES = ("", " ", "a", "b", "0", "x", "1", "Z", "\n")
 _JS_RX_FLAGS = frozenset("gimsuyd")
 _THROW_MATCHERS = frozenset({"toThrow", "toThrowError"})
+_CHAI_ASSERT_MODS = frozenset({"vitest", "chai"})
 def _parse_js_regex_nontrivial(tok: Tok) -> bool:
     if tok.kind != "regex" or not tok.val.startswith("/") or (end := tok.val.rfind("/")) <= 1: return False
     pat, raw_flags = tok.val[1:end], tok.val[end + 1 :]
@@ -1518,6 +1519,20 @@ def _parse_js_regex_nontrivial(tok: Tok) -> bool:
     return all(rx.search(s) is None for s in _REGEX_PROBES)
 def _is_nontrivial_throw_arg(tok: Tok) -> bool:
     return ((s := _plain_str_lit(tok)) is not None and len(s.strip()) >= 2) or _parse_js_regex_nontrivial(tok)
+def _is_nontrivial_obj_props(inner: list[Tok]) -> bool:
+    if len(inner) < 2 or inner[0].val != "{" or inner[-1].val != "}" or match_delims(inner).get(0) != len(inner) - 1: return False
+    body = inner[1:-1]
+    if not body: return False
+    parts = _split_top(body, frozenset({","})); seen: set[str] = set(); has_good = False
+    for idx, (a, b) in enumerate(parts):
+        seg = body[a:b]
+        if not seg and idx == len(parts) - 1: continue
+        if not seg or seg[0].val == "...": return False
+        key = seg[0].val if seg[0].kind == "id" else (_plain_str_lit(seg[0]) if seg[0].kind == "str" else None)
+        if key is None or key == "__proto__" or key in seen or len(seg) < 3 or seg[1].val != ":": return False
+        seen.add(key); val = _unwrap(seg[2:])
+        if len(val) == 1 and _is_nontrivial_throw_arg(val[0]): has_good = True
+    return has_good
 def _is_nontrivial_throw_matcher(expr: list[Tok]) -> bool:
     u = _unwrap(expr)
     if not u or u[0].val == "...": return False
@@ -1527,27 +1542,63 @@ def _is_nontrivial_throw_matcher(expr: list[Tok]) -> bool:
         meth, inner = u[2].val, _unwrap(u[4:-1])
         if meth == "stringContaining": return len(inner) == 1 and (s := _plain_str_lit(inner[0])) is not None and len(s.strip()) >= 2
         if meth == "stringMatching": return len(inner) == 1 and _is_nontrivial_throw_arg(inner[0])
-        if meth == "objectContaining" and len(inner) >= 2 and inner[0].val == "{" and inner[-1].val == "}" and match_delims(inner).get(0) == len(inner) - 1:
-            body = inner[1:-1]
-            if not body: return False
-            parts = _split_top(body, frozenset({","})); seen: set[str] = set(); has_good = False
-            for idx, (a, b) in enumerate(parts):
-                seg = body[a:b]
-                if not seg and idx == len(parts) - 1: continue
-                if not seg or seg[0].val == "...": return False
-                key = seg[0].val if seg[0].kind == "id" else (_plain_str_lit(seg[0]) if seg[0].kind == "str" else None)
-                if key is None or key == "__proto__" or key in seen or len(seg) < 3 or seg[1].val != ":": return False
-                seen.add(key); val = _unwrap(seg[2:])
-                if len(val) == 1 and _is_nontrivial_throw_arg(val[0]): has_good = True
-            return has_good
+        if meth == "objectContaining": return _is_nontrivial_obj_props(inner)
     return False
-def _throw_actual_ok(toks: list[Tok], a_start: int, a_end: int, m: dict[int, int], is_ts: bool, is_rej: bool) -> bool:
+def _assert_import_kind(toks: list[Tok], m: dict[int, int], is_ts: bool) -> tuple[str, bool]:
+    sources: set[str] = set(); n, i = len(toks), 0
+    while i < n:
+        t = toks[i]
+        if t.kind == "id" and t.val == "import" and _is_bare(toks, i) and i + 1 < n and toks[i + 1].val not in ("(", "."):
+            is_type_imp = is_ts and toks[i + 1].kind == "id" and toks[i + 1].val == "type" and i + 2 < n and toks[i + 2].val not in ("from", ",")
+            j = i + 1 + is_type_imp; bound: list[tuple[str, bool]] = []; mod_tok: Tok | None = None
+            while j < n and toks[j].val != ";" and not (j > i + 1 and toks[j].line > toks[j - 1].line and toks[j - 1].val not in (",", "{", "from", "as")):
+                if toks[j].val == "from":
+                    mod_tok = toks[j + 1] if j + 1 < n and toks[j + 1].kind == "str" else None; j += 1 + (mod_tok is not None); break
+                if toks[j].val == "{" and j in m and m[j] < n:
+                    for ea, eb in _arg_bounds(toks, j, m[j], m, is_ts):
+                        sp = [x for x in toks[ea:eb] if not (x.kind == "id" and x.val == "type")]
+                        if len(sp) >= 3 and sp[1].val == "as" and sp[2].kind == "id":
+                            if sp[2].val == "assert": bound.append((sp[0].val, False))
+                        elif sp and sp[0].kind == "id" and sp[0].val == "assert":
+                            bound.append(("assert", False))
+                    j = m[j] + 1; continue
+                if toks[j].val == "*" and j + 2 < n and toks[j + 1].val == "as" and toks[j + 2].kind == "id":
+                    if toks[j + 2].val == "assert": bound.append(("*", True))
+                    j += 3; continue
+                if toks[j].kind == "id" and toks[j].val not in ("as", "type") and toks[j].val == "assert":
+                    bound.append(("default", True))
+                j += 1
+            if not is_type_imp and bound:
+                mod = unquote_str(mod_tok) if mod_tok is not None else None
+                for orig, is_def_or_ns in bound:
+                    if not is_def_or_ns and mod in _CHAI_ASSERT_MODS and orig == "assert": sources.add("chai")
+                    elif mod in _NODE_ASSERT_MODS and (is_def_or_ns or orig in ("assert", "strict", "default")): sources.add("node")
+                    else: return "", False
+            i = max(i + 1, j); continue
+        i += 1
+    if len(sources) > 1: return "", False
+    return (next(iter(sources)) if sources else ""), True
+def _is_nontrivial_assert_throw_matcher(margs: list[list[Tok]], assert_kind: str) -> bool:
+    if len(margs) < 2 or len(margs) > 4 or any(a and a[0].val == "..." for a in margs): return False
+    u1 = _unwrap(margs[1])
+    if assert_kind == "chai":
+        if len(u1) == 1 and _is_nontrivial_throw_arg(u1[0]): return True
+        if len(margs) >= 3 and len(u1) == 1 and u1[0].kind == "id" and u1[0].val in _SAFE_FRESH_CTORS:
+            u2 = _unwrap(margs[2])
+            return len(u2) == 1 and _is_nontrivial_throw_arg(u2[0])
+        return False
+    if len(margs) not in (2, 3): return False
+    if assert_kind == "node":
+        return _parse_js_regex_nontrivial(u1[0]) if len(u1) == 1 else _is_nontrivial_obj_props(u1)
+    return len(u1) == 1 and _parse_js_regex_nontrivial(u1[0])
+def _throw_actual_ok(toks: list[Tok], a_start: int, a_end: int, m: dict[int, int], is_ts: bool, is_rej: bool, *, allow_rej_cb: bool = False) -> bool:
     while a_start < a_end and toks[a_start].val == "(" and m.get(a_start) == a_end - 1: a_start += 1; a_end -= 1
-    if a_start >= a_end: return False
+    if a_start >= a_end or toks[a_start].val == "...": return False
     if any(toks[idx].kind == "id" and toks[idx].val == "throw" and _is_bare(toks, idx) for idx in range(a_start, a_end)): return False
     if is_rej:
-        if a_start + 2 < a_end and toks[a_start].kind == "id" and toks[a_start].val == "Promise" and _is_bare(toks, a_start) and toks[a_start + 1].val == "." and toks[a_start + 2].val in ("reject", "resolve"): return False
-        if (cb := _extract_cb(toks, a_start, a_end, m, is_ts, True)) is not None and cb[2] == a_end: return False
+        if any(idx + 2 < a_end and toks[idx].kind == "id" and toks[idx].val == "Promise" and _is_bare(toks, idx) and toks[idx + 1].val == "." and toks[idx + 2].val in ("reject", "resolve") for idx in range(a_start, a_end)): return False
+        if (cb := _extract_cb(toks, a_start, a_end, m, is_ts, True)) is not None and cb[2] == a_end:
+            return allow_rej_cb and cb[0] < cb[1] and any(toks[idx].val == "(" for idx in range(cb[0], cb[1]))
         if a_end - a_start == 1: return toks[a_start].kind == "id" and toks[a_start].val not in ("undefined", "null", "true", "false")
         return any(toks[idx].val == "(" for idx in range(a_start, a_end))
     if (cb := _extract_cb(toks, a_start, a_end, m, is_ts, True)) is None or cb[2] != a_end or cb[4]: return False
@@ -1556,8 +1607,12 @@ def _verified_throws_credits(
     toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool,
     bad: frozenset[str], cb_params: tuple[str, ...],
 ) -> tuple[int, int]:
-    if _assert_globals_mutated(toks, m, is_ts) or "expect" in bad or "expect" in cb_params: return 0, 0
-    if "expect" in _collect_mutated_ids(toks, bs, be, m, is_ts): return 0, 0
+    if _assert_globals_mutated(toks, m, is_ts): return 0, 0
+    body_mut = _collect_mutated_ids(toks, bs, be, m, is_ts)
+    exp_ok = "expect" not in (bad | body_mut) and "expect" not in cb_params
+    assert_kind, imp_ok = _assert_import_kind(toks, m, is_ts)
+    assert_ok = imp_ok and "assert" not in (bad | body_mut) and "assert" not in cb_params
+    if not exp_ok and not assert_ok: return 0, 0
     dead = _dead_spans(toks, bs, be, m, is_ts); vt = vm = 0
     def _stmt_ok_end(idx: int, end_i: int) -> bool:
         return idx >= end_i or toks[idx].val == ";" or (toks[idx].line > toks[idx - 1].line and toks[idx].val != "," and not _is_rhs_next_cont(toks, idx, end_i, is_ts))
@@ -1600,8 +1655,11 @@ def _verified_throws_credits(
                 if toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val in ("break", "continue", "throw"):
                     saw_exit = True; i = max(i + 1, _stmt_rhs_end(toks, j + 1, e, m, is_ts)); continue
                 if toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "return": ret = True; j += 1
+                elif assert_ok and toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val in ("const", "let", "var") and j + 1 < e and toks[j + 1].kind == "id":
+                    q = _skip_type(toks, j + 2, e, m, is_ts, ("=", ";", ","))
+                    if q < e and toks[q].val == "=": j = q + 1
                 if j < e and toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "await": awaited = True; j += 1
-                if j < e and toks[j].kind == "id" and toks[j].val == "expect" and _is_bare(toks, j):
+                if exp_ok and j < e and toks[j].kind == "id" and toks[j].val == "expect" and _is_bare(toks, j):
                     lp = skip_generic(toks, j + 1) if is_ts and j + 1 < e and toks[j + 1].val == "<" else j + 1
                     if lp < e and toks[lp].val == "(" and (cp := m.get(lp)) is not None and cp < e:
                         k, is_rej = cp + 1, False
@@ -1612,6 +1670,14 @@ def _verified_throws_credits(
                                 vt += 1; vm += int(len(margs) == 1 and _is_nontrivial_throw_matcher(margs[0]))
                             if ret: saw_exit = True
                             i = mp + 1 + (mp + 1 < e and toks[mp + 1].val == ";"); continue
+                if assert_ok and j + 3 < e and toks[j].kind == "id" and toks[j].val == "assert" and _is_bare(toks, j) and toks[j + 1].val == "." and toks[j + 2].kind == "id" and toks[j + 2].val in _ASSERT_THROWS and toks[j + 3].val == "(" and (mp := m.get(j + 3)) is not None and mp < e and _stmt_ok_end(mp + 1, e):
+                    is_rej = toks[j + 2].val == "rejects"
+                    bounds = _arg_bounds(toks, j + 3, mp, m, is_ts)
+                    if bounds and (not is_rej or awaited or ret) and _throw_actual_ok(toks, bounds[0][0], bounds[0][1], m, is_ts, is_rej, allow_rej_cb=True):
+                        margs = split_args(toks, j + 3, mp, m, is_ts=is_ts)
+                        vt += 1; vm += int(_is_nontrivial_assert_throw_matcher(margs, assert_kind))
+                    if ret: saw_exit = True
+                    i = mp + 1 + (mp + 1 < e and toks[mp + 1].val == ";"); continue
                 if ret: saw_exit = True
             re_ = _stmt_rhs_end(toks, i, e, m, is_ts)
             if _stmt_has_exit(toks, i, re_, m, is_ts): saw_exit = True
