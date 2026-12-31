@@ -1683,6 +1683,138 @@ def _verified_throws_credits(
             if _stmt_has_exit(toks, i, re_, m, is_ts): saw_exit = True
             i = max(i + 1, re_ + (re_ < e and toks[re_].val == ";"))
     _walk(bs, be); return vt, vm
+def _is_trivial_expect_any(u: list[Tok]) -> bool:
+    if len(u) < 5 or u[0].kind != "id" or u[0].val != "expect" or u[1].val != "." or u[2].kind != "id" or u[3].val != "(" or u[-1].val != ")": return False
+    if match_delims(u).get(3) != len(u) - 1: return False
+    if u[2].val == "anything": return len(u) == 5
+    if u[2].val == "any":
+        inner = _unwrap(u[4:-1])
+        return len(inner) == 1 and inner[0].kind == "id" and inner[0].val in ("Object", "Function")
+    return False
+def _is_literal_actual(expr: list[Tok], lit_ids: frozenset[str] | set[str], *, reject_promise: bool = False) -> bool:
+    u = _unwrap(expr)
+    if not u or u[0].val == "...": return True
+    if any(tok.kind == "id" and tok.val == "throw" and _is_bare(u, idx) for idx, tok in enumerate(u)): return True
+    if reject_promise and any(idx + 2 < len(u) and u[idx].kind == "id" and u[idx].val == "Promise" and _is_bare(u, idx) and u[idx + 1].val == "." and u[idx + 2].val in ("resolve", "reject") for idx in range(len(u))): return True
+    if _lit_val(u) is not None or _wrap_eq(u, "{", "}") or _wrap_eq(u, "[", "]"): return True
+    if len(u) == 1 and u[0].kind == "id" and (u[0].val in lit_ids or u[0].val in ("undefined", "null", "true", "false", "NaN", "Infinity", "globalThis", "Object", "Array")): return True
+    if len(u) >= 4 and u[0].kind == "id" and u[0].val == "new" and u[1].kind == "id" and u[1].val == "Object" and u[2].val == "(": return True
+    if len(u) >= 5 and u[0].kind == "id" and u[0].val == "Object" and u[1].val == "." and u[2].kind == "id" and u[2].val == "create" and u[3].val == "(": return True
+    return False
+def _is_self_prop_val(actual_chain: tuple[str, ...] | None, key: str, val: list[Tok]) -> bool:
+    if actual_chain is None: return False
+    v = _unwrap(val); klen = len(actual_chain) * 2 - 1
+    if len(v) < klen + 2 or _pure_id_chain(v[:klen]) != actual_chain: return False
+    rest = v[klen:]
+    return (len(rest) == 2 and rest[0].val == "." and rest[1].kind == "id" and rest[1].val == key) or (len(rest) == 3 and rest[0].val == "[" and rest[2].val == "]" and _plain_str_lit(rest[1]) == key)
+def _is_nontrivial_mo_val(val: list[Tok], depth: int) -> bool:
+    u = _unwrap(val)
+    if not u or u[0].val == "..." or _is_trivial_expect_any(u): return False
+    if len(u) == 1:
+        if u[0].kind == "id" and u[0].val in ("undefined", "NaN"): return False
+        if u[0].kind == "str":
+            s = unquote_str(u[0])
+            return s is not None and bool(s.strip())
+    if _wrap_eq(u, "{", "}"): return _mo_valid_key_count(u, None, depth + 1) >= 1
+    if _wrap_eq(u, "[", "]"): return bool(u[1:-1])
+    return True
+def _mo_valid_key_count(expr: list[Tok], actual_chain: tuple[str, ...] | None = None, depth: int = 0) -> int:
+    u = _unwrap(expr)
+    if depth >= 4 or not _wrap_eq(u, "{", "}") or not u[1:-1]: return 0
+    body = u[1:-1]; parts = _split_top(body, frozenset({","})); seen: set[str] = set(); good = 0
+    for idx, (a, b) in enumerate(parts):
+        seg = body[a:b]
+        if not seg and idx == len(parts) - 1: continue
+        if not seg or seg[0].val in ("...", "["): return 0
+        key = seg[0].val if seg[0].kind == "id" else (_plain_str_lit(seg[0]) if seg[0].kind == "str" else None)
+        if key is None or key == "__proto__" or key in seen: return 0
+        seen.add(key)
+        if len(seg) == 1:
+            if seg[0].kind == "id" and key not in ("undefined", "NaN", "Infinity", "null", "true", "false", "arguments"): good += 1
+        elif len(seg) >= 3 and seg[1].val == ":":
+            if not _is_self_prop_val(actual_chain, key, seg[2:]) and _is_nontrivial_mo_val(seg[2:], depth): good += 1
+        else: return 0
+    return good
+def _verified_match_object_credits(
+    toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool,
+    bad: frozenset[str], cb_params: tuple[str, ...],
+) -> int:
+    if _assert_globals_mutated(toks, m, is_ts): return 0
+    body_mut = _collect_mutated_ids(toks, bs, be, m, is_ts)
+    if "expect" in (bad | body_mut) or "expect" in cb_params: return 0
+    dead = _dead_spans(toks, bs, be, m, is_ts); lit_ids: set[str] = set(); extra = 0
+    def _stmt_ok_end(idx: int, end_i: int) -> bool:
+        return idx >= end_i or toks[idx].val == ";" or (toks[idx].line > toks[idx - 1].line and toks[idx].val != "," and not _is_rhs_next_cont(toks, idx, end_i, is_ts))
+    def _walk(s: int, e: int) -> None:
+        nonlocal extra; saw_exit = False; i = s
+        while i < e and not saw_exit:
+            if hit := next((de for ds, de in dead if ds <= i < de), None): i = hit; continue
+            t = toks[i]
+            if t.val == ";": i += 1; continue
+            bare = t.kind == "id" and _is_bare(toks, i)
+            if bare and t.val == "try" and i + 1 < e and toks[i + 1].val == "{" and (tb_end := m.get(i + 1)) is not None and tb_end < e:
+                after = tb_end + 1
+                if after < e and toks[after].kind == "id" and _is_bare(toks, after) and toks[after].val == "catch":
+                    end_i = _skip_stmt_body(toks, i, e, m, is_ts); j = after + 1
+                    if j < e and toks[j].val == "(" and j in m: j = m[j] + 1
+                    if j < e and toks[j].val == "{" and j in m: j = m[j] + 1
+                    if j + 1 < e and toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "finally" and toks[j + 1].val == "{" and (fb_end := m.get(j + 1)) is not None and fb_end < e:
+                        _walk(j + 2, fb_end); end_i = fb_end + 1
+                    if _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
+                    i = max(i + 1, end_i); continue
+                if after + 1 < e and toks[after].kind == "id" and _is_bare(toks, after) and toks[after].val == "finally" and toks[after + 1].val == "{" and (fb_end := m.get(after + 1)) is not None and fb_end < e:
+                    _walk(i + 2, tb_end); _walk(after + 2, fb_end)
+                    if _stmt_has_exit(toks, i, fb_end + 1, m, is_ts): saw_exit = True
+                    i = fb_end + 1; continue
+                end_i = _skip_stmt_body(toks, i, e, m, is_ts)
+                if _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
+                i = max(i + 1, end_i); continue
+            if bare and t.val in ("if", "for", "while", "switch", "with", "do", "function", "class"):
+                end_i = _skip_stmt_body(toks, i, e, m, is_ts)
+                if t.val not in ("function", "class") and _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
+                i = max(i + 1, end_i); continue
+            if t.val == "{" and (b_end := m.get(i)) is not None and b_end < e:
+                _walk(i + 1, b_end)
+                if _stmt_has_exit(toks, i + 1, b_end, m, is_ts): saw_exit = True
+                i = b_end + 1; continue
+            if bare and t.val in ("const", "let", "var"):
+                dpos = i + 1
+                while dpos < e:
+                    if toks[dpos].kind != "id":
+                        dpos = _stmt_rhs_end(toks, dpos, e, m, is_ts)
+                    else:
+                        nm = toks[dpos].val; q = _skip_type(toks, dpos + 1, e, m, is_ts, ("=", ";", ","))
+                        re_ = _stmt_rhs_end(toks, q + 1, e, m, is_ts) if q < e and toks[q].val == "=" else q
+                        if q < e and toks[q].val == "=" and _is_literal_actual(toks[q + 1 : re_], lit_ids): lit_ids.add(nm)
+                        if _stmt_has_exit(toks, q + 1, re_, m, is_ts): saw_exit = True
+                        dpos = re_
+                    if dpos < e and toks[dpos].val == ",": dpos += 1; continue
+                    break
+                i = max(i + 1, dpos + (dpos < e and toks[dpos].val == ";")); continue
+            stmt_start = i == s or toks[i - 1].val in (";", "}") or (toks[i].line > toks[i - 1].line and not _is_rhs_prev_cont(toks, i - 1, is_ts))
+            if stmt_start:
+                j, ret, awaited = i, False, False
+                if toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val in ("break", "continue", "throw"):
+                    saw_exit = True; i = max(i + 1, _stmt_rhs_end(toks, j + 1, e, m, is_ts)); continue
+                if toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "return": ret = True; j += 1
+                if j < e and toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "await": awaited = True; j += 1
+                if j < e and toks[j].kind == "id" and toks[j].val == "expect" and _is_bare(toks, j):
+                    lp = skip_generic(toks, j + 1) if is_ts and j + 1 < e and toks[j + 1].val == "<" else j + 1
+                    if lp < e and toks[lp].val == "(" and (cp := m.get(lp)) is not None and cp < e:
+                        k, is_res = cp + 1, False
+                        if k + 1 < e and toks[k].val == "." and toks[k + 1].kind == "id" and toks[k + 1].val == "resolves": is_res = True; k += 2
+                        if k + 3 < e and toks[k].val == "." and toks[k + 1].kind == "id" and toks[k + 1].val == "toMatchObject" and toks[k + 2].val == "(" and (mp := m.get(k + 2)) is not None and mp < e and _stmt_ok_end(mp + 1, e):
+                            actual = toks[lp + 1 : cp]
+                            if (not is_res or awaited or ret) and not _is_literal_actual(actual, lit_ids, reject_promise=is_res):
+                                margs = split_args(toks, k + 2, mp, m, is_ts=is_ts)
+                                if len(margs) == 1 and (kcnt := _mo_valid_key_count(margs[0], _pure_id_chain(actual))) >= 2: extra += kcnt - 1
+                            if ret: saw_exit = True
+                            i = mp + 1 + (mp + 1 < e and toks[mp + 1].val == ";"); continue
+                if ret: saw_exit = True
+            re_ = _stmt_rhs_end(toks, i, e, m, is_ts)
+            if _stmt_has_exit(toks, i, re_, m, is_ts): saw_exit = True
+            i = max(i + 1, re_ + (re_ < e and toks[re_].val == ";"))
+    _walk(bs, be); return extra
 def _scan_ts_tampering_moves(
     path: str, old_src: str, new_src: str, *,
     _old_parsed: tuple[list[Tok], list[Comment], dict[int, int]] | None = None,
@@ -1757,7 +1889,13 @@ def _scan_ts_tampering_moves(
                     if gained_vt and na + gained_vt + gained_match >= oa:
                         out.append(Finding(RuleId.ASSERTION_DELETED, Severity.WARNING, path, nhln, f"assertions replaced with throws check: {oa} -> {na} (throws: {ora} -> {nra})", nq))
                     else:
-                        out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"assertions reduced: {oa} -> {na}", nq))
+                        old_mo = _verified_match_object_credits(otoks, obs, obe, om, is_ts, sf_cache[0][0][1], old_th[oq][2][1])
+                        new_mo = _verified_match_object_credits(ntoks, nbs, nbe, nm, is_ts, sf_cache[0][1][1], new_th[nq][2][1])
+                        gained_mo = max(0, new_mo - old_mo)
+                        if gained_mo > 0 and na + tc_credit + gained_vt + gained_match + gained_mo >= oa:
+                            out.append(Finding(RuleId.ASSERTION_DELETED, cond_sk_sev, path, nhln, f"assertions consolidated into toMatchObject: {oa} -> {na} (+{gained_mo} matched keys)", nq))
+                        else:
+                            out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"assertions reduced: {oa} -> {na}", nq))
         if nra < ora: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"throws/rejects checks dropped: {ora} -> {nra}", nq))
         if nsk > osk or nusk > ousk:
             if nusk > ousk:
