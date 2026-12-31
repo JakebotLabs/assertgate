@@ -25,6 +25,11 @@ _OS_CAP_PATCH_LEAVES = frozenset({"setattr", "delattr", "patch", "object", "dict
 _OS_CAP_EXC_NAMES = frozenset({"OSError", "PermissionError"})
 _OS_CAP_NAME_TARGETS = _OS_CAP_METHODS | _OS_CAP_EXC_NAMES
 _OS_CAP_TARGET_NAMES = _OS_CAP_NAME_TARGETS | frozenset(f.rsplit(".", 1)[-1] for f in _OS_CAP_FUNCS)
+_NI_CAP_EXCS = frozenset({"NotImplementedError", "builtins.NotImplementedError"})
+_NI_CAP_GUARD_RE = re.compile(r"^(?:(?:ensure|require|check)_.+|.+_(?:allowed|supported|available))$")
+_NI_CAP_WATCH_NAMES = frozenset({"NotImplementedError", "str", "builtins"})
+_NI_CAP_TARGET_NAMES = _OS_CAP_TARGET_NAMES | _NI_CAP_WATCH_NAMES
+_NI_CAP_NAME_TARGETS = _OS_CAP_NAME_TARGETS | _NI_CAP_WATCH_NAMES
 _EXIT_ZERO_CALLS = frozenset({"sys.exit", "os._exit", "exit", "quit", "builtins.exit", "builtins.quit"})
 _STRONG_UNITTEST = frozenset({"assertEqual", "assertEquals", "assertIs", "assertIsNone", "assertDictEqual", "assertListEqual", "assertTupleEqual", "assertSetEqual", "assertSequenceEqual", "assertMultiLineEqual", "assertCountEqual", "assertItemsEqual"})
 _UNITTEST_EQ_KW = {"assertDictEqual": ("d1", "d2"), "assertListEqual": ("list1", "list2"), "assertTupleEqual": ("tuple1", "tuple2")}
@@ -208,20 +213,76 @@ def _os_cap_mut_names(stmts: list[ast.stmt]) -> frozenset[str]:
     out: set[str] = set()
     for st in stmts:
         for n in ast.walk(st):
-            if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.attr in _OS_CAP_TARGET_NAMES:
+            if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)) and (n.attr in _NI_CAP_TARGET_NAMES or _NI_CAP_GUARD_RE.match(n.attr)):
                 out.add(n.attr)
-            elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.id in _OS_CAP_NAME_TARGETS:
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and (n.id in _NI_CAP_NAME_TARGETS or _NI_CAP_GUARD_RE.match(n.id)):
                 out.add(n.id)
-            elif isinstance(n, _FN_CLS) and n.name in _OS_CAP_TARGET_NAMES:
+            elif isinstance(n, _FN_CLS) and (n.name in _NI_CAP_TARGET_NAMES or _NI_CAP_GUARD_RE.match(n.name)):
                 out.add(n.name)
             elif isinstance(n, ast.Call) and (ch := _chain(n.func)) is not None and ch.rsplit(".", 1)[-1] in _OS_CAP_PATCH_LEAVES:
                 for a in (*n.args, *(k.value for k in n.keywords)):
                     for sub in ast.walk(a):
                         if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
                             leaf = sub.value.rsplit(".", 1)[-1]
-                            if leaf in _OS_CAP_TARGET_NAMES:
+                            if leaf in _NI_CAP_TARGET_NAMES or _NI_CAP_GUARD_RE.match(leaf):
                                 out.add(leaf)
     return frozenset(out)
+def _rebinds_names(stmts: list[ast.stmt], names: frozenset[str]) -> bool:
+    for st in stmts:
+        for n in ast.walk(st):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.id in names:
+                return True
+            if isinstance(n, _FN_CLS) and n.name in names:
+                return True
+            if isinstance(n, _IMP_PAIR) and any(a.name == "*" or (a.asname or a.name.split(".", 1)[0]) in names for a in n.names):
+                return True
+            if isinstance(n, _GLOB_NONLOC) and any(nm in names for nm in n.names):
+                return True
+            if isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name in names:
+                return True
+            if isinstance(n, ast.MatchMapping) and n.rest in names:
+                return True
+            if isinstance(n, ast.arg) and n.arg in names:
+                return True
+    return False
+def _has_exc_str_reason(call: ast.Call, exc_name: str, aliases: dict[str, str], mut_names: frozenset[str]) -> bool:
+    if not exc_name or "str" in mut_names or "builtins" in mut_names:
+        return False
+    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+        return False
+    if len(call.args) > 1:
+        return False
+    kw = {k.arg: k.value for k in call.keywords if k.arg}
+    if call.args and "reason" in kw:
+        return False
+    if "allow_module_level" in kw and not _bool_val(kw["allow_module_level"], False):
+        return False
+    reason = call.args[0] if call.args else kw.get("reason")
+    if not isinstance(reason, ast.Call) or reason.keywords or len(reason.args) != 1:
+        return False
+    arg0 = reason.args[0]
+    if not isinstance(arg0, ast.Name) or arg0.id != exc_name:
+        return False
+    return aliases.get("str", "str") in ("str", "builtins.str") and _resolve(reason.func, aliases) in ("str", "builtins.str")
+def _is_ni_cap_handler(body: list[ast.stmt], exc_type: ast.expr | None, aliases: dict[str, str], mut_names: frozenset[str]) -> bool:
+    if len(body) != 1 or exc_type is None or not isinstance(body[0], ast.Expr) or not isinstance(call := body[0].value, ast.Call):
+        return False
+    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+        return False
+    if any(isinstance(n, _OPT_DEP_ARG_BAD) for a in (*call.args, *(k.value for k in call.keywords)) for n in ast.walk(a)):
+        return False
+    items = exc_type.elts if isinstance(exc_type, ast.Tuple) else [exc_type]
+    if not items:
+        return False
+    for it in items:
+        if _chain(it) is None or (res := _resolve(it, aliases)) not in _NI_CAP_EXCS or res.rsplit(".", 1)[-1] in mut_names:
+            return False
+        if res == "builtins.NotImplementedError" and "builtins" in mut_names:
+            return False
+    if (ch := _chain(call.func)) is None:
+        return False
+    leaf = ch.rsplit(".", 1)[-1]
+    return bool(_NI_CAP_GUARD_RE.match(leaf)) and leaf not in mut_names
 def _is_os_cap_handler(body: list[ast.stmt], exc_type: ast.expr | None, aliases: dict[str, str], mut_names: frozenset[str]) -> bool:
     if len(body) != 1 or exc_type is None or not isinstance(body[0], ast.Expr) or not isinstance(call := body[0].value, ast.Call):
         return False
@@ -1443,8 +1504,15 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
             if any(isinstance(nd, ast.Call) and not (((ch_res := _resolve_or_self(nd.func, cur_a))[1] in _SKIP_CALLS and ch_res[1] not in raised_skips) or ch_res[0] == "self.skipTest") for nd in ast.walk(st)): return True
             _apply_alias(cur_a, st)
         return False
-    def walk(stmts: list[ast.stmt], base: dict[str, str], local_env: dict[str, ast.expr], outer_fns: dict, scope_gn: set[str], top_level: bool, cond_skip: bool = False, cur_tainted: set[str] | None = None, cur_std_blk_fn=_fn_std_blk, raised_skips: frozenset[str] = frozenset(), opt_rb_fn=None) -> bool:
+    def walk(stmts: list[ast.stmt], base: dict[str, str], local_env: dict[str, ast.expr], outer_fns: dict, scope_gn: set[str], top_level: bool, cond_skip: bool = False, cur_tainted: set[str] | None = None, cur_std_blk_fn=_fn_std_blk, raised_skips: frozenset[str] = frozenset(), opt_rb_fn=None, cond_exc_name: str | None = None) -> bool:
         nonlocal asserts, raises, skips, uncond_skips, taut, eff_checks, eff_raises, eff_strong; aliases = dict(base); cur_env = dict(local_env); fns = dict(outer_fns); taint = set(param_names) if cur_tainted is None else cur_tainted; used_taint = False; cur_opt_rb_fn = opt_rb_fn or _fn_opt_rb
+        def _skip_reason_ok(sk_call: ast.Call) -> bool:
+            if _has_reason_arg(sk_call):
+                return True
+            if cond_exc_name is None or os_cap_mut_fn is None:
+                return False
+            cal_a = {**aliases, **{k: "" for k in cur_opt_rb_fn()}}
+            return _has_exc_str_reason(sk_call, cond_exc_name, cal_a, os_cap_mut_fn())
         for s in stmts:
             if isinstance(s, _FN):
                 hdr = (*s.decorator_list, *s.args.defaults, *(d for d in s.args.kw_defaults if d))
@@ -1509,12 +1577,12 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                 taint.clear(); taint.update(wt); used_taint |= ctx_hits | bh; bb = _bb(s); [fns.pop(k, None) for k in bb]; (fn_rebound.update(bb) if top_level else None)
             elif isinstance(s, ast.Raise) and s.exc is not None:
                 used_taint |= invoke(s, fns, cur_opt_rb_fn) | _loads_tainted(s.exc, taint); exc_fn = s.exc.func if isinstance(s.exc, ast.Call) else s.exc
-                rh = int(_resolve(exc_fn, aliases) == "unittest.SkipTest" and "unittest.SkipTest" not in raised_skips); skips += rh; uncond_skips += 0 if (rh and cond_skip and isinstance(s.exc, ast.Call) and _has_reason_arg(s.exc)) else rh
+                rh = int(_resolve(exc_fn, aliases) == "unittest.SkipTest" and "unittest.SkipTest" not in raised_skips); skips += rh; uncond_skips += 0 if (rh and cond_skip and isinstance(s.exc, ast.Call) and _skip_reason_ok(s.exc)) else rh
                 if top_level: _blank_local(_namedexpr_binds(s), aliases, fns)
             elif isinstance(s, ast.Expr) and isinstance(s.value, ast.Call):
                 call = s.value; used_taint |= invoke(s, fns, cur_opt_rb_fn) | _loads_tainted(call, taint); ch, res = _resolve_or_self(call.func, aliases)
                 if (res in _SKIP_CALLS and res not in raised_skips) or ch == "self.skipTest":
-                    skips += 1; uncond_skips += 0 if (cond_skip and res != "pytest.xfail" and _has_reason_arg(call)) else 1
+                    skips += 1; uncond_skips += 0 if (cond_skip and res != "pytest.xfail" and _skip_reason_ok(call)) else 1
                 elif (cr := _is_callable_raises(call, aliases)) is not None:
                     if cr: rm = rmult(call, taint); raises += 1; eff_raises += rm; eff_checks += rm
                 elif ch and ch.startswith("self.assert") and res:
@@ -1569,7 +1637,7 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                 both_skip = (not cond_skip and is_rt and bool(s.orelse) and _must_skip(s.body, aliases, raised_skips) and _must_skip(s.orelse, aliases, raised_skips))
                 body_cond = cond_skip or (is_rt and not both_skip)
                 else_cond = cond_skip or (is_rt and bool(s.orelse) and not both_skip and _has_branch_work(s.body, aliases, raised_skips))
-                used_taint |= walk(s.body, aliases, cur_env, dict(fns), scope_gn, False, body_cond, bt, cur_std_blk_fn, raised_skips, cur_opt_rb_fn) | walk(s.orelse, aliases, cur_env, dict(fns), scope_gn, False, else_cond, et, cur_std_blk_fn, raised_skips, cur_opt_rb_fn)
+                used_taint |= walk(s.body, aliases, cur_env, dict(fns), scope_gn, False, body_cond, bt, cur_std_blk_fn, raised_skips, cur_opt_rb_fn, cond_exc_name) | walk(s.orelse, aliases, cur_env, dict(fns), scope_gn, False, else_cond, et, cur_std_blk_fn, raised_skips, cur_opt_rb_fn, cond_exc_name)
                 taint.clear(); taint.update(bt | et); bb = _bb(s); [fns.pop(k, None) for k in bb]; (fn_rebound.update(bb) if top_level else None)
             elif isinstance(s, _COMPOUND):
                 used_taint |= any(invoke(ex, fns, cur_opt_rb_fn) | _loads_tainted(ex, taint) for attr in ("test", "subject") if (ex := getattr(s, attr, None)) is not None); merged = set(taint)
@@ -1579,11 +1647,16 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                 opt_a: dict[str, str] | None = None
                 for h in getattr(s, "handlers", ()):
                     h_cond = False
+                    h_exc_name: str | None = None
                     if is_plain_try and not opt_dep_rb[0] and h.type is not None:
                         if opt_a is None:
                             opt_a = {**aliases, **{k: "" for k in cur_opt_rb_fn()}}
                         h_cond = _is_opt_dep_handler(s.body, h.type, opt_a) or (os_cap_mut_fn is not None and _is_os_cap_handler(s.body, h.type, opt_a, os_cap_mut_fn()))
-                    ht = set(taint); (h.name and ht.discard(h.name)); used_taint |= walk(h.body, {**aliases, h.name: ""} if h.name else aliases, cur_env, {k: v for k, v in fns.items() if k != h.name}, scope_gn, False, h_cond, ht, cur_std_blk_fn, raised_skips, cur_opt_rb_fn); (h.name and ht.discard(h.name)); merged |= ht
+                        if not h_cond and os_cap_mut_fn is not None and _is_ni_cap_handler(s.body, h.type, opt_a, os_cap_mut_fn()):
+                            h_cond = True
+                            if h.name and not _rebinds_names(h.body, frozenset({h.name, "str", "builtins"})):
+                                h_exc_name = h.name
+                    ht = set(taint); (h.name and ht.discard(h.name)); used_taint |= walk(h.body, {**aliases, h.name: ""} if h.name else aliases, cur_env, {k: v for k, v in fns.items() if k != h.name}, scope_gn, False, h_cond, ht, cur_std_blk_fn, raised_skips, cur_opt_rb_fn, h_exc_name); (h.name and ht.discard(h.name)); merged |= ht
                 subj_t = isinstance(s, ast.Match) and _loads_tainted(s.subject, taint)
                 for mc in getattr(s, "cases", ()):
                     ca = _case_aliases({}, mc.pattern); mf = {k: v for k, v in fns.items() if k not in ca}; ct = set(taint); [(ct.add(nm) if subj_t else ct.discard(nm)) for nm in ca]
