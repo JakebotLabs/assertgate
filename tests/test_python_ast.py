@@ -758,3 +758,85 @@ def test_patch_object_passthrough_spy_exempts_sut_mocking_only() -> None:
     for label, src in bad_cases:
         assert _rules(scan_python_theater("tests/test_bad_spy.py", src)) == {RuleId.SUT_MOCKING}, (label, src)
 
+
+def test_distinct_pkg_collaborator_patch_exempts_sut_mocking_only() -> None:
+    clean_cases = [
+        # Mirrors browser-use/browser-use@518b6393 and 9eee74e3
+        (
+            "def test_page_info_wrapper_is_skipped(monkeypatch):\n"
+            "    from browser_harness import helpers\n"
+            "    from browser_use.repl import page_info\n"
+            "    def harness_page_info():\n"
+            "        return {}\n"
+            "    monkeypatch.setattr(helpers, 'page_info', harness_page_info)\n"
+            "    page_info.install()\n"
+            "    assert helpers.page_info is harness_page_info\n"
+        ),
+        # Module-level imports + patch.object + keyword value=
+        (
+            "from unittest.mock import patch\n"
+            "from dep_pkg import helpers\n"
+            "from app_pkg.repl import page_info\n"
+            "def test_page_info_behavior(monkeypatch):\n"
+            "    with patch.object(helpers, 'page_info', return_value={'ok': True}):\n"
+            "        res = page_info.install()\n"
+            "    assert res == {'ok': True}\n"
+        ),
+        (
+            "from dep_pkg import helpers\n"
+            "from app_pkg.repl import page_info\n"
+            "def test_page_info_kw_value(monkeypatch):\n"
+            "    monkeypatch.setattr(helpers, 'page_info', value=lambda: 1)\n"
+            "    assert page_info.install() == 1\n"
+        ),
+        # Direct callable target import + unrelated patch on another package
+        (
+            "from unittest.mock import patch\n"
+            "def test_sync_data_uses_adapter(monkeypatch):\n"
+            "    from ext_sdk import client\n"
+            "    from my_app.sync import sync_data\n"
+            "    with patch('ext_sdk.timeout', 5):\n"
+            "        monkeypatch.setattr(client, 'sync_data', lambda: 'ok')\n"
+            "        assert sync_data() == 'ok'\n"
+        ),
+    ]
+    for src in clean_cases:
+        assert scan_python_theater("tests/test_collab.py", src) == [], src
+
+    # Still caught by mock_only_theater when there are no real assertions
+    mock_only_src = (
+        "from unittest.mock import patch\n"
+        "def test_page_info_called(monkeypatch):\n"
+        "    from dep_pkg import helpers\n"
+        "    from app_pkg.repl import page_info\n"
+        "    with patch.object(helpers, 'page_info') as spy:\n"
+        "        page_info.install()\n"
+        "    spy.assert_called_once()\n"
+    )
+    assert _rules(scan_python_theater("tests/test_collab_mock.py", mock_only_src)) == {RuleId.MOCK_ONLY_THEATER}
+
+    # Fail-closed cases that must still report sut_mocking
+    bad_cases = [
+        ("same_pkg", "def test_page_info_x(monkeypatch):\n    from app.other import helpers\n    from app.repl import page_info\n    monkeypatch.setattr(helpers, 'page_info', lambda: 1)\n    assert page_info.install() == 1\n"),
+        ("relative_import", "def test_page_info_x(monkeypatch):\n    from .other import helpers\n    from app.repl import page_info\n    monkeypatch.setattr(helpers, 'page_info', lambda: 1)\n    assert page_info.install() == 1\n"),
+        ("target_not_called", "def test_page_info_x(monkeypatch):\n    from dep_pkg import helpers\n    from app_pkg.repl import page_info\n    monkeypatch.setattr(helpers, 'page_info', lambda: 1)\n    assert helpers.page_info() == 1\n"),
+        ("target_called_only_in_nested_def", "def test_page_info_x(monkeypatch):\n    from dep_pkg import helpers\n    from app_pkg.repl import page_info\n    monkeypatch.setattr(helpers, 'page_info', lambda: 1)\n    def unused():\n        return page_info.install()\n    assert helpers.page_info() == 1\n"),
+        ("disallowed_sys", "def test_page_info_x(monkeypatch):\n    import sys\n    from app_pkg.repl import page_info\n    monkeypatch.setattr(sys, 'page_info', lambda: 1)\n    assert page_info.install() == 1\n"),
+        ("aliased_target", "def test_page_info_x(monkeypatch):\n    from dep_pkg import helpers\n    from app_pkg.repl import page_info\n    p = page_info\n    monkeypatch.setattr(helpers, 'page_info', lambda: 1)\n    assert page_info.install() == 1\n    assert p is not None\n"),
+        ("string_patch_on_target", "from unittest.mock import patch\ndef test_page_info_x(monkeypatch):\n    from dep_pkg import helpers\n    from app_pkg.repl import page_info\n    monkeypatch.setattr(helpers, 'page_info', lambda: 1)\n    with patch('app_pkg.repl.page_info.install', return_value=1):\n        assert page_info.install() == 1\n"),
+        ("patch_sys_modules", "from unittest.mock import patch\ndef test_page_info_x(monkeypatch):\n    from dep_pkg import helpers\n    from app_pkg.repl import page_info\n    monkeypatch.setattr(helpers, 'page_info', lambda: 1)\n    with patch.dict('sys.modules', {'app_pkg.repl.page_info': helpers}):\n        assert page_info.install() == 1\n"),
+        ("patch_parent_pkg", "from unittest.mock import patch\ndef test_page_info_x(monkeypatch):\n    from dep_pkg import helpers\n    from app_pkg.repl import page_info\n    monkeypatch.setattr(helpers, 'page_info', lambda: 1)\n    with patch('app_pkg.repl'):\n        assert page_info.install() == 1\n"),
+        ("mp_setitem_modules", "import sys\ndef test_page_info_x(monkeypatch):\n    from dep_pkg import helpers\n    from app_pkg.repl import page_info\n    monkeypatch.setattr(helpers, 'page_info', lambda: 1)\n    monkeypatch.setitem(sys.modules, 'app_pkg.repl.page_info', helpers)\n    assert page_info.install() == 1\n"),
+        ("sys_modules_update", "import sys\ndef test_page_info_x(monkeypatch):\n    from dep_pkg import helpers\n    from app_pkg.repl import page_info\n    monkeypatch.setattr(helpers, 'page_info', lambda: 1)\n    sys.modules.update({'app_pkg.repl.page_info': helpers})\n    assert page_info.install() == 1\n"),
+        ("aliased_patch_import", "def test_page_info_x(monkeypatch):\n    from unittest.mock import patch as p\n    from dep_pkg import helpers\n    from app_pkg.repl import page_info\n    monkeypatch.setattr(helpers, 'page_info', lambda: 1)\n    with p('app_pkg.repl.page_info.install'):\n        assert page_info.install() == 1\n"),
+        ("dynamic_patch_arg", "from unittest.mock import patch\ndef test_page_info_x(monkeypatch, name):\n    from dep_pkg import helpers\n    from app_pkg.repl import page_info\n    monkeypatch.setattr(helpers, 'page_info', lambda: 1)\n    with patch(name):\n        assert page_info.install() == 1\n"),
+        ("exec_escape", "def test_page_info_x(monkeypatch):\n    from dep_pkg import helpers\n    from app_pkg.repl import page_info\n    exec('x = 1')\n    monkeypatch.setattr(helpers, 'page_info', lambda: 1)\n    assert page_info.install() == 1\n"),
+        ("star_import", "from other import *\ndef test_page_info_x(monkeypatch):\n    from dep_pkg import helpers\n    from app_pkg.repl import page_info\n    monkeypatch.setattr(helpers, 'page_info', lambda: 1)\n    assert page_info.install() == 1\n"),
+        ("rebound_helpers", "def test_page_info_x(monkeypatch):\n    from dep_pkg import helpers\n    from app_pkg.repl import page_info\n    helpers = page_info\n    monkeypatch.setattr(helpers, 'page_info', lambda: 1)\n    assert page_info.install() == 1\n"),
+        ("import_after_patch", "def test_page_info_x(monkeypatch):\n    from dep_pkg import helpers\n    monkeypatch.setattr(helpers, 'page_info', lambda: 1)\n    from app_pkg.repl import page_info\n    assert page_info.install() == 1\n"),
+        ("kwargs_splat", "def test_page_info_x(monkeypatch, kw):\n    from dep_pkg import helpers\n    from app_pkg.repl import page_info\n    monkeypatch.setattr(helpers, 'page_info', lambda: 1, **kw)\n    assert page_info.install() == 1\n"),
+        ("conditional_import", "def test_page_info_x(monkeypatch, flag):\n    if flag:\n        from dep_pkg import helpers\n    from app_pkg.repl import page_info\n    monkeypatch.setattr(helpers, 'page_info', lambda: 1)\n    assert page_info.install() == 1\n"),
+    ]
+    for label, src in bad_cases:
+        assert RuleId.SUT_MOCKING in _rules(scan_python_theater("tests/test_bad_collab.py", src)), (label, src)
+
