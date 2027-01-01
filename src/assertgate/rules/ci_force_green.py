@@ -15,6 +15,12 @@ _SKIP_SECS = frozenset({"env", "with", "outputs", "strategy", "matrix", "permiss
 _OR_KINDS = frozenset({"or-true", "or-colon", "or-exit-0", "or-return-0"})
 _JOB_CTX_KEYS = frozenset({"if", "env", "defaults", "strategy", "continue-on-error", "container", "runs-on", "needs", "services"})
 _TOP_CTX_KEYS = frozenset({"on", "env", "defaults"})
+_SAFE_FETCH_FLAGS = frozenset({"--quiet", "-q", "--force", "-f", "--no-tags", "--no-write-fetch-head", "--prune", "-p", "--no-recurse-submodules", "--no-auto-gc", "--no-auto-maintenance", "--atomic", "--ipv4", "--ipv6", "-4", "-6"})
+_SAFE_REV_PARSE_FLAGS = frozenset({"--quiet", "-q", "--verify"})
+_DEVNULL_REDIRS = frozenset({">/dev/null", "1>/dev/null", "2>/dev/null", "&>/dev/null", "2>&1"})
+_REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_TAG_REFSPEC_RE = re.compile(r"^\+?refs/tags/([A-Za-z0-9._/-]+):refs/tags/\1$")
+_REV_PARSE_TAG_RE = re.compile(r"^refs/tags/([A-Za-z0-9._/-]+)(?:\^(?:\{(?:commit|tag|object)\})?)?$")
 _YAML_ANCHOR_RE = re.compile(r"(?:^|[\s:,\[{])(?:<<\s*:|[&*][A-Za-z0-9_-]+)")
 _ESC = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
 _Hit = tuple[str, str, str, int, str]  # (scope, kind, detail, line, message)
@@ -104,6 +110,31 @@ def _tok_shell(lines: list[tuple[int, str]], folded: bool = False) -> tuple[list
             if word or q: toks.append((word, ln, q))
         if not ((rt := txt.rstrip()).endswith("\\") and not rt.endswith("\\\\")): toks.append(("\n", ln, False)); active = bool(pending)
     return toks, cmts
+def _valid_tag_name(tag: str) -> bool:
+    return bool(tag) and ".." not in tag and "//" not in tag and not tag.startswith((".", "/")) and not tag.endswith((".", "/", ".lock"))
+def _is_optional_tag_fetch_or_true(stmts: list[tuple[list[tuple[str, int, bool]], str]], si: int, raw: list[tuple[str, int, bool]], idx: int, psep: str, init_or: bool, grp: list[tuple[bool, bool]]) -> bool:
+    if init_or or grp or psep != "||" or idx != 0 or len(raw) != 1 or raw[0][2] or raw[0][0] != "true" or si <= 0 or si + 2 >= len(stmts): return False
+    prev_raw, prev_psep = stmts[si - 1]
+    if prev_psep not in ("\n", ";") or len(prev_raw) < 4 or prev_raw[0][2] or prev_raw[1][2] or prev_raw[0][0] not in ("git", "/usr/bin/git") or prev_raw[1][0] != "fetch": return False
+    remote = tag = None
+    for tok, _ln, q in prev_raw[2:]:
+        if not q and (tok in _DEVNULL_REDIRS or tok in _SAFE_FETCH_FLAGS): continue
+        if (rm := _TAG_REFSPEC_RE.fullmatch(tok)) is not None:
+            if tag is not None or not _valid_tag_name(rm.group(1)): return False
+            tag = rm.group(1)
+        elif not q and remote is None and tag is None and _REMOTE_NAME_RE.fullmatch(tok) and ".." not in tok: remote = tok
+        else: return False
+    if remote is None or tag is None: return False
+    nxt_raw, nxt_psep = stmts[si + 1]
+    if nxt_psep not in ("\n", ";") or len(nxt_raw) < 5 or nxt_raw[0][2] or nxt_raw[0][0] != "if" or nxt_raw[1][2] or nxt_raw[1][0] not in ("git", "/usr/bin/git") or nxt_raw[2][2] or nxt_raw[2][0] != "rev-parse": return False
+    saw_verify = saw_ref = False
+    for tok, _ln, q in nxt_raw[3:]:
+        if not q and tok in _DEVNULL_REDIRS: continue
+        if not q and tok in _SAFE_REV_PARSE_FLAGS: saw_verify = saw_verify or tok == "--verify"
+        elif not saw_ref and (vm := _REV_PARSE_TAG_RE.fullmatch(tok)) is not None and vm.group(1) == tag: saw_ref = True
+        else: return False
+    then_raw, then_psep = stmts[si + 2]
+    return saw_verify and saw_ref and then_psep in (";", "\n") and bool(then_raw) and not then_raw[0][2] and then_raw[0][0] == "then"
 def _scan_shell(lines: list[tuple[int, str]], scope: str, folded: bool = False, depth: int = 0, init_or: bool = False) -> tuple[list[_Hit], list[tuple[int, str]]]:
     if depth > 4: return [], []
     toks, cmts = _tok_shell(lines, folded=folded); hits, stmts, cur, sep = [], [], [], "\n"
@@ -138,7 +169,9 @@ def _scan_shell(lines: list[tuple[int, str]], scope: str, folded: bool = False, 
                 if a == "--": break
                 if _PLUS_E_RE.match(a): hits.append((scope, "set-plus-e", "set +e", cln, "CI command disables fail-fast with set +e"))
                 elif a == "+o" and ai + 1 < len(args) and args[ai + 1] in ("errexit", "pipefail"): hits.append((scope, f"set-plus-{args[ai + 1]}", f"set +o {args[ai + 1]}", cln, f"CI command disables {args[ai + 1]} with set +o {args[ai + 1]}"))
-        if in_or and (cmd in _TRUE_CMDS or cmd == ":"): lbl = "|| true" if cmd in _TRUE_CMDS else "|| :"; hits.append((scope, "or-true" if cmd in _TRUE_CMDS else "or-colon", lbl, cln, f"CI command masks failure with {lbl}"))
+        if in_or and (cmd in _TRUE_CMDS or cmd == ":"):
+            if not _is_optional_tag_fetch_or_true(stmts, si, raw, idx, psep, init_or, grp):
+                lbl = "|| true" if cmd in _TRUE_CMDS else "|| :"; hits.append((scope, "or-true" if cmd in _TRUE_CMDS else "or-colon", lbl, cln, f"CI command masks failure with {lbl}"))
         elif in_or and cmd in ("exit", "return") and args and args[0] == "0": hits.append((scope, f"or-{cmd}-0", f"|| {cmd} 0", cln, f"CI command masks failure with || {cmd} 0"))
         elif not in_or and if_d == case_d == loop_d == 0 and not grp and saw_cmd and not in_and:
             if (cmd in _TRUE_CMDS or cmd == ":") and si == len(stmts) - 1: hits.append((scope, "seq-true", f"trailing {cmd}", cln, f"CI step ends with force-green {cmd} after prior command"))
