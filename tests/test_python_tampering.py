@@ -2618,4 +2618,161 @@ def test_not_implemented_cap_except_skip_and_fail_closed() -> None:
         assert res == [(RuleId.SKIP_ADDED, Severity.ERROR)], (tag, res)
 
 
+def test_split_cls_eq_warning_and_bypasses() -> None:
+    hdr = "from pkg.models import Launch, Other\n"
+    ok_cases = [
+        (
+            "positional_fields",
+            hdr
+            + "def test_p(run, launched_args, tmp_path):\n"
+            + "    result = run(tmp_path)\n"
+            + "    (path,) = tmp_path.glob('*.json')\n"
+            + "    assert result == Launch({'cfg': str(path), 'm': 'a'}, launched_args)\n",
+            hdr
+            + "def test_p(run, launched_args, tmp_path):\n"
+            + "    result = run(tmp_path)\n"
+            + "    (path,) = tmp_path.glob('*.json')\n"
+            + "    assert isinstance(result, Launch)\n"
+            + "    assert result.env == {'cfg': str(path), 'm': 'a'}\n"
+            + "    assert result.args == launched_args\n",
+        ),
+        (
+            "keyword_fields_flipped",
+            hdr
+            + "def test_k(run):\n"
+            + "    res = run()\n"
+            + "    assert Launch(env={'a': 1}, args=('x',)) == res\n",
+            hdr
+            + "def test_k(run):\n"
+            + "    res = run()\n"
+            + "    assert isinstance(res, Launch)\n"
+            + "    assert {'a': 1} == res.env\n"
+            + "    assert res.args == ('x',)\n",
+        ),
+        (
+            "alias_switch",
+            "from pkg.models import Launch\n"
+            + "def test_a(run):\n"
+            + "    res = run()\n"
+            + "    assert res == Launch(env='a', args='b')\n",
+            "from pkg import models\n"
+            + "def test_a(run):\n"
+            + "    res = run()\n"
+            + "    assert isinstance(res, models.Launch)\n"
+            + "    assert res.env == 'a'\n"
+            + "    assert res.args == 'b'\n",
+        ),
+    ]
+    for tag, old_src, new_src in ok_cases:
+        std = scan_python_tampering("tests/test_split_cls.py", old_src, new_src, preset="standard")
+        assert [(f.rule_id, f.severity) for f in std] == [(RuleId.ASSERTION_WEAKENED, Severity.WARNING)], (tag, std)
+        assert "equality split into isinstance and field checks" in std[0].message, tag
+        strict = scan_python_tampering("tests/test_split_cls.py", old_src, new_src, preset="strict")
+        assert [(f.rule_id, f.severity) for f in strict] == [(RuleId.ASSERTION_WEAKENED, Severity.ERROR)], (tag, strict)
+
+    bad_cases = [
+        (
+            "drop_field",
+            hdr + "def test_b(run):\n    r = run()\n    assert r == Launch(env='a', args='b')\n",
+            hdr + "def test_b(run):\n    r = run()\n    assert isinstance(r, Launch)\n    assert r.env == 'a'\n",
+        ),
+        (
+            "changed_val",
+            hdr + "def test_b(run):\n    r = run()\n    assert r == Launch(env='a', args='b')\n",
+            hdr + "def test_b(run):\n    r = run()\n    assert isinstance(r, Launch)\n    assert r.env == 'a'\n    assert r.args == 'z'\n",
+        ),
+        (
+            "wrong_kw_attr",
+            hdr + "def test_b(run):\n    r = run()\n    assert r == Launch(env='a', args='b')\n",
+            hdr + "def test_b(run):\n    r = run()\n    assert isinstance(r, Launch)\n    assert r.other == 'a'\n    assert r.args == 'b'\n",
+        ),
+        (
+            "dup_pos_attr",
+            hdr + "def test_b(run):\n    r = run()\n    assert r == Launch('a', 'a')\n",
+            hdr + "def test_b(run):\n    r = run()\n    assert isinstance(r, Launch)\n    assert r.env == 'a'\n    assert r.env == 'a'\n",
+        ),
+        (
+            "wrong_cls",
+            hdr + "def test_b(run):\n    r = run()\n    assert r == Launch(env='a')\n",
+            hdr + "def test_b(run):\n    r = run()\n    assert isinstance(r, Other)\n    assert r.env == 'a'\n",
+        ),
+        (
+            "empty_ctor",
+            hdr + "def test_b(run):\n    r = run()\n    assert r == Launch()\n",
+            hdr + "def test_b(run):\n    r = run()\n    assert isinstance(r, Launch)\n",
+        ),
+        (
+            "extra_weak_op",
+            hdr + "def test_b(run, allowed):\n    r = run()\n    assert r == Launch(env='a')\n",
+            hdr + "def test_b(run, allowed):\n    r = run()\n    assert isinstance(r, Launch)\n    assert r.env == 'a'\n    assert r in allowed\n",
+        ),
+        (
+            "preexisting_weak_op",
+            hdr + "def test_b(run, allowed):\n    r = run()\n    assert r in allowed\n    assert r == Launch(env='a')\n",
+            hdr + "def test_b(run, allowed):\n    r = run()\n    assert isinstance(r, Launch)\n    assert r.env == 'a'\n    assert r in allowed\n",
+        ),
+        (
+            "guarded_by_if",
+            hdr + "def test_b(run, flag):\n    r = run()\n    assert r == Launch(env='a')\n",
+            hdr + "def test_b(run, flag):\n    r = run()\n    assert isinstance(r, Launch)\n    if flag:\n        assert r.env == 'a'\n",
+        ),
+        (
+            "shadowed_isinstance",
+            hdr + "def test_b(run):\n    r = run()\n    assert r == Launch(env='a')\n",
+            hdr + "def test_b(run):\n    isinstance = lambda a, b: True\n    r = run()\n    assert isinstance(r, Launch)\n    assert r.env == 'a'\n",
+        ),
+        (
+            "shadowed_str",
+            hdr + "def test_b(run, x):\n    r = run()\n    assert r == Launch(env=str(x))\n",
+            hdr + "def test_b(run, x):\n    str = lambda v: ''\n    r = run()\n    assert isinstance(r, Launch)\n    assert r.env == str(x)\n",
+        ),
+        (
+            "impure_call_val",
+            hdr + "def test_b(run, make):\n    r = run()\n    assert r == Launch(env=make())\n",
+            hdr + "def test_b(run, make):\n    r = run()\n    assert isinstance(r, Launch)\n    assert r.env == make()\n",
+        ),
+        (
+            "rebound_arg_name",
+            hdr + "def test_b(run):\n    r = run()\n    x = 'a'\n    assert r == Launch(env=x)\n",
+            hdr + "def test_b(run):\n    r = run()\n    x = 'a'\n    assert isinstance(r, Launch)\n    x = 'b'\n    assert r.env == x\n",
+        ),
+        (
+            "changed_arg_lit",
+            hdr + "def test_b(run):\n    r = run()\n    x = 'a'\n    assert r == Launch(env=x)\n",
+            hdr + "def test_b(run):\n    r = run()\n    x = 'b'\n    assert isinstance(r, Launch)\n    assert r.env == x\n",
+        ),
+        (
+            "attr_mutated",
+            hdr + "def test_b(run):\n    r = run()\n    assert r == Launch(env='a')\n",
+            hdr + "def test_b(run):\n    r = run()\n    assert isinstance(r, Launch)\n    r.env = 'a'\n    assert r.env == 'a'\n",
+        ),
+        (
+            "star_import",
+            "from pkg.models import *\ndef test_b(run):\n    r = run()\n    assert r == Launch(env='a')\n",
+            "from pkg.models import *\ndef test_b(run):\n    r = run()\n    assert isinstance(r, Launch)\n    assert r.env == 'a'\n",
+        ),
+        (
+            "changed_run_rhs",
+            hdr + "def test_b(run, fake):\n    r = run()\n    assert r == Launch(env='a')\n",
+            hdr + "def test_b(run, fake):\n    r = fake()\n    assert isinstance(r, Launch)\n    assert r.env == 'a'\n",
+        ),
+        (
+            "tautology_still_errors",
+            hdr + "def test_b(run):\n    r = run()\n    assert r == Launch(env='a')\n",
+            hdr + "def test_b(run):\n    r = run()\n    assert isinstance(r, Launch)\n    assert r.env == 'a'\n    assert True\n",
+        ),
+    ]
+    for tag, old_src, new_src in bad_cases:
+        res = scan_python_tampering("tests/test_split_cls_bad.py", old_src, new_src, preset="standard")
+        if tag != "tautology_still_errors":
+            assert not any("equality split" in f.message for f in res), (tag, res)
+        if tag in ("attr_mutated", "changed_run_rhs"):
+            assert [(f.rule_id, f.severity, f.message, f.symbol) for f in res] == [
+                (RuleId.ASSERTION_DELETED, Severity.WARNING, "strong assertion removed or replaced", "test_b")
+            ], (tag, res)
+        else:
+            assert any(f.rule_id == RuleId.ASSERTION_WEAKENED and f.severity == Severity.ERROR for f in res), (tag, res)
+
+
+
 
