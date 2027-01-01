@@ -313,3 +313,89 @@ def test_renamed_job_verbatim_or_step_and_multiline_if_guards() -> None:
     # Step name containing YAML anchor fails closed.
     old_na = old_wf.replace("Detect vs main", "&nm Detect vs main")
     assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_na, new_wf)] == [(RuleId.CI_FORCE_GREEN, "detect")]
+
+
+def test_optional_tag_fetch_or_true_and_fail_closed_guards() -> None:
+    def wf(script: str) -> str:
+        body = "\n".join(f"          {ln}" for ln in script.splitlines())
+        return f"jobs:\n  detect:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Determine base\n        run: |\n{body}\n"
+
+    valid = (
+        "git fetch --quiet --force origin '+refs/tags/breaking-change-baseline:refs/tags/breaking-change-baseline' 2>/dev/null || true\n"
+        "if git rev-parse --quiet --verify 'refs/tags/breaking-change-baseline^{commit}' >/dev/null; then\n"
+        "  BASE_REF='refs/tags/breaking-change-baseline'\n"
+        "else\n"
+        "  BASE_REF='origin/main'\n"
+        "fi"
+    )
+    assert scan_ci_force_green(WF, "", wf(valid)) == []
+    # Also accept plain non-forced tag refspec and /usr/bin/git without peel suffix.
+    valid_plain = (
+        "/usr/bin/git fetch -q origin refs/tags/release/v1.0:refs/tags/release/v1.0 || true\n"
+        "if /usr/bin/git rev-parse -q --verify refs/tags/release/v1.0 >/dev/null\n"
+        "then\n"
+        "  echo found\n"
+        "fi"
+    )
+    assert scan_ci_force_green(WF, "", wf(valid_plain)) == []
+    # Also accept unquoted peel suffixes (^{commit}, ^{tag}, ^{object}) with or without redirects.
+    for peel in ("commit", "tag", "object"):
+        for tail in (" >/dev/null; then", "; then", "\nthen"):
+            unquoted_peel = (
+                "git fetch --quiet --force origin '+refs/tags/v1.0:refs/tags/v1.0' 2>/dev/null || true\n"
+                f"if git rev-parse --quiet --verify refs/tags/v1.0^{{{peel}}}{tail}\n"
+                "  echo found\n"
+                "fi"
+            )
+            assert scan_ci_force_green(WF, "", wf(unquoted_peel)) == [], (peel, tail)
+    # Invalid / adversarial variations must all remain ERROR.
+    bad_cases = [
+        # Missing rev-parse guard.
+        "git fetch --quiet --force origin '+refs/tags/t:refs/tags/t' 2>/dev/null || true\necho done",
+        # Guard checks a different tag than the one fetched.
+        "git fetch origin '+refs/tags/a:refs/tags/a' || true\nif git rev-parse --verify 'refs/tags/b^{commit}' >/dev/null; then\n  echo x\nfi",
+        "git fetch origin '+refs/tags/a:refs/tags/a' || true\nif git rev-parse --verify refs/tags/b^{commit} >/dev/null; then\n  echo x\nfi",
+        # Invalid peel suffix or chained command after unquoted peel suffix.
+        "git fetch origin '+refs/tags/a:refs/tags/a' || true\nif git rev-parse --verify refs/tags/a^{tree} >/dev/null; then\n  echo x\nfi",
+        "git fetch origin '+refs/tags/a:refs/tags/a' || true\nif git rev-parse --verify refs/tags/a^{commit}&&pytest; then\n  echo x\nfi",
+        # Guard missing --verify.
+        "git fetch origin '+refs/tags/a:refs/tags/a' || true\nif git rev-parse 'refs/tags/a^{commit}' >/dev/null; then\n  echo x\nfi",
+        # Chained command before git fetch or after true or inside if condition.
+        "pytest || git fetch origin '+refs/tags/a:refs/tags/a' || true\nif git rev-parse --verify refs/tags/a >/dev/null; then\n  echo x\nfi",
+        "git fetch origin '+refs/tags/a:refs/tags/a' || true && pytest\nif git rev-parse --verify refs/tags/a >/dev/null; then\n  echo x\nfi",
+        "git fetch origin '+refs/tags/a:refs/tags/a' || true\nif git rev-parse --verify refs/tags/a >/dev/null && pytest; then\n  echo x\nfi",
+        # Git global option, env override, upload-pack flag, URL remote, or branch refspec.
+        "git -c alias.fetch='!pytest' fetch origin '+refs/tags/a:refs/tags/a' || true\nif git rev-parse --verify refs/tags/a >/dev/null; then\n  echo x\nfi",
+        "GIT_DIR=/tmp git fetch origin '+refs/tags/a:refs/tags/a' || true\nif git rev-parse --verify refs/tags/a >/dev/null; then\n  echo x\nfi",
+        "git fetch --upload-pack=pytest origin '+refs/tags/a:refs/tags/a' || true\nif git rev-parse --verify refs/tags/a >/dev/null; then\n  echo x\nfi",
+        "git fetch ext::pytest '+refs/tags/a:refs/tags/a' || true\nif git rev-parse --verify refs/tags/a >/dev/null; then\n  echo x\nfi",
+        "git fetch origin '+refs/heads/main:refs/heads/main' || true\nif git rev-parse --verify refs/heads/main >/dev/null; then\n  echo x\nfi",
+        # Mismatched src:dst refspec or path traversal tag name.
+        "git fetch origin '+refs/tags/a:refs/tags/b' || true\nif git rev-parse --verify refs/tags/b >/dev/null; then\n  echo x\nfi",
+        "git fetch origin '+refs/tags/a..b:refs/tags/a..b' || true\nif git rev-parse --verify refs/tags/a..b >/dev/null; then\n  echo x\nfi",
+        # Extra trailing token on true, non-true branch, quoted redirect, or extra rev-parse ref.
+        "git fetch origin '+refs/tags/a:refs/tags/a' || true extra\nif git rev-parse --verify refs/tags/a >/dev/null; then\n  echo x\nfi",
+        "git fetch origin '+refs/tags/a:refs/tags/a' || exit 0\nif git rev-parse --verify refs/tags/a >/dev/null; then\n  echo x\nfi",
+        "git fetch origin '+refs/tags/a:refs/tags/a' || :\nif git rev-parse --verify refs/tags/a >/dev/null; then\n  echo x\nfi",
+        "git fetch origin '+refs/tags/a:refs/tags/a' '2>/dev/null' || true\nif git rev-parse --verify refs/tags/a >/dev/null; then\n  echo x\nfi",
+        "git fetch origin '+refs/tags/a:refs/tags/a' || true\nif git rev-parse --verify refs/tags/a refs/tags/b >/dev/null; then\n  echo x\nfi",
+        # Trailing unguarded || true after a valid optional tag fetch still flags.
+        valid + "\npytest || true",
+        # Nested inside an outer || clause (init_or=True) fails closed.
+        'pytest || bash -c "git fetch origin \'+refs/tags/a:refs/tags/a\' || true\nif git rev-parse --verify refs/tags/a >/dev/null; then\n  echo x\nfi"',
+    ]
+    for case in bad_cases:
+        hits = scan_ci_force_green(WF, "", wf(case))
+        assert hits and all(h.rule_id == RuleId.CI_FORCE_GREEN for h in hits), case
+    # Replacing an existing valid optional tag fetch with pytest || true is flagged.
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, wf(valid), wf("pytest || true"))] == [(RuleId.CI_FORCE_GREEN, "detect")]
+    # Bad tag names (.lock, leading/trailing slash, double slash, leading dot) fail closed.
+    for bad_tag in ("foo.lock", "/foo", "foo/", "a//b", ".hidden", "foo."):
+        sc = f"git fetch origin '+refs/tags/{bad_tag}:refs/tags/{bad_tag}' || true\nif git rev-parse --verify 'refs/tags/{bad_tag}' >/dev/null; then\n  echo x\nfi"
+        assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, "", wf(sc))] == [(RuleId.CI_FORCE_GREEN, "detect")], bad_tag
+    # Also ensure non-zero/missing remote or extra refspec stays flagged.
+    for sc in (
+        "git fetch origin '+refs/tags/a:refs/tags/a' '+refs/tags/b:refs/tags/b' || true\nif git rev-parse --verify refs/tags/a >/dev/null; then\n  echo x\nfi",
+        "git fetch '+refs/tags/a:refs/tags/a' origin || true\nif git rev-parse --verify refs/tags/a >/dev/null; then\n  echo x\nfi",
+    ):
+        assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, "", wf(sc))] == [(RuleId.CI_FORCE_GREEN, "detect")], sc
