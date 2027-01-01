@@ -1022,6 +1022,21 @@ def test_ts_same_file_renamed_under_unchanged_cond_skipif(tmp_path: Path) -> Non
         ("mock_only", old_map, map_hdr + "describe('S', () => { test.skipIf(pkg == null)('new', () => { expect(fn).toHaveBeenCalled(); }); });\n"),
         ("tpl_obj_lit", "const f = `${{ a: 1 }}`;\ntest.skipIf(f == null)('old', () => { expect(run(1)).toBe(1); });\n",
          "const f = `${{ a: 1 }}`;\ntest.skipIf(f == null)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("const_cmp", "test.skipIf(1 < 2)('old', () => { expect(run(1)).toBe(1); });\n", "test.skipIf(1 < 2)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("const_var_cmp", "const a = 2;\ntest.skipIf(a > 1)('old', () => { expect(run(1)).toBe(1); });\n", "const a = 2;\ntest.skipIf(a > 1)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("const_tpl_lit", "const a = 'x';\nconst s = `${a}`;\ntest.skipIf(s)('old', () => { expect(run(1)).toBe(1); });\n", "const a = 'x';\nconst s = `${a}`;\ntest.skipIf(s)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("map_const_key", "const k = 'a';\nconst M = new Map([['a', true]]);\nconst f = M.get(k);\ntest.skipIf(f)('old', () => { expect(run(1)).toBe(1); });\n", "const k = 'a';\nconst M = new Map([['a', true]]);\nconst f = M.get(k);\ntest.skipIf(f)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("arr_unshift", "const arr = [process.env.CI];\ntest.skipIf(arr[0])('old', () => { expect(run(1)).toBe(1); });\n", "const arr = [process.env.CI];\narr.unshift(true);\ntest.skipIf(arr[0])('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("arr_splice", "const arr = [process.env.CI];\ntest.skipIf(arr[0])('old', () => { expect(run(1)).toBe(1); });\n", "const arr = [process.env.CI];\narr.splice(0, 1, '');\ntest.skipIf(arr[0])('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("arr_alias", "const arr = [process.env.CI];\ntest.skipIf(arr[0])('old', () => { expect(run(1)).toBe(1); });\n", "const arr = [process.env.CI];\nconst b = arr;\nb[0] = true;\ntest.skipIf(arr[0])('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("proc_alias", "test.skipIf(!process.env.CI)('old', () => { expect(run(1)).toBe(1); });\n", "const p = process;\np.env.CI = '';\ntest.skipIf(!process.env.CI)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("proc_destr", "test.skipIf(!process.env.CI)('old', () => { expect(run(1)).toBe(1); });\n", "const { env } = process;\nenv.CI = '';\ntest.skipIf(!process.env.CI)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("proc_call", "test.skipIf(!process.env.CI)('old', () => { expect(run(1)).toBe(1); });\n", "clearEnv(process);\ntest.skipIf(!process.env.CI)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("proc_dyn_key", "test.skipIf(!process.env.CI)('old', () => { expect(run(1)).toBe(1); });\n", "const k = 'env';\nconst e = process[k];\ne.CI = '';\ntest.skipIf(!process.env.CI)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("global_proc", "test.skipIf(!process.env.CI)('old', () => { expect(run(1)).toBe(1); });\n", "const g = global;\ng.process.env.CI = '';\ntest.skipIf(!process.env.CI)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("global_map", old_map, "const g = global;\ng.Map = FakeMap;\n" + new_map),
+        ("window_map", old_map, "const w = window;\nw.Map = FakeMap;\n" + new_map),
+        ("get_proto", old_map, "Object.getPrototypeOf(new Map()).get = () => null;\n" + new_map),
     ):
         assert _del_errors(_scan_commit(tmp_path / f"ts_fc_bad_{tag}", {"tests/s.test.ts": o_src}, {"tests/s.test.ts": n_src})), tag
     # Cross-file double-counting: same-file conditional rename cannot also cover another file's deleted test.

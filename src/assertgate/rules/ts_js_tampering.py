@@ -1122,7 +1122,7 @@ def _skip_const_scope(toks: list[Tok], s: int, e: int, m: dict[int, int], rm: di
     bad = {nm for nm, cnt in c_cnt.items() if cnt > 1} | shadow
     cur_env = {k: v for k, v in outer_env.items() if k not in decls and k not in shadow}
     return True, cur_env, [(di, nm, rhs) for di, nm, rhs in c_cands if nm not in bad], uninit_lex
-_FC_UNSAFE_TOKS = frozenset({"eval", "Function", "with", "globalThis", "Proxy", "Reflect", "defineProperty", "defineProperties", "setPrototypeOf", "assign", "stubEnv", "unstubAllEnvs", "prototype", "__proto__"})
+_FC_UNSAFE_TOKS = frozenset({"eval", "Function", "with", "global", "window", "globalThis", "Proxy", "Reflect", "getPrototypeOf", "defineProperty", "defineProperties", "setPrototypeOf", "assign", "stubEnv", "unstubAllEnvs", "prototype", "__proto__"})
 _FC_LIT_IDS = frozenset({"true", "false", "null", "undefined", "NaN", "Infinity"})
 _FC_BAD_KW = frozenset({"new", "delete", "await", "yield", "import", "function", "class", "this", "super", "arguments"})
 _FC_BAD_OPS = frozenset(_INC_ASSIGN_OPS | {"=>", "?", ":", ",", ";"})
@@ -1150,7 +1150,7 @@ def _fc_pure_expr(expr: list[Tok]) -> tuple[bool, set[str]]:
         if t.kind == "tpl": continue
         if t.val == "{" and i > 0 and expr[i - 1].kind == "tpl": open_tpl += 1; continue
         if t.val == "}" and open_tpl: open_tpl -= 1; continue
-        if t.val in ("{", "}") or (t.kind in ("op", "punc") and t.val in _FC_BAD_OPS) or (t.kind == "id" and t.val in _FC_UNSAFE_TOKS) or _plain_str_lit(t) in _FC_UNSAFE_TOKS: return False, set()
+        if t.val in ("{", "}", "[", "]") or (t.kind in ("op", "punc") and t.val in _FC_BAD_OPS) or (t.kind == "id" and t.val in _FC_UNSAFE_TOKS) or _plain_str_lit(t) in _FC_UNSAFE_TOKS: return False, set()
         if t.val == "(" and i > 0 and ((expr[i - 1].kind == "id" and expr[i - 1].val != "typeof") or expr[i - 1].val in ("]", ")")): return False, set()
         if t.kind == "id" and (i == 0 or expr[i - 1].val not in (".", "?.")):
             if t.val in _FC_BAD_KW: return False, set()
@@ -1216,38 +1216,45 @@ def _fc_env(toks: list[Tok], m: dict[int, int], is_ts: bool) -> dict[str, object
                 elif toks[k].val == "[" and k in m: k = m[k] + 1
                 else: break
             if k < n and toks[k].val in _INC_ASSIGN_OPS: mut.add(t.val)
-        if t.val == "process" and i + 2 < n and ((toks[i + 1].val in (".", "?.") and toks[i + 2].kind == "id" and toks[i + 2].val == "env") or (toks[i + 1].val == "[" and _plain_str_lit(toks[i + 2]) == "env")):
-            ae = i + 3 + (toks[i + 1].val == "[")
-            if not (ae + 1 < n and toks[ae].val in (".", "?.") and toks[ae + 1].kind == "id"): mut.add("process")
+        if t.val == "process":
+            ok_p = i + 2 < n and toks[i + 1].val in (".", "?.") and toks[i + 2].kind == "id"
+            if not ok_p or (toks[i + 2].val == "env" and not (i + 4 < n and toks[i + 3].val in (".", "?.") and toks[i + 4].kind == "id")):
+                mut.add("process")
         if t.val in lit_maps and not is_decl and not (i + 3 < n and toks[i + 1].val == "." and toks[i + 2].kind == "id" and toks[i + 2].val in ("get", "has") and toks[i + 3].val == "("):
             bad_top.add(t.val)
     return {"unsafe": False, "all_top": all_top, "bad_top": bad_top, "consts": consts, "lit_maps": lit_maps, "mut": mut}
-def _fc_check_roots(roots: set[str], old_fc: dict[str, object], new_fc: dict[str, object], encl_sh: frozenset[str], seen: set[str], subst: dict[str, list[Tok]], depth: int) -> bool:
-    if depth > 8: return False
+def _fc_check_roots(roots: set[str], old_fc: dict[str, object], new_fc: dict[str, object], encl_sh: frozenset[str], seen: set[str], subst: dict[str, list[Tok]], depth: int) -> tuple[bool, bool]:
+    if depth > 8: return False, False
     all_t = old_fc["all_top"] | new_fc["all_top"]  # type: ignore[operator]
     bad_u = old_fc["bad_top"] | new_fc["bad_top"] | old_fc["mut"] | new_fc["mut"]  # type: ignore[operator]
+    has_rt = False
     for nm in roots:
         if nm in _FC_LIT_IDS: continue
-        if nm in encl_sh: return False
+        if nm in encl_sh: return False, False
         if nm == "process":
-            if nm in (all_t | old_fc["mut"] | new_fc["mut"]): return False  # type: ignore[operator]
-            continue
-        if nm in seen or nm in bad_u: return False
+            if nm in (all_t | old_fc["mut"] | new_fc["mut"]): return False, False  # type: ignore[operator]
+            has_rt = True; continue
+        if nm in seen or nm in bad_u: return False, False
         orhs, nrhs = old_fc["consts"].get(nm), new_fc["consts"].get(nm)  # type: ignore[attr-defined]
-        if orhs is None or nrhs is None or [(x.kind, x.val) for x in orhs] != [(x.kind, x.val) for x in nrhs]: return False
+        if orhs is None or nrhs is None or [(x.kind, x.val) for x in orhs] != [(x.kind, x.val) for x in nrhs]: return False, False
         seen.add(nm)
         if len(orhs) >= 6 and orhs[0].kind == "id" and orhs[1].val == "." and orhs[2].kind == "id" and orhs[2].val in ("get", "has") and orhs[3].val == "(" and orhs[-1].val == ")" and match_delims(orhs).get(3) == len(orhs) - 1:
             mnm = orhs[0].val; om, nm_ = old_fc["lit_maps"].get(mnm), new_fc["lit_maps"].get(mnm)  # type: ignore[attr-defined]
-            if mnm in encl_sh or mnm in bad_u or om is None or om != nm_ or om[0] in (all_t | old_fc["mut"] | new_fc["mut"]): return False  # type: ignore[operator]
+            if mnm in encl_sh or mnm in bad_u or om is None or om != nm_ or om[0] in (all_t | old_fc["mut"] | new_fc["mut"]): return False, False  # type: ignore[operator]
             arg_end = len(orhs) - 2 if len(orhs) > 5 and orhs[-2].val == "," else len(orhs) - 1
             ok, aroots = _fc_pure_expr(orhs[4:arg_end])
-            if not ok or not (aroots - _FC_LIT_IDS) or not _fc_check_roots(aroots, old_fc, new_fc, encl_sh, seen, subst, depth + 1): return False
+            if not ok: return False, False
+            cok, crt = _fc_check_roots(aroots, old_fc, new_fc, encl_sh, seen, subst, depth + 1)
+            if not cok or not crt: return False, False
+            has_rt = True
         else:
             ok, proots = _fc_pure_expr(orhs)
-            if not ok or not _fc_check_roots(proots, old_fc, new_fc, encl_sh, seen, subst, depth + 1): return False
-            subst[nm] = orhs
+            if not ok: return False, False
+            cok, crt = _fc_check_roots(proots, old_fc, new_fc, encl_sh, seen, subst, depth + 1)
+            if not cok: return False, False
+            has_rt = has_rt or crt; subst[nm] = orhs
         seen.discard(nm)
-    return True
+    return True, has_rt
 def _fc_subst(expr: list[Tok], subst: dict[str, list[Tok]], depth: int = 0) -> list[Tok] | None:
     if depth > 8 or len(expr) > 128: return None
     out: list[Tok] = []; changed = False
@@ -1261,7 +1268,9 @@ def _ts_same_fc_sig(csig: _CondSig, eff_skip: int, eff_u_sk: int, hdr_ok: bool, 
         if mod not in _FC_SKIP_KW or not ctoks: return None
         expr = [Tok(k, v, 0, i) for i, (k, v) in enumerate(ctoks)]
         ok, roots = _fc_pure_expr(expr); subst: dict[str, list[Tok]] = {}
-        if not ok or not _fc_check_roots(roots, old_fc, new_fc, encl_sh, set(), subst, 0): return None
+        if not ok: return None
+        cok, crt = _fc_check_roots(roots, old_fc, new_fc, encl_sh, set(), subst, 0)
+        if not cok or not crt: return None
         if (folded := _fc_subst(expr, subst)) is None or _eval_skip_cond(folded) != "cond": return None
     return csig
 def _encl_scope_decls(toks: list[Tok], s: int, e: int, m: dict[int, int], rm: dict[int, int], is_ts: bool) -> frozenset[str]:
