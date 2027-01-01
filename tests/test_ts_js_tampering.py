@@ -1622,6 +1622,122 @@ def test_verified_match_object_consolidation_and_fail_closed() -> None:
     assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("test/t.test.ts", old_two, deep_new))
 
 
+def test_try_catch_throw_helper_credit_and_bypasses() -> None:
+    from assertgate.rules import scan_ts_theater
+
+    old_async = (
+        "it('fails', async () => {\n"
+        "  const error = await emit().catch((thrown: unknown) => thrown);\n"
+        "  expect(error).toBeInstanceOf(Error);\n"
+        "  expect((error as Error).message).toContain('bad');\n"
+        "  expect((error as Error).message).toMatch(/json/);\n"
+        "});\n"
+    )
+    ok_cases = (
+        ("async_return_err", (
+            "async function emitFailure(): Promise<Error> {\n"
+            "  try { await emit(); } catch (error) { expect(error).toBeInstanceOf(Error); return error as Error; }\n"
+            "  throw new Error('resolved');\n}\n"
+            "it('fails', async () => {\n"
+            "  const error = await emitFailure();\n"
+            "  expect(error.message).toContain('bad');\n"
+            "  expect(error.message).toMatch(/json/);\n});\n"
+        )),
+        ("void_return", (
+            "async function emitFailure() {\n"
+            "  try { await emit(); } catch (error: unknown) { expect(error).toBeInstanceOf(Error); return; }\n"
+            "  throw new Error('resolved');\n}\n"
+            "it('fails', async () => {\n"
+            "  await emitFailure();\n"
+            "  expect(err.message).toContain('bad');\n"
+            "  expect(err.message).toMatch(/json/);\n});\n"
+        )),
+        ("optional_catch_and_throw_in_try", (
+            "async function emitFailure() {\n"
+            "  try { if (bad) throw new Error('boom'); await emit(); } catch { expect(lastErr).toBeInstanceOf(Error); return lastErr; }\n"
+            "  throw new Error('resolved');\n}\n"
+            "it('fails', async () => {\n"
+            "  const error = await emitFailure();\n"
+            "  expect(error.message).toContain('bad');\n"
+            "  expect(error.message).toMatch(/json/);\n});\n"
+        )),
+        ("destructured_catch_typed", (
+            "async function emitFailure() {\n"
+            "  try { await emit(); } catch ({ message }: Error) { expect(message).toBeTruthy(); return message; }\n"
+            "  throw new Error('resolved');\n}\n"
+            "it('fails', async () => {\n"
+            "  const message = await emitFailure();\n"
+            "  expect(message).toContain('bad');\n"
+            "  expect(message).toMatch(/json/);\n});\n"
+        )),
+    )
+    for tag, new_src in ok_cases:
+        errs = [f for f in scan_ts_tampering("test/e.test.ts", old_async, new_src) if f.severity == Severity.ERROR]
+        assert not [f for f in errs if f.rule_id == RuleId.ASSERTION_DELETED], (tag, errs)
+
+    # Sync try/catch/throw helper also satisfies mock-only theater check when paired with spy assertion.
+    sync_theater = (
+        "function mustFail() {\n"
+        "  try { run(); } catch (err) { expect(err).toBeInstanceOf(Error); return err; }\n"
+        "  throw new Error('resolved');\n}\n"
+        "it('m', () => { mustFail(); expect(spy).toHaveBeenCalled(); });\n"
+    )
+    assert not scan_ts_theater("test/e.test.ts", sync_theater)
+
+    # Catch parameter shadowing outer helper argument must not substitute outer arg value into catch assertion.
+    old_sh = "it('s', () => { expect(getErr()).toEqual(true); });\n"
+    new_sh = (
+        "function h(err) {\n"
+        "  try { run(err); } catch (err) { expect(err).toEqual(true); return err; }\n"
+        "  throw new Error('resolved');\n}\n"
+        "it('s', () => { h(true); });\n"
+    )
+    sh_res = scan_ts_tampering("test/e.test.ts", old_sh, new_sh)
+    assert [(f.rule_id, f.severity) for f in sh_res] == [(RuleId.ASSERTION_DELETED, Severity.WARNING)], sh_res
+    new_no_sh = "function h(err) { expect(err).toEqual(true); }\nit('s', () => { h(true); });\n"
+    assert [(f.rule_id, f.severity) for f in scan_ts_tampering("test/e.test.ts", old_sh, new_no_sh)] == [(RuleId.ASSERTION_WEAKENED, Severity.ERROR)]
+    # Outer local const shadowing a helper name inside catch must not credit the shadowed helper.
+    old_sh2 = "it('s', () => { expect(x).toBe(1); });\n"
+    new_sh2 = (
+        "function inner() { expect(x).toBe(1); }\n"
+        "function outer() {\n"
+        "  const inner = () => {};\n"
+        "  try { run(); } catch (err) { inner(); return err; }\n"
+        "  throw new Error('resolved');\n}\n"
+        "it('s', () => { outer(); });\n"
+    )
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("test/e.test.ts", old_sh2, new_sh2))
+
+    # Fail-closed rejection cases: every bypass must still trigger ASSERTION_DELETED ERROR.
+    bad_cases = (
+        ("return_in_try", "async function emitFailure() { try { await emit(); return null; } catch (e) { expect(e).toBeInstanceOf(Error); return e; } throw new Error('x'); }\nit('fails', async () => { const error = await emitFailure(); expect(error.message).toContain('bad'); expect(error.message).toMatch(/json/); });\n"),
+        ("finally_block", "async function emitFailure() { try { await emit(); } catch (e) { expect(e).toBeInstanceOf(Error); return e; } finally { return null; } throw new Error('x'); }\nit('fails', async () => { const error = await emitFailure(); expect(error.message).toContain('bad'); expect(error.message).toMatch(/json/); });\n"),
+        ("missing_throw", "async function emitFailure() { try { await emit(); } catch (e) { expect(e).toBeInstanceOf(Error); return e; } }\nit('fails', async () => { const error = await emitFailure(); expect(error.message).toContain('bad'); expect(error.message).toMatch(/json/); });\n"),
+        ("stmt_before_throw", "async function emitFailure() { try { await emit(); } catch (e) { expect(e).toBeInstanceOf(Error); return e; } const x = 1; throw new Error('x'); }\nit('fails', async () => { const error = await emitFailure(); expect(error.message).toContain('bad'); expect(error.message).toMatch(/json/); });\n"),
+        ("no_return_in_catch", "async function emitFailure() { try { await emit(); } catch (e) { expect(e).toBeInstanceOf(Error); } throw new Error('x'); }\nit('fails', async () => { const error = await emitFailure(); expect(error.message).toContain('bad'); expect(error.message).toMatch(/json/); });\n"),
+        ("cond_return_before_expect", "async function emitFailure() { try { await emit(); } catch (e) { if (ok) return null; expect(e).toBeInstanceOf(Error); return e; } throw new Error('x'); }\nit('fails', async () => { const error = await emitFailure(); expect(error.message).toContain('bad'); expect(error.message).toMatch(/json/); });\n"),
+        ("exit_in_try", "async function emitFailure() { try { process.exit(0); } catch (e) { expect(e).toBeInstanceOf(Error); return e; } throw new Error('x'); }\nit('fails', async () => { const error = await emitFailure(); expect(error.message).toContain('bad'); expect(error.message).toMatch(/json/); });\n"),
+        ("global_exit_in_try", "async function emitFailure() { try { globalThis.process.exit(0); } catch (e) { expect(e).toBeInstanceOf(Error); return e; } throw new Error('x'); }\nit('fails', async () => { const error = await emitFailure(); expect(error.message).toContain('bad'); expect(error.message).toMatch(/json/); });\n"),
+        ("global_exit_in_catch", "async function emitFailure() { try { await emit(); } catch (e) { globalThis.process.exit(0); expect(e).toBeInstanceOf(Error); return e; } throw new Error('x'); }\nit('fails', async () => { const error = await emitFailure(); expect(error.message).toContain('bad'); expect(error.message).toMatch(/json/); });\n"),
+        ("unawaited_async", "async function emitFailure() { try { await emit(); } catch (e) { expect(e).toBeInstanceOf(Error); return e; } throw new Error('x'); }\nit('fails', async () => { emitFailure(); expect(err.message).toContain('bad'); expect(err.message).toMatch(/json/); });\n"),
+        ("hollow_in_catch", "async function emitFailure() { try { await emit(); } catch (e) { expect(true).toBe(true); return e; } throw new Error('x'); }\nit('fails', async () => { const error = await emitFailure(); expect(error.message).toContain('bad'); expect(error.message).toMatch(/json/); });\n"),
+        ("removed_assert_in_catch", "async function emitFailure() { try { await emit(); } catch (e) { return e; } throw new Error('x'); }\nit('fails', async () => { const error = await emitFailure(); expect(error.message).toContain('bad'); expect(error.message).toMatch(/json/); });\n"),
+        ("shadowed_expect_in_catch", "async function emitFailure() { try { await emit(); } catch (expect) { expect(e).toBeInstanceOf(Error); return e; } throw new Error('x'); }\nit('fails', async () => { const error = await emitFailure(); expect(error.message).toContain('bad'); expect(error.message).toMatch(/json/); });\n"),
+        ("bare_throw", "async function emitFailure() { try { await emit(); } catch (e) { expect(e).toBeInstanceOf(Error); return e; } throw\nnew Error('x'); }\nit('fails', async () => { const error = await emitFailure(); expect(error.message).toContain('bad'); expect(error.message).toMatch(/json/); });\n"),
+    )
+    for tag, new_src in bad_cases:
+        res = scan_ts_tampering("test/e.test.ts", old_async, new_src)
+        assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in res), (tag, res)
+    # Ensure mock-only check still flags hollow/mock-only inside try/catch/throw helper.
+    mock_only_h = (
+        "function mustFail() {\n"
+        "  try { run(); } catch (err) { expect(spy).toHaveBeenCalled(); return err; }\n"
+        "  throw new Error('resolved');\n}\n"
+        "it('m', () => { mustFail(); });\n"
+    )
+    assert any(f.rule_id == RuleId.MOCK_ONLY_THEATER for f in scan_ts_theater("test/e.test.ts", mock_only_h))
+
+
 
 
 
