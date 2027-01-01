@@ -2304,6 +2304,35 @@ def _split_free_names_ok(init_free: set[str], root: str, ofn: ast.FunctionDef | 
             elif ocnt[nm] or ncnt[nm] or nm in old_mr1[1] or nm in new_mr1[1] or old_a.get(nm) != new_a.get(nm): return None
         else: q.extend(ob[2] - seen - {root})
     return frozenset(seen)
+def _stmt_has_mut(st: ast.stmt, t: set[str], b: set[str]) -> bool:
+    return _has_mut([st], t, b) or any(isinstance(nd, ast.AugAssign) and isinstance(nd.target, ast.Name) and nd.target.id in t for nd in ast.walk(st))
+def _split_local_targets(st: ast.stmt) -> set[str]:
+    out: set[str] = set()
+    for nd in ast.walk(st):
+        if isinstance(nd, (ast.For, ast.AsyncFor, ast.comprehension)): out.update(n.id for n in ast.walk(nd.target) if isinstance(n, ast.Name))
+        elif isinstance(nd, ast.withitem) and nd.optional_vars is not None: out.update(n.id for n in ast.walk(nd.optional_vars) if isinstance(n, ast.Name))
+        elif isinstance(nd, ast.ExceptHandler) and nd.name: out.add(nd.name)
+    return out
+def _split_pre_muts_ok(init_free: set[str], root: str, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, oi: int, lo: int, hi: int, std_blk: frozenset[str], ocnt: Counter[str], ncnt: Counter[str], old_a: dict[str, str], new_a: dict[str, str], old_mr1: tuple[bool, set[str]], new_mr1: tuple[bool, set[str]], sc_cache: dict[int, tuple[set[str], set[str], set[str]]] | None) -> bool:
+    seen_free: set[str] = set(); pending = set(init_free)
+    while True:
+        if pending:
+            if (fnm := _split_free_names_ok(pending, root, ofn, nfn, oi, lo, std_blk, ocnt, ncnt, old_a, new_a, old_mr1, new_mr1, sc_cache)) is None: return False
+            seen_free |= fnm
+        watch = seen_free | {root}
+        ot_a, ob_a = _alias_closure(watch, ofn.body[:oi]); nt_a, nb_a = _alias_closure(watch, nfn.body[:lo])
+        om = [st for st in ofn.body[:oi] if _stmt_has_mut(st, ot_a, ob_a)]
+        nm = [st for st in nfn.body[:lo] if _stmt_has_mut(st, nt_a, nb_a)]
+        if [ast.dump(s) for s in om] != [ast.dump(s) for s in nm]: return False
+        pending = (set().union(*(_split_val_names(s, std_blk) - _split_local_targets(s) for s in om)) - watch - ot_a - ob_a) if om else set()
+        if not pending: break
+    if _rebinds_names(nfn.body[lo:hi + 1], watch): return False
+    nt_hi, nb_hi = _alias_closure(watch, nfn.body[:hi + 1])
+    if any(_stmt_has_mut(st, nt_hi, nb_hi) for st in nfn.body[lo:hi + 1]): return False
+    if om:
+        ow_nms, nw_nms = frozenset(ot_a | ob_a), frozenset(nt_a | nb_a)
+        if [ast.dump(s) for s in ofn.body[:oi] if _stmt_has_mut(s, ot_a, ob_a) or _rebinds_names([s], ow_nms)] != [ast.dump(s) for s in nfn.body[:lo] if _stmt_has_mut(s, nt_a, nb_a) or _rebinds_names([s], nw_nms)]: return False
+    return True
 def _is_split_cls_eq(ms: _Sig, hit_w: set[str], o_eq_pairs: list[tuple[ast.expr, ast.expr]], ow: Counter[str], nw: Counter[str], old_tree: ast.Module, new_tree: ast.Module, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, old_a: dict[str, str], new_a: dict[str, str], old_mr1: tuple[bool, set[str]], new_mr1: tuple[bool, set[str]], old_std_blk: frozenset[str], new_std_blk: frozenset[str], old_dyn: bool, new_dyn: bool, na: int, oa: int, sa_cache: dict[tuple[int, int], tuple[Counter[str], set[str]]] | None, sc_cache: dict[int, tuple[set[str], set[str], set[str]]] | None, used_new: set[int]) -> bool:
     if ms[0] != "eq" or na < oa or old_mr1[0] or new_mr1[0] or old_dyn or new_dyn or len(hit_w) != 1: return False
     wop = next(iter(hit_w))
@@ -2364,12 +2393,7 @@ def _is_split_cls_eq(ms: _Sig, hit_w: set[str], o_eq_pairs: list[tuple[ast.expr,
             if not ok: continue
             lo, hi = min(used_idxs), max(used_idxs)
             init_free = set().union(*(_split_val_names(v, std_blk_all) for v in vals)) - {root}
-            if (free_names := _split_free_names_ok(init_free, root, ofn, nfn, oi, lo, std_blk_all, ocnt, ncnt, old_a, new_a, old_mr1, new_mr1, sc_cache)) is None: continue
-            watch = free_names | {root}
-            if _rebinds_names(nfn.body[lo:hi + 1], watch): continue
-            ot_a, ob_a = _alias_closure(watch, ofn.body); nt_a, nb_a = _alias_closure(watch, nfn.body)
-            if _has_mut(ofn.body, ot_a, ob_a) or _has_mut(nfn.body, nt_a, nb_a): continue
-            if any(isinstance(nd, ast.AugAssign) and isinstance(nd.target, ast.Name) and nd.target.id in ts for st_l, ts in ((ofn.body[:oi + 1], ot_a), (nfn.body[:hi + 1], nt_a)) for st in st_l for nd in ast.walk(st)): continue
+            if not _split_pre_muts_ok(init_free, root, ofn, nfn, oi, lo, hi, std_blk_all, ocnt, ncnt, old_a, new_a, old_mr1, new_mr1, sc_cache): continue
             used_new.update(used_idxs)
             return True
     return False
