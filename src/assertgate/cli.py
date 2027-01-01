@@ -248,9 +248,10 @@ def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: l
         return any(s in (nq, base_nq) or s.startswith((f"{nq}.", f"{base_nq}.")) for s in syms.get(dest_path, ()))
     _is_blocked = lambda dest_path, nq: _is_blk(dest_path, nq, blocked_mods, blocked_syms)
     _is_hard_blocked = lambda dest_path, nq: _is_blk(dest_path, nq, hard_mods, hard_syms)
+    _same_pm = lambda m: m[10] if len(m) > 10 else None
     pool: dict[object, list[tuple[str, str, tuple]]] = {}
     for dest_path, nq, sig, nm in sorted(added, key=lambda x: (x[0], x[1])):
-        pool.setdefault(sig, []).append((dest_path, nq, nm))
+        if _same_pm(nm) is None: pool.setdefault(sig, []).append((dest_path, nq, nm))
     suppressed: set[int] = set(); used: set[tuple[str, str]] = set()
     for del_path, finding, sig, dm in deleted:
         oa, ora, os_, osk, ot, ousk, o_ex, o_sk_sig = dm[:8]
@@ -269,8 +270,25 @@ def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: l
             _leaf = lambda sym: _DUP_SYM_RE.sub("", sym).rsplit(".", 1)[-1]
             _ge_m = lambda am, m: am[6] >= m[6] and am[0] >= m[0] and am[1] >= m[1] and am[2].total() >= m[2].total() and all(am[8][i] >= m[8][i] for i in range(3))
             _has_chk = lambda m: (m[0] + m[1]) > 0 or (len(m) > 8 and m[8][0] > 0)
-            cond_items = sorted([(dest_p, nq, m) for dest_p, nq, _, m in added if (dest_p, nq) not in used and not _is_hard_blocked(dest_p, nq) and m[4] == 0 and _cond_ok(m) and _has_chk(m)], key=lambda x: (x[0], x[1]))
-            clean_items = sorted([(dest_p, nq, m) for dest_p, nq, _, m in added if (dest_p, nq) not in used and not _is_blocked(dest_p, nq) and m[3] == 0 and m[4] == 0 and m[5] == 0 and _has_chk(m)], key=lambda x: (x[0], x[1]))
+            same_mod_clean: dict[tuple[str, object], list[tuple]] = {}
+            for dest_p, nq, _, m in added:
+                if (sp := _same_pm(m)) is not None and not _is_blocked(dest_p, nq) and m[3] == 0 and m[4] == 0 and m[5] == 0 and _has_chk(m):
+                    same_mod_clean.setdefault((dest_p, sp), []).append(m)
+            by_dp_pm: dict[tuple[str, object], list[tuple]] = {}
+            for entry in rem_del:
+                if (sp := _same_pm(entry[2])) is not None: by_dp_pm.setdefault((entry[0], sp), []).append(entry)
+            pm_demoted: set[int] = set()
+            for key, grp in by_dp_pm.items():
+                if not (sf_adds := same_mod_clean.get(key)): continue
+                sf_dt = [_del_fb(m) for _, _, m in grp]; sf_at = [_add_tot(m) for m in sf_adds]
+                if sum(t[0] for t in sf_at) >= sum(t[0] for t in sf_dt) and sum(t[1] for t in sf_at) >= sum(t[1] for t in sf_dt) and sum(t[2] for t in sf_at) >= sum(t[2] for t in sf_dt):
+                    pm_demoted.update(id(fn) for _, fn, _ in grp)
+            if pm_demoted:
+                demote_ids.update(pm_demoted)
+                rem_del = [e for e in rem_del if id(e[1]) not in pm_demoted]
+        if rem_del:
+            cond_items = sorted([(dest_p, nq, m) for dest_p, nq, _, m in added if _same_pm(m) is None and (dest_p, nq) not in used and not _is_hard_blocked(dest_p, nq) and m[4] == 0 and _cond_ok(m) and _has_chk(m)], key=lambda x: (x[0], x[1]))
+            clean_items = sorted([(dest_p, nq, m) for dest_p, nq, _, m in added if _same_pm(m) is None and (dest_p, nq) not in used and not _is_blocked(dest_p, nq) and m[3] == 0 and m[4] == 0 and m[5] == 0 and _has_chk(m)], key=lambda x: (x[0], x[1]))
             paired_add: set[tuple[str, str]] = set(); paired_cond: set[tuple[str, str]] = set(); dt = []
             for dp, fn, m in rem_del:
                 leaf = _leaf(fn.symbol)
@@ -283,7 +301,7 @@ def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: l
             del_checks, del_raises, del_strong = sum(t[0] for t in dt), sum(t[1] for t in dt), sum(t[2] for t in dt)
             at = [_add_tot(m) for _, _, m in clean_items]
             add_checks, add_raises, add_strong = sum(t[0] for t in at), sum(t[1] for t in at), sum(t[2] for t in at)
-            if (add_checks > 0 or bool(paired_cond)) and add_checks >= del_checks and add_raises >= del_raises and add_strong >= del_strong: demote_ids = {id(fn) for _, fn, _ in rem_del}
+            if (add_checks > 0 or bool(paired_cond)) and add_checks >= del_checks and add_raises >= del_raises and add_strong >= del_strong: demote_ids.update(id(fn) for _, fn, _ in rem_del)
     if suppressed or demote_ids:
         report.findings = [Finding(f.rule_id, Severity.WARNING, f.path, f.line, f.message, f.symbol) if id(f) in demote_ids else f for f in report.findings if id(f) not in suppressed]
 

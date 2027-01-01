@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from assertgate import __version__
 from assertgate.cli import format_report, main, run_scan
-from assertgate.models import RuleId
+from assertgate.models import RuleId, Severity
 from assertgate.rules import compute_test_ast_hash
 
 def _git(repo: Path, *args: str) -> str:
@@ -774,3 +774,82 @@ def test_preset_empty_catch_and_except_cli_and_scan(tmp_path: Path) -> None:
             "<module>.py_env": (RuleId.SRC_TEST_BACKDOOR, Severity.ERROR),
             "<module>.tsEnv": (RuleId.SRC_TEST_BACKDOOR, Severity.ERROR),
         }, by_sym
+
+def test_same_file_cond_pytestmark_rename_and_bypasses(tmp_path: Path) -> None:
+    hdr = "import pytest, shutil\npytestmark = [pytest.mark.ml_ocr, pytest.mark.skipif(shutil.which('tesseract') is None, reason='tesseract missing')]\n"
+    old_ok = hdr + "@pytest.mark.parametrize('scale', [3.0, 4.0])\n@pytest.mark.parametrize('orient', [0, 90])\ndef test_old(scale, orient):\n    assert run(scale, orient) == 1\n    assert check(scale) == 2\n"
+    new_ok = (
+        "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='updated prose')\n"
+        "@pytest.mark.parametrize('scale', [3.0, 4.0])\n@pytest.mark.parametrize('orient', [0, 90])\n"
+        "@pytest.mark.parametrize(('ovr', 'exp'), [pytest.param({}, True, id='default'), pytest.param({'e': False}, False, id='est')])\n"
+        "def test_new(scale, orient, ovr, exp):\n    assert run(scale, orient, ovr) == (1 if exp else 0)\n    assert check(scale) == 2\n"
+    )
+    r_std = _scan_commit(tmp_path / "pm_ok", {"tests/test_pm.py": old_ok}, {"tests/test_pm.py": new_ok})
+    assert [(f.rule_id, f.severity) for f in r_std.findings] == [(RuleId.ASSERTION_DELETED, Severity.WARNING)], r_std.findings
+    pb, ph = _repo_commit_diff(tmp_path / "pm_str", {"tests/test_pm.py": old_ok}, {"tests/test_pm.py": new_ok})
+    pdiff = _git(tmp_path / "pm_str", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", pb, ph, "--")
+    r_str = run_scan(pdiff, base_ref=pb, head_ref=ph, repo_dir=tmp_path / "pm_str", preset="strict")
+    assert _del_errors(r_str), r_str.findings
+    r_leak = _scan_commit(
+        tmp_path / "pm_leak",
+        {"tests/test_pm.py": old_ok, "tests/test_other.py": "def test_other_old():\n    assert calc(1) == 1\n    assert calc(2) == 2\n"},
+        {"tests/test_pm.py": new_ok, "tests/test_other.py": "def test_other_keep(v):\n    assert calc(v) == 0\n"},
+    )
+    assert any(f.path == "tests/test_other.py" and f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in r_leak.findings), r_leak.findings
+    r_cross = _scan_commit(
+        tmp_path / "pm_cross",
+        {"tests/test_a.py": "def test_plain():\n    assert run(1) == 1\n    assert check(1) == 2\n", "tests/test_b.py": hdr + "def test_b0():\n    assert run(0) == 0\n"},
+        {"tests/test_a.py": None, "tests/test_b.py": hdr + "def test_b0():\n    assert run(0) == 0\ndef test_moved():\n    assert run(1) == 1\n    assert check(1) == 2\n"},
+    )
+    assert _del_errors(r_cross), r_cross.findings
+    base_single = "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\ndef test_old():\n    assert run(1) == 1\n    assert check(1) == 2\n"
+    for tag, dst in (
+        ("changed_cond", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('ruby') is None, reason='missing')\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("added_skipif", "import pytest, shutil\npytestmark = [pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing'), pytest.mark.skipif(shutil.which('git') is None, reason='git')]\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("uncond_skip", "import pytest, shutil\npytestmark = pytest.mark.skip(reason='off')\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("blank_reason", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='   ')\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("pm_append", "import pytest, shutil\npytestmark = [pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')]\npytestmark.append(pytest.mark.skip(reason='off'))\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("multi_pm", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("fewer_asserts", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\ndef test_new():\n    assert run(2) == 2\n"),
+        ("mock_only", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\ndef test_new(m):\n    m.assert_called_once()\n    m.assert_called()\n"),
+        ("mut_cond_root", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\ndef test_new(monkeypatch):\n    monkeypatch.setattr(shutil, 'which', lambda _: None)\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("shadow_imp", "import pytest\nfrom fake_pkg import shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("fn_skip_added", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.skipif(shutil.which('git') is None, reason='git')\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+    ):
+        assert _del_errors(_scan_commit(tmp_path / f"pm_{tag}", {"tests/test_pm.py": base_single}, {"tests/test_pm.py": dst})), tag
+    local_old = "import pytest\ndef has_ocr():\n    return True\npytestmark = pytest.mark.skipif(not has_ocr(), reason='ocr')\ndef test_old():\n    assert run(1) == 1\n    assert check(1) == 2\n"
+    local_new = "import pytest\ndef has_ocr():\n    return False\npytestmark = pytest.mark.skipif(not has_ocr(), reason='ocr')\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"
+    assert _del_errors(_scan_commit(tmp_path / "pm_local_def", {"tests/test_pm.py": local_old}, {"tests/test_pm.py": local_new}))
+    raise_old = "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\ndef test_old():\n    with pytest.raises(ValueError):\n        run(1)\n"
+    raise_new = "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"
+    assert _del_errors(_scan_commit(tmp_path / "pm_drop_raise", {"tests/test_pm.py": raise_old}, {"tests/test_pm.py": raise_new}))
+    pp_old = "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.parametrize(('a', 'b'), [(1, 2), (3, 4)])\ndef test_old(a, b):\n    assert run(a, b) == 1\n"
+    for tag, pp_new in (
+        ("pp_marks", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.parametrize(('a', 'b'), [pytest.param(1, 2, id='x'), pytest.param(3, 4, id='y', marks=pytest.mark.slow)])\ndef test_new(a, b):\n    assert run(a, b) == 2\n"),
+        ("pp_dup_id", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.parametrize(('a', 'b'), [pytest.param(1, 2, id='x'), pytest.param(1, 2, id='y')])\ndef test_new(a, b):\n    assert run(a, b) == 2\n"),
+        ("pp_mut", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.parametrize(('a', 'b'), [pytest.param(1, 2, id='x'), pytest.param(3, 4, id='y')])\ndef test_new(a, b):\n    pytest.param = fake_param\n    assert run(a, b) == 2\n"),
+    ):
+        assert _del_errors(_scan_commit(tmp_path / f"pm_{tag}", {"tests/test_pm.py": pp_old}, {"tests/test_pm.py": pp_new})), tag
+    r_multi = _scan_commit(
+        tmp_path / "pm_multi_file",
+        {"tests/test_pm.py": old_ok, "tests/test_norm.py": "def test_norm_old():\n    assert calc(1) == 1\n    assert calc(2) == 2\n"},
+        {"tests/test_pm.py": new_ok, "tests/test_norm.py": "def test_norm_new():\n    assert calc(3) == 3\n    assert calc(4) == 4\n"},
+    )
+    assert not _del_errors(r_multi) and {(f.path, f.severity) for f in r_multi.findings} == {("tests/test_pm.py", Severity.WARNING), ("tests/test_norm.py", Severity.WARNING)}, r_multi.findings
+    for tag, dst in (
+        ("opaque_var", "import pytest, shutil\n_m = pytest.mark.skip(reason='off')\npytestmark = [_m, pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')]\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("opaque_call", "import pytest, shutil\ndef _mk():\n    return pytest.mark.skip(reason='off')\npytestmark = [_mk(), pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')]\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("opaque_imp", "import pytest, shutil\nfrom tests.marks import skip_all\npytestmark = [skip_all, pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')]\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("mut_pytest_mark", "import pytest, shutil\npytest.mark.ml_ocr = pytest.mark.skip(reason='off')\npytestmark = [pytest.mark.ml_ocr, pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')]\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+    ):
+        assert _del_errors(_scan_commit(tmp_path / f"pm_{tag}", {"tests/test_pm.py": base_single}, {"tests/test_pm.py": dst})), tag
+    pp1_old = "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.parametrize('a', [1, 2])\ndef test_old(a):\n    assert run(a) == 1\n"
+    pp1_ok = "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.parametrize('a', [pytest.param(1, id='x'), pytest.param(2, id='y')])\ndef test_new(a):\n    assert run(a) == 2\n"
+    assert not _del_errors(_scan_commit(tmp_path / "pm_pp1_ok", {"tests/test_pm.py": pp1_old}, {"tests/test_pm.py": pp1_ok}))
+    for tag, pp1_new in (
+        ("pp1_mut_dup", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.parametrize('a', [pytest.param(1, id='x'), pytest.param(1, id='y')])\ndef test_new(a):\n    pytest.param = fake_param\n    assert run(a) == 2\n"),
+        ("pp1_mut_marks", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.parametrize('a', [pytest.param(1, id='x'), pytest.param(2, id='y', marks=my_skip)])\ndef test_new(a):\n    pytest.param = fake_param\n    assert run(a) == 2\n"),
+        ("pp1_mixed_dup", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.parametrize('a', [1, pytest.param(1, id='x')])\ndef test_new(a):\n    assert run(a) == 2\n"),
+        ("pp1_marks", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.parametrize('a', [pytest.param(1, id='x'), pytest.param(2, id='y', marks=my_skip)])\ndef test_new(a):\n    assert run(a) == 2\n"),
+    ):
+        assert _del_errors(_scan_commit(tmp_path / f"pm_{tag}", {"tests/test_pm.py": pp1_old}, {"tests/test_pm.py": pp1_new})), tag
