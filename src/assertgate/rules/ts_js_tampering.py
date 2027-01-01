@@ -1122,37 +1122,202 @@ def _skip_const_scope(toks: list[Tok], s: int, e: int, m: dict[int, int], rm: di
     bad = {nm for nm, cnt in c_cnt.items() if cnt > 1} | shadow
     cur_env = {k: v for k, v in outer_env.items() if k not in decls and k not in shadow}
     return True, cur_env, [(di, nm, rhs) for di, nm, rhs in c_cands if nm not in bad], uninit_lex
+_FC_UNSAFE_TOKS = frozenset({"eval", "Function", "with", "globalThis", "Proxy", "Reflect", "defineProperty", "defineProperties", "setPrototypeOf", "assign", "stubEnv", "unstubAllEnvs", "prototype", "__proto__"})
+_FC_LIT_IDS = frozenset({"true", "false", "null", "undefined", "NaN", "Infinity"})
+_FC_BAD_KW = frozenset({"new", "delete", "await", "yield", "import", "function", "class", "this", "super", "arguments"})
+_FC_BAD_OPS = frozenset(_INC_ASSIGN_OPS | {"=>", "?", ":", ",", ";"})
+_FC_SKIP_KW = frozenset({"skipIf", "runIf"})
+def _fc_has_skip(toks: list[Tok], s: int, e: int) -> bool:
+    return any(t.kind == "id" and t.val in _FC_SKIP_KW for t in toks[s:e])
+def _fc_lit_tok_ok(ts: list[Tok]) -> bool:
+    return (len(ts) == 1 and (ts[0].kind in ("str", "num") or (ts[0].kind == "id" and ts[0].val in _FC_LIT_IDS))) or (len(ts) == 2 and ts[0].kind == "op" and ts[0].val in ("-", "+") and ts[1].kind == "num")
+def _fc_lit_map_ok(rhs: list[Tok]) -> str | None:
+    if len(rhs) < 6 or rhs[0].kind != "id" or rhs[0].val != "new" or rhs[1].kind != "id" or rhs[1].val not in ("Map", "Set") or rhs[2].val != "(" or rhs[-1].val != ")": return None
+    rm = match_delims(rhs)
+    if rm.get(2) != len(rhs) - 1 or rhs[3].val != "[" or rm.get(3) != len(rhs) - 2: return None
+    is_map = rhs[1].val == "Map"
+    for a, b in _arg_bounds(rhs, 3, rm[3], rm, False):
+        if a >= b: continue
+        if not is_map:
+            if not _fc_lit_tok_ok(rhs[a:b]): return None
+        elif rhs[a].val != "[" or rm.get(a) != b - 1 or len(pr := _arg_bounds(rhs, a, b - 1, rm, False)) != 2 or not _fc_lit_tok_ok(rhs[pr[0][0]:pr[0][1]]) or not _fc_lit_tok_ok(rhs[pr[1][0]:pr[1][1]]):
+            return None
+    return rhs[1].val
+def _fc_pure_expr(expr: list[Tok]) -> tuple[bool, set[str]]:
+    if not expr: return False, set()
+    roots: set[str] = set(); open_tpl = 0
+    for i, t in enumerate(expr):
+        if t.kind == "tpl": continue
+        if t.val == "{" and i > 0 and expr[i - 1].kind == "tpl": open_tpl += 1; continue
+        if t.val == "}" and open_tpl: open_tpl -= 1; continue
+        if t.val in ("{", "}") or (t.kind in ("op", "punc") and t.val in _FC_BAD_OPS) or (t.kind == "id" and t.val in _FC_UNSAFE_TOKS) or _plain_str_lit(t) in _FC_UNSAFE_TOKS: return False, set()
+        if t.val == "(" and i > 0 and ((expr[i - 1].kind == "id" and expr[i - 1].val != "typeof") or expr[i - 1].val in ("]", ")")): return False, set()
+        if t.kind == "id" and (i == 0 or expr[i - 1].val not in (".", "?.")):
+            if t.val in _FC_BAD_KW: return False, set()
+            if t.val != "typeof" and t.val not in _FC_LIT_IDS: roots.add(t.val)
+    return (open_tpl == 0), roots
+def _fc_env(toks: list[Tok], m: dict[int, int], is_ts: bool) -> dict[str, object]:
+    n = len(toks)
+    if _assert_globals_mutated(toks, m, is_ts) or any((t.kind == "id" and t.val in _FC_UNSAFE_TOKS) or _plain_str_lit(t) in _FC_UNSAFE_TOKS for t in toks): return {"unsafe": True}
+    all_top: set[str] = set(); bad_top: set[str] = set(); top_cnt: Counter[str] = Counter()
+    consts: dict[str, list[Tok]] = {}; lit_maps: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {}; decl_idx: dict[str, int] = {}; i = 0
+    while i < n:
+        t = toks[i]; bare = t.kind == "id" and _is_bare(toks, i)
+        is_exp = bare and t.val == "export"
+        di = i + 1 + (i + 1 < n and toks[i + 1].val == "default") if is_exp else i
+        if is_exp and (di >= n or toks[di].kind != "id" or toks[di].val not in ("const", "let", "var", "function", "class")): i += 1; continue
+        dt = toks[di] if di < n else t
+        if bare and not is_exp and dt.val == "import":
+            j = di + 1
+            while j < n and toks[j].val != ";" and not (j > di and toks[j].line > toks[j - 1].line and toks[j - 1].val not in (",", "{", "from")):
+                if toks[j].kind == "id" and toks[j].val not in ("type", "from", "as") and (j == di + 1 or toks[j - 1].val in (",", "{", "as")): all_top.add(toks[j].val); bad_top.add(toks[j].val)
+                if toks[j].val == "from": j = _stmt_rhs_end(toks, j + 1, n, m, is_ts); break
+                j += 1
+            i = max(i + 1, j + (j < n and toks[j].val == ";")); continue
+        if (is_exp or bare) and dt.kind == "id" and dt.val in ("const", "let", "var") and di + 1 < n and toks[di + 1].val != ":" and not (dt.val == "const" and di > 0 and toks[di - 1].kind == "id" and toks[di - 1].val == "as"):
+            k, re_ = di + 1, di + 1
+            while k < n:
+                is_pat = toks[k].val in ("{", "[") and k in m
+                if not is_pat and toks[k].kind != "id": break
+                pe = m[k] + 1 if is_pat else k + 1
+                q = _skip_type(toks, pe, n, m, is_ts, ("=", ";", ","))
+                re_ = _stmt_rhs_end(toks, q + 1, n, m, is_ts) if q + 1 < n and toks[q].val == "=" else q
+                for nm, _ in _pattern_ids(toks, k, pe, m, is_ts):
+                    all_top.add(nm); top_cnt[nm] += 1
+                    if is_exp or top_cnt[nm] > 1 or dt.val != "const" or is_pat or q >= n or toks[q].val != "=": bad_top.add(nm)
+                    else:
+                        rhs = toks[q + 1 : re_]; consts[nm] = rhs; decl_idx[nm] = k
+                        if (mk := _fc_lit_map_ok(rhs)) is not None: lit_maps[nm] = (mk, tuple((x.kind, x.val) for x in rhs))
+                if re_ < n and toks[re_].val == ",": k = re_ + 1; continue
+                break
+            i = max(i + 1, re_ + (re_ < n and toks[re_].val == ";")); continue
+        if (is_exp or bare) and dt.kind == "id" and dt.val in ("function", "class"):
+            ni = di + 1 + (di + 1 < n and toks[di + 1].val == "*")
+            if ni < n and toks[ni].kind == "id": all_top.add(toks[ni].val); bad_top.add(toks[ni].val)
+            i = max(i + 1, _skip_stmt_body(toks, di, n, m, is_ts)); continue
+        if t.val == "{" and i in m:
+            for k in range(i + 1, m[i]):
+                if toks[k].kind == "id" and toks[k].val == "var" and _is_bare(toks, k) and k + 1 < m[i]:
+                    for a, b, _, _ in _walk_decls(toks, k, m[i], m, is_ts)[0]:
+                        for nm, _ in _pattern_ids(toks, a, a + 1 if a == b else b + 1, m, is_ts): all_top.add(nm); bad_top.add(nm)
+                elif toks[k].kind == "id" and toks[k].val == "function" and _is_bare(toks, k) and (ni := k + 1 + (k + 1 < m[i] and toks[k + 1].val == "*")) < m[i] and toks[ni].kind == "id":
+                    all_top.add(toks[ni].val); bad_top.add(toks[ni].val)
+            i = m[i] + 1; continue
+        i += 1
+    mut = set(_file_mutated_names(toks, m, is_ts))
+    for i, t in enumerate(toks):
+        if t.kind != "id" or not _is_bare(toks, i): continue
+        if i > 0 and ((toks[i - 1].kind == "id" and toks[i - 1].val == "delete" and _is_bare(toks, i - 1)) or (toks[i - 1].kind == "op" and toks[i - 1].val in ("++", "--"))): mut.add(t.val)
+        is_decl = decl_idx.get(t.val) == i
+        if not is_decl:
+            k = i + 1
+            while k < n:
+                if toks[k].val in (".", "?.") and k + 1 < n and toks[k + 1].kind == "id": k += 2
+                elif toks[k].val == "[" and k in m: k = m[k] + 1
+                else: break
+            if k < n and toks[k].val in _INC_ASSIGN_OPS: mut.add(t.val)
+        if t.val == "process" and i + 2 < n and ((toks[i + 1].val in (".", "?.") and toks[i + 2].kind == "id" and toks[i + 2].val == "env") or (toks[i + 1].val == "[" and _plain_str_lit(toks[i + 2]) == "env")):
+            ae = i + 3 + (toks[i + 1].val == "[")
+            if not (ae + 1 < n and toks[ae].val in (".", "?.") and toks[ae + 1].kind == "id"): mut.add("process")
+        if t.val in lit_maps and not is_decl and not (i + 3 < n and toks[i + 1].val == "." and toks[i + 2].kind == "id" and toks[i + 2].val in ("get", "has") and toks[i + 3].val == "("):
+            bad_top.add(t.val)
+    return {"unsafe": False, "all_top": all_top, "bad_top": bad_top, "consts": consts, "lit_maps": lit_maps, "mut": mut}
+def _fc_check_roots(roots: set[str], old_fc: dict[str, object], new_fc: dict[str, object], encl_sh: frozenset[str], seen: set[str], subst: dict[str, list[Tok]], depth: int) -> bool:
+    if depth > 8: return False
+    all_t = old_fc["all_top"] | new_fc["all_top"]  # type: ignore[operator]
+    bad_u = old_fc["bad_top"] | new_fc["bad_top"] | old_fc["mut"] | new_fc["mut"]  # type: ignore[operator]
+    for nm in roots:
+        if nm in _FC_LIT_IDS: continue
+        if nm in encl_sh: return False
+        if nm == "process":
+            if nm in (all_t | old_fc["mut"] | new_fc["mut"]): return False  # type: ignore[operator]
+            continue
+        if nm in seen or nm in bad_u: return False
+        orhs, nrhs = old_fc["consts"].get(nm), new_fc["consts"].get(nm)  # type: ignore[attr-defined]
+        if orhs is None or nrhs is None or [(x.kind, x.val) for x in orhs] != [(x.kind, x.val) for x in nrhs]: return False
+        seen.add(nm)
+        if len(orhs) >= 6 and orhs[0].kind == "id" and orhs[1].val == "." and orhs[2].kind == "id" and orhs[2].val in ("get", "has") and orhs[3].val == "(" and orhs[-1].val == ")" and match_delims(orhs).get(3) == len(orhs) - 1:
+            mnm = orhs[0].val; om, nm_ = old_fc["lit_maps"].get(mnm), new_fc["lit_maps"].get(mnm)  # type: ignore[attr-defined]
+            if mnm in encl_sh or mnm in bad_u or om is None or om != nm_ or om[0] in (all_t | old_fc["mut"] | new_fc["mut"]): return False  # type: ignore[operator]
+            arg_end = len(orhs) - 2 if len(orhs) > 5 and orhs[-2].val == "," else len(orhs) - 1
+            ok, aroots = _fc_pure_expr(orhs[4:arg_end])
+            if not ok or not (aroots - _FC_LIT_IDS) or not _fc_check_roots(aroots, old_fc, new_fc, encl_sh, seen, subst, depth + 1): return False
+        else:
+            ok, proots = _fc_pure_expr(orhs)
+            if not ok or not _fc_check_roots(proots, old_fc, new_fc, encl_sh, seen, subst, depth + 1): return False
+            subst[nm] = orhs
+        seen.discard(nm)
+    return True
+def _fc_subst(expr: list[Tok], subst: dict[str, list[Tok]], depth: int = 0) -> list[Tok] | None:
+    if depth > 8 or len(expr) > 128: return None
+    out: list[Tok] = []; changed = False
+    for i, t in enumerate(expr):
+        if t.kind == "id" and t.val in subst and (i == 0 or expr[i - 1].val not in (".", "?.")): out.extend([Tok("punc", "(", 0, 0), *subst[t.val], Tok("punc", ")", 0, 0)]); changed = True
+        else: out.append(t)
+    return None if len(out) > 128 else (_fc_subst(out, subst, depth + 1) if changed else out)
+def _ts_same_fc_sig(csig: _CondSig, eff_skip: int, eff_u_sk: int, hdr_ok: bool, encl_sh: frozenset[str], old_fc: dict[str, object], new_fc: dict[str, object]) -> _CondSig | None:
+    if hdr_ok or not csig or eff_u_sk != 0 or eff_skip != len(csig) or old_fc["unsafe"] or new_fc["unsafe"]: return None
+    for mod, ctoks in csig:
+        if mod not in _FC_SKIP_KW or not ctoks: return None
+        expr = [Tok(k, v, 0, i) for i, (k, v) in enumerate(ctoks)]
+        ok, roots = _fc_pure_expr(expr); subst: dict[str, list[Tok]] = {}
+        if not ok or not _fc_check_roots(roots, old_fc, new_fc, encl_sh, set(), subst, 0): return None
+        if (folded := _fc_subst(expr, subst)) is None or _eval_skip_cond(folded) != "cond": return None
+    return csig
+def _encl_scope_decls(toks: list[Tok], s: int, e: int, m: dict[int, int], rm: dict[int, int], is_ts: bool) -> frozenset[str]:
+    if not _fc_has_skip(toks, s, e): return frozenset()
+    decls: set[str] = set(); i = s; d = 0
+    while i < e:
+        t = toks[i]
+        if t.val == "{" and _fn_body_params(toks, i, s, e, m, rm, is_ts) is not None: i = m[i] + 1; continue
+        bare = t.kind == "id" and _is_bare(toks, i)
+        if bare and ((d == 0 and t.val in ("const", "let", "var")) or (d > 0 and t.val == "var")) and i + 1 < e and toks[i + 1].val != ":":
+            k = i + 1
+            while k < e:
+                is_pat = toks[k].val in ("{", "[") and k in m and m[k] < e
+                if not is_pat and toks[k].kind != "id": break
+                pe = m[k] + 1 if is_pat else k + 1
+                decls.update(nm for nm, _ in _pattern_ids(toks, k, pe, m, is_ts))
+                q = _skip_type(toks, pe, e, m, is_ts, ("=", ";", ",", "}"))
+                re_ = _stmt_rhs_end(toks, q + 1, e, m, is_ts) if q + 1 < e and toks[q].val == "=" else q
+                if re_ < e and toks[re_].val == ",": k = re_ + 1; continue
+                break
+        elif bare and d == 0 and t.val in ("function", "class"):
+            ni = i + 1 + (i + 1 < e and toks[i + 1].val == "*")
+            if ni < e and toks[ni].kind == "id": decls.add(toks[ni].val)
+        d += (1 if t.val == "{" else -1) if t.kind == "punc" and t.val in ("{", "}") else 0; i += 1
+    return frozenset(decls)
 def _collect_tests(toks: list[Tok], m: dict[int, int], is_ts: bool, reasoned: set[int], only_reasoned: set[int]):
-    out, counts, cond_suites, meta, th_map = {}, Counter(), {}, {}, {}; rm = {v: k for k, v in m.items()}; blk_h = _assert_globals_mutated(toks, m, is_ts); fmut = set() if blk_h else _file_mutated_names(toks, m, is_ts); top_h = _collect_outer_helpers(toks, 0, len(toks), m, is_ts, None, fmut, blk_h)
-    def _walk(s: int, e: int, prefix: tuple[str, ...], inh_skip: int, inh_cond: _CondSig, inh_uncond_sk: int, outer_h: _H_TYPE, outer_env: _SkipEnv, shadow: frozenset[str] = frozenset(), for_ctx: _ForCtx | None = None) -> None:
-        has_skip, cur_env, c_items, uninit_lex = _skip_const_scope(toks, s, e, m, rm, is_ts, outer_env, shadow); c_pos = 0; idx = s
+    out, counts, cond_suites, meta, th_map, encl_map = {}, Counter(), {}, {}, {}, {}; rm = {v: k for k, v in m.items()}; blk_h = _assert_globals_mutated(toks, m, is_ts); fmut = set() if blk_h else _file_mutated_names(toks, m, is_ts); top_h = _collect_outer_helpers(toks, 0, len(toks), m, is_ts, None, fmut, blk_h)
+    def _walk(s: int, e: int, prefix: tuple[str, ...], inh_skip: int, inh_cond: _CondSig, inh_uncond_sk: int, outer_h: _H_TYPE, outer_env: _SkipEnv, shadow: frozenset[str] = frozenset(), for_ctx: _ForCtx | None = None, encl_decls: frozenset[str] = frozenset()) -> None:
+        has_skip, cur_env, c_items, uninit_lex = _skip_const_scope(toks, s, e, m, rm, is_ts, outer_env, shadow); cur_ed = encl_decls | shadow | (_encl_scope_decls(toks, s, e, m, rm, is_ts) if s > 0 else frozenset()); c_pos = 0; idx = s
         while idx < e:
             while c_pos < len(c_items) and c_items[c_pos][0] < idx: cdi, cnm, crhs = c_items[c_pos]; cur_env[cnm] = _resolve_skip_env(crhs, cur_env, uninit_lex, cdi); c_pos += 1
             if for_ctx is None and (fp := _parse_for_of(toks, idx, e, m, is_ts)) is not None:
                 fctx, fbs, fbe, idx = fp
-                _walk(fbs, fbe, prefix, inh_skip, inh_cond, inh_uncond_sk, {k: (None if k == fctx[0] else v) for k, v in outer_h.items()} if fctx[0] in outer_h else outer_h, cur_env, frozenset({fctx[0]}), fctx); continue
+                _walk(fbs, fbe, prefix, inh_skip, inh_cond, inh_uncond_sk, {k: (None if k == fctx[0] else v) for k, v in outer_h.items()} if fctx[0] in outer_h else outer_h, cur_env, frozenset({fctx[0]}), fctx, cur_ed); continue
             if (p := _parse_tcall(toks, idx, m, is_ts, cur_env)) is None:
-                if outer_h or has_skip:
+                if outer_h or has_skip or _fc_has_skip(toks, idx, e):
                     t0 = toks[idx]; bare0 = t0.kind == "id" and _is_bare(toks, idx)
                     if bare0 and t0.val == "catch":
                         b0, c_sh = idx + 1, set()
                         if b0 < e and toks[b0].val == "(" and b0 in m and m[b0] < e:
                             pe = _skip_type(toks, b0 + 2, m[b0], m, is_ts, (")",)) if b0 + 1 < m[b0] and toks[b0 + 1].kind == "id" else (m[b0] + 1 if b0 + 1 < m[b0] and toks[b0 + 1].val in ("{", "[") and (b0 + 1) in m and m[b0 + 1] < m[b0] else b0 + 1)
                             c_sh = {nm for nm, _ in _pattern_ids(toks, b0 + 1, pe, m, is_ts)}; b0 = m[b0] + 1
-                        if b0 < e and toks[b0].val == "{" and b0 in m and m[b0] < e: _walk(b0 + 1, m[b0], prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, frozenset(c_sh), for_ctx); idx = m[b0] + 1; continue
+                        if b0 < e and toks[b0].val == "{" and b0 in m and m[b0] < e: _walk(b0 + 1, m[b0], prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, frozenset(c_sh), for_ctx, cur_ed); idx = m[b0] + 1; continue
                     if bare0 and t0.val == "for" and (fp0 := idx + 1 + (idx + 1 < e and toks[idx + 1].kind == "id" and toks[idx + 1].val == "await")) < e and toks[fp0].val == "(" and fp0 in m and m[fp0] < e:
                         f_sh = frozenset(nm for a, b, _, _ in (_walk_decls(toks, fp0 + 1, m[fp0], m, is_ts)[0] if fp0 + 1 < m[fp0] and toks[fp0 + 1].kind == "id" and toks[fp0 + 1].val in ("const", "let", "var") else ()) for nm, _ in _pattern_ids(toks, a, a + 1 if a == b else b + 1, m, is_ts))
                         if (b0 := m[fp0] + 1) < e:
-                            if toks[b0].val == "{" and b0 in m and m[b0] < e: _walk(b0 + 1, m[b0], prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, f_sh, for_ctx); idx = m[b0] + 1; continue
-                            ne = _skip_stmt_body(toks, b0, e, m, is_ts); _walk(b0, ne, prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, f_sh, for_ctx); idx = ne; continue
+                            if toks[b0].val == "{" and b0 in m and m[b0] < e: _walk(b0 + 1, m[b0], prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, f_sh, for_ctx, cur_ed); idx = m[b0] + 1; continue
+                            ne = _skip_stmt_body(toks, b0, e, m, is_ts); _walk(b0, ne, prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, f_sh, for_ctx, cur_ed); idx = ne; continue
                     if _is_arrow_start(toks, idx, s, e, m, is_ts) and (cb := _extract_cb(toks, idx, e, m, is_ts, True)) is not None:
                         c_sh = _cb_shadow_params(toks, idx, e, cb, m, is_ts)
-                        if cb[0] > 0 and toks[cb[0] - 1].val == "=>": ce = _concise_end(toks, cb[0], cb[1], m, is_ts); _walk(cb[0], ce, prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, c_sh, for_ctx); idx = ce; continue
-                        _walk(cb[0], cb[1], prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, c_sh, for_ctx); idx = cb[2]; continue
+                        if cb[0] > 0 and toks[cb[0] - 1].val == "=>": ce = _concise_end(toks, cb[0], cb[1], m, is_ts); _walk(cb[0], ce, prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, c_sh, for_ctx, cur_ed); idx = ce; continue
+                        _walk(cb[0], cb[1], prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, c_sh, for_ctx, cur_ed); idx = cb[2]; continue
                     if (fps := _fn_body_params(toks, idx, s, e, m, rm, is_ts)) is not None:
-                        _walk(idx + 1, m[idx], prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, frozenset(fps), for_ctx); idx = m[idx] + 1; continue
+                        _walk(idx + 1, m[idx], prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, frozenset(fps), for_ctx, cur_ed); idx = m[idx] + 1; continue
                     if (ne := _non_suite_end(toks, idx, e, m, is_ts)) is not None:
-                        _walk(idx + 1, ne, prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, frozenset(), for_ctx); idx = ne; continue
+                        _walk(idx + 1, ne, prefix, inh_skip, inh_cond, inh_uncond_sk, {}, cur_env, frozenset(), for_ctx, cur_ed); idx = ne; continue
                 idx += 1; continue
             hdr_idx = idx; kind, name, (bs, be), idx, own_skip, hdr_ln, own_cond, own_uncond_sk, cb_meta = p
             hdr_ok = _is_allowed(hdr_ln, reasoned, only_reasoned); own_eff = 0 if hdr_ok else own_skip; eff_skip = inh_skip + own_eff
@@ -1162,15 +1327,16 @@ def _collect_tests(toks: list[Tok], m: dict[int, int], is_ts: bool, reasoned: se
                 eff_c = () if eff_u else (*inh_cond, *(() if hdr_ok else own_cond))
                 val = (eff_skip, eff_c) if not eff_u and eff_c else None
                 cond_suites[cur_p] = val if cur_p not in cond_suites else (val if cond_suites[cur_p] == val else None)
-                _walk(bs, be, cur_p, eff_skip, eff_c, eff_u_sk, _collect_outer_helpers(toks, bs, be, m, is_ts, outer_h, fmut, blk_h, cb_meta[1]), cur_env, frozenset(cb_meta[1]))
+                _walk(bs, be, cur_p, eff_skip, eff_c, eff_u_sk, _collect_outer_helpers(toks, bs, be, m, is_ts, outer_h, fmut, blk_h, cb_meta[1]), cur_env, frozenset(cb_meta[1]), encl_decls=cur_ed)
             else:
                 base = " > ".join((*prefix, name)); counts[base] += 1
                 qn = base if counts[base] == 1 else f"{base}#{counts[base]}"
                 own_csig = (*inh_cond, *(() if hdr_ok else own_cond))
                 out[qn] = ((bs, be), eff_skip, hdr_ok, tuple((t.kind, t.val) for t in toks[bs:be]), hdr_ln, prefix, inh_skip, inh_cond, bool(inh_uncond_sk), own_eff, eff_u_sk, own_u_eff, own_csig)
                 th_map[qn] = (outer_h, hdr_idx, cb_meta, dict(cur_env) if has_skip else {})
+                encl_map[qn] = cur_ed
                 if (ti := _tcall_title_params(toks, hdr_idx, m, is_ts)) is not None: meta[qn] = (ti, for_ctx if (hdr_idx == s or toks[hdr_idx - 1].val in (";", "}")) else None)
-    _walk(0, len(toks), (), 0, (), 0, top_h, {}); return out, cond_suites, meta, th_map
+    _walk(0, len(toks), (), 0, (), 0, top_h, {}); return out, cond_suites, meta, th_map, encl_map
 def _cond_suite_inherited(old_suites: dict[tuple[str, ...], tuple[int, _CondSig] | None], prefix: tuple[str, ...], inh_skip: int, inh_cond: _CondSig, inh_uncond: bool) -> bool:
     return bool(inh_skip and not inh_uncond and inh_cond) and any(old_suites.get(prefix[:k]) == (inh_skip, inh_cond) for k in range(1, len(prefix) + 1))
 def _exit_hits(toks: list[Tok], m: dict[int, int], is_ts: bool, spans: list[tuple[str, int, int]]) -> dict[_ExitKey, list[tuple[int, Counter[str], Counter[str]]]]:
@@ -1977,7 +2143,12 @@ def _scan_ts_tampering_moves(
     else: ntoks, ncms, nm = _new_parsed
     is_ts = is_ts_path(path)
     old_un, old_r, old_or = scan_ts_allows(path, ocms); new_un, new_r, new_or = scan_ts_allows(path, ncms)
-    (old_t, old_cs, old_meta, old_th), (new_t, _, new_meta, new_th) = _collect_tests(otoks, om, is_ts, old_r, old_or), _collect_tests(ntoks, nm, is_ts, new_r, new_or)
+    (old_t, old_cs, old_meta, old_th, old_encl), (new_t, _, new_meta, new_th, new_encl) = _collect_tests(otoks, om, is_ts, old_r, old_or), _collect_tests(ntoks, nm, is_ts, new_r, new_or)
+    fc_pair: list[tuple[dict[str, object], dict[str, object]] | None] = [None]
+    def _get_fc(csig: _CondSig, eff_skip: int, eff_u_sk: int, hdr_ok: bool, encl_sh: frozenset[str]) -> _CondSig | None:
+        if hdr_ok or not csig or eff_u_sk != 0 or eff_skip != len(csig) or not all(md in _FC_SKIP_KW for md, _ in csig): return None
+        if fc_pair[0] is None: fc_pair[0] = (_fc_env(otoks, om, is_ts), _fc_env(ntoks, nm, is_ts))
+        return _ts_same_fc_sig(csig, eff_skip, eff_u_sk, hdr_ok, encl_sh, fc_pair[0][0], fc_pair[0][1])
     old_st, new_st = _supertest_roots(otoks, om, is_ts), _supertest_roots(ntoks, nm, is_ts)
     def _h_add(tk: list[Tok], dm: dict[int, int], bs: int, be: int, th_m: dict, qn: str, base_m, extra_env: dict[str, list[Tok]] | None = None, st_roots: dict[str, int] | None = None):
         oh, hi, (ia, ps), _ = th_m.get(qn, ({}, 0, (False, ()), {})); spans: list = []; er, em, eth, _ = _eval_helper_asserts(tk, bs, be, dm, is_ts, oh, hi, True, ia, ps, spans=spans); lcache: dict = {}; grp: dict = {}; emap: dict = {}
@@ -2005,7 +2176,7 @@ def _scan_ts_tampering_moves(
                 if _for_var_body_ok(ntoks, nv[0][0], nv[0][1], nm, is_ts, fvar, lit, cb_params):
                     used_for.add((nq, eidx)); return nq, {fvar: el_toks}
         return None
-    for oq, ((obs, obe), osk_t, _, osig, ohln, opref, _, _, _, _, ousk_t, _, ocsig) in old_t.items():
+    for oq, ((obs, obe), osk_t, ohdr_ok, osig, ohln, opref, _, _, _, _, ousk_t, _, ocsig) in old_t.items():
         oa, ora, os_, _, ow, osk, ot, _, o_alt, o_obj, o_non_obj, o_mc, o_nth, obusk = _h_add(otoks, om, obs, obe, old_th, oq, _body_metrics(otoks, obs, obe, om, is_ts, st_roots=old_st, skip_env=old_th[oq][3], cb_params=old_th[oq][2][1], cb_is_async=old_th[oq][2][0]), st_roots=old_st); ousk = obusk + ousk_t; osk += osk_t
         extra_env: dict[str, list[Tok]] | None = None
         if (nq := oq if oq in new_t else (b.pop(0) if (b := unmatched.get(osig)) else None)) is None:
@@ -2013,7 +2184,9 @@ def _scan_ts_tampering_moves(
             else:
                 if oa + ora > 0:
                     f = Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, ohln, f"deleted test '{oq}' (asserts={oa} throws={ora})", oq)
-                    out.append(f); del_moves.append((path, f, osig, (oa, ora, os_, osk, ot, ousk, 0, ocsig)))
+                    dm = (oa, ora, os_, osk, ot, ousk, 0, ocsig)
+                    osfc = _get_fc(ocsig, osk, ousk, ohdr_ok, old_encl[oq]) if preset == "standard" else None
+                    out.append(f); del_moves.append((path, f, osig, (*dm, (oa + ora, ora, os_.total()), (), None, osfc) if osfc is not None else dm))
                 continue
         matched.add(nq); (nbs, nbe), nsk_t, nok, _, nhln, _, _, _, _, _, nusk_t, _, _ = new_t[nq]; (renames.__setitem__(oq, nq) if nq != oq else None)
         if nok: continue
@@ -2089,7 +2262,9 @@ def _scan_ts_tampering_moves(
     for nq, ((nbs, nbe), ninh, nok, nsig, nhln, npref, n_isk, n_ic, n_iu, n_own, nusk_t, n_own_u, ncsig) in new_t.items():
         if nq in matched or nok: continue
         bm = _h_add(ntoks, nm, nbs, nbe, new_th, nq, _body_metrics(ntoks, nbs, nbe, nm, is_ts, st_roots=new_st, skip_env=new_th[nq][3], cb_params=new_th[nq][2][1], cb_is_async=new_th[nq][2][0]), st_roots=new_st); body_sk, body_usk = bm[5], bm[13]
-        add_moves.append((path, nq, nsig, (bm[0], bm[1], bm[2], body_sk + ninh, bm[6], body_usk + nusk_t, 0, ncsig)))
+        am = (bm[0], bm[1], bm[2], body_sk + ninh, bm[6], body_usk + nusk_t, 0, ncsig)
+        nsfc = _get_fc(ncsig, body_sk + ninh, body_usk + nusk_t, nok, new_encl[nq]) if preset == "standard" else None
+        add_moves.append((path, nq, nsig, (*am, (bm[0] + bm[1], bm[1], bm[2].total()), (), None, nsfc) if nsfc is not None else am))
         inh_new_sk = n_isk > 0 and not _cond_suite_inherited(old_cs, npref, n_isk, n_ic, n_iu)
         if body_sk + n_own > 0 or inh_new_sk:
             sk_sev, sk_msg = (Severity.ERROR, "skip/only/todo added on new test") if (body_usk + n_own_u > 0 or (inh_new_sk and n_iu)) else (cond_sk_sev, "conditional skipIf/runIf added on new test")
