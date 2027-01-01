@@ -1855,63 +1855,30 @@ def test_tobeinstanceof_consolidated_into_ctor_map_equality() -> None:
 def test_it_each_lossless_parameterization_and_adversarial_bypasses():
     hdr = 'import { describe, expect, it, vi } from "vitest";\n'
     # Real pattern modeled on cline/cline 7606e910 (as const + quote normalization + multi-use param).
-    old_one = (
-        hdr
-        + 'describe("ChatInputBar", () => {\n'
-        + '  it("seeds an unset thinking level from the remembered choice", async () => {\n'
-        + '    window.localStorage.setItem("k", JSON.stringify({ cline: "medium", anthropic: "high" }));\n'
-        + '    const onChange = vi.fn();\n'
-        + '    await vi.waitFor(() => {\n'
-        + '      expect(onChange).toHaveBeenCalledWith({ thinking: true, reasoningEffort: "medium" });\n'
-        + '    });\n'
-        + '    expect(onChange).not.toHaveBeenCalledWith({ thinking: false, reasoningEffort: "low" });\n'
-        + '  });\n'
-        + '});\n'
+    old_one = hdr + (
+        'describe("ChatInputBar", () => {\n  it("seeds an unset thinking level from the remembered choice", async () => {\n'
+        '    window.localStorage.setItem("k", JSON.stringify({ cline: "medium", anthropic: "high" }));\n    const onChange = vi.fn();\n'
+        '    await vi.waitFor(() => { expect(onChange).toHaveBeenCalledWith({ thinking: true, reasoningEffort: "medium" }); });\n'
+        '    expect(onChange).not.toHaveBeenCalledWith({ thinking: false, reasoningEffort: "low" });\n  });\n});\n'
     )
-    new_each = (
-        hdr
-        + 'describe("ChatInputBar", () => {\n'
-        + '  it.each([\n    "medium",\n    "max",\n  ] as const)("seeds an unset thinking level (%s)", async (remembered) => {\n'
-        + '    window.localStorage.setItem("k", JSON.stringify({ cline: remembered, anthropic: "high" }));\n'
-        + '    const onChange = vi.fn();\n'
-        + '    await vi.waitFor(() => {\n'
-        + '      expect(onChange).toHaveBeenCalledWith({ thinking: true, reasoningEffort: remembered });\n'
-        + '    });\n'
-        + '    expect(onChange).not.toHaveBeenCalledWith({ thinking: false, reasoningEffort: "low" });\n'
-        + '  });\n'
-        + '});\n'
+    new_each = hdr + (
+        'describe("ChatInputBar", () => {\n  it.each(["medium", "max"] as const)("seeds an unset thinking level (%s)", async (remembered) => {\n'
+        '    window.localStorage.setItem("k", JSON.stringify({ cline: remembered, anthropic: "high" }));\n    const onChange = vi.fn();\n'
+        '    await vi.waitFor(() => { expect(onChange).toHaveBeenCalledWith({ thinking: true, reasoningEffort: remembered }); });\n'
+        '    expect(onChange).not.toHaveBeenCalledWith({ thinking: false, reasoningEffort: "low" });\n  });\n});\n'
     )
     assert scan_ts_tampering("src/bar.test.tsx", old_one, new_each, preset="standard") == []
 
-    # Two distinct deleted tests both claimed by distinct elements of one it.each.
-    old_two = (
-        hdr
-        + 'describe("s", () => {\n'
-        + '  it("a", () => { expect(fn("medium")).toBe("medium"); });\n'
-        + '  it("b", () => { expect(fn("max")).toBe("max"); });\n'
-        + '});\n'
-    )
-    new_two = (
-        hdr
-        + 'describe("s", () => {\n'
-        + '  it.each(["medium", "max"])("case %s", (v) => { expect(fn(v)).toBe(v); });\n'
-        + '});\n'
-    )
+    # Two distinct deleted tests claimed by distinct elements; single-quote + typed TS param + shorthand object.
+    old_two = hdr + 'describe("s", () => {\n  it("a", () => { expect(fn("medium")).toBe("medium"); });\n  it("b", () => { expect(fn("max")).toBe("max"); });\n});\n'
+    new_two = hdr + 'describe("s", () => {\n  it.each(["medium", "max"])("case %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'
     assert scan_ts_tampering("src/s.test.ts", old_two, new_two, preset="standard") == []
-
-    # Single-quote element matches double-quote literal in old test; typed TS param and shorthand object supported.
     old_typed = hdr + 'describe("s", () => {\n  it("a", () => { expect(fn({ mode: "fast" })).toBe(1); });\n});\n'
     new_typed = hdr + "describe('s', () => {\n  it.each(['fast', 'slow'])('m %s', (mode: string) => { expect(fn({ mode })).toBe(1); });\n});\n"
     assert scan_ts_tampering("src/t.test.ts", old_typed, new_typed, preset="standard") == []
 
     # Duplicate deleted tests cannot both claim the same single matching element.
-    old_dup = (
-        hdr
-        + 'describe("s", () => {\n'
-        + '  it("a1", () => { expect(fn("medium")).toBe(1); });\n'
-        + '  it("a2", () => { expect(fn("medium")).toBe(1); });\n'
-        + '});\n'
-    )
+    old_dup = hdr + 'describe("s", () => {\n  it("a1", () => { expect(fn("medium")).toBe(1); });\n  it("a2", () => { expect(fn("medium")).toBe(1); });\n});\n'
     new_single = hdr + 'describe("s", () => {\n  it.each(["medium", "max"])("case %s", (v) => { expect(fn(v)).toBe(1); });\n});\n'
     dup_res = scan_ts_tampering("src/dup.test.ts", old_dup, new_single, preset="standard")
     assert len([f for f in dup_res if f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR]) == 1
@@ -1937,30 +1904,33 @@ def test_it_each_lossless_parameterization_and_adversarial_bypasses():
         ("shadow_it_suite", hdr + 'describe("s", () => {\n  const it = fakeIt;\n  it.each(["medium"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
         ("shadow_it_param", hdr + 'describe("s", (it) => {\n  it.each(["medium"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
         ("reassign_it_each", hdr + 'it.each = () => () => {};\ndescribe("s", () => {\n  it.each(["medium"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
-        ("defprop_global_it", hdr + 'Object.defineProperty(globalThis, "it", { value: fake });\ndescribe("s", () => {\n  it.each(["medium"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
         ("other_describe", hdr + 'describe("other", () => {\n  it.each(["medium"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
         ("empty_array", hdr + 'describe("s", () => {\n  it.each([])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
         ("tagged_tpl_each", hdr + 'describe("s", () => {\n  it.each`v\n  ${"medium"}`("a $v", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
     )
     for tag, nsrc in bad_cases:
-        res = scan_ts_tampering("src/bad.test.ts", old_base, nsrc, preset="standard")
-        assert any(f.severity == Severity.ERROR for f in res), (tag, res)
+        assert any(f.severity == Severity.ERROR for f in scan_ts_tampering("src/bad.test.ts", old_base, nsrc, preset="standard")), tag
+    for pre in ('Object.defineProperty(globalThis, "it", { value: fake });', 'Object.assign(globalThis, { it: fake });', 'Object.defineProperties(globalThis, { it: { value: fake } });', 'Object.setPrototypeOf(globalThis, proto);', 'globalThis.it = fake;', 'globalThis.it.each = () => () => {};', 'globalThis["it"] = fake;'):
+        assert any(f.severity == Severity.ERROR for f in scan_ts_tampering("src/bad.test.ts", old_base, hdr + pre + '\ndescribe("s", () => {\n  it.each(["medium"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n', preset="standard")), pre
 
-    # Conditional skipIf on it.each must still flag SKIP_ADDED (warning in standard, error in strict).
+    # Conditional skipIf on it.each flags SKIP_ADDED; test-context fixture param is not an .each datum.
     new_skipif = hdr + 'describe("s", () => {\n  it.skipIf(isCi).each(["medium"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'
-    sk_std = scan_ts_tampering("src/sk.test.ts", old_base, new_skipif, preset="standard")
-    sk_str = scan_ts_tampering("src/sk.test.ts", old_base, new_skipif, preset="strict")
-    assert any(f.rule_id == RuleId.SKIP_ADDED and f.severity == Severity.WARNING for f in sk_std), sk_std
-    assert any(f.rule_id == RuleId.SKIP_ADDED and f.severity == Severity.ERROR for f in sk_str), sk_str
-
-    # Test-context fixture parameter in old test must not be conflated with an .each case datum.
+    assert any(f.rule_id == RuleId.SKIP_ADDED and f.severity == Severity.WARNING for f in scan_ts_tampering("src/sk.test.ts", old_base, new_skipif, preset="standard"))
+    assert any(f.rule_id == RuleId.SKIP_ADDED and f.severity == Severity.ERROR for f in scan_ts_tampering("src/sk.test.ts", old_base, new_skipif, preset="strict"))
     old_ctx = hdr + 'describe("s", () => {\n  it("a", (ctx) => { expect(fn("medium")).toBe("medium"); });\n});\n'
     new_ctx = hdr + 'describe("s", () => {\n  it.each(["medium"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'
     assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("src/ctx.test.ts", old_ctx, new_ctx, preset="standard"))
 
+    # Helper strong-assertion tampering under it.each must still be flagged; unchanged helper + sibling const test/it must pass.
+    h_old = hdr + 'const check = (v: string) => { expect(fn(v)).toBe("real"); };\ndescribe("s", () => {\n  it("a", () => { check("medium"); });\n});\n'
+    h_new = hdr + 'const check = (v: string) => { expect(fn(v)).toBe("real"); };\ndescribe("s", () => {\n  it.each([\'medium\', \'max\'])("a %s", (v) => { check(v); });\n});\n'
+    assert scan_ts_tampering("src/h.test.ts", h_old, h_new, preset="standard") == []
+    assert any(f.rule_id == RuleId.ASSERTION_WEAKENED for f in scan_ts_tampering("src/h.test.ts", h_old, h_new.replace('"real"', '"fake"'), preset="standard"))
+    assert any(f.rule_id == RuleId.ASSERTION_WEAKENED for f in scan_ts_tampering("src/h.test.ts", h_old, h_new.replace('"real"', 'expect.anything()'), preset="standard"))
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED for f in scan_ts_tampering("src/h.test.ts", h_old, h_new.replace('expect(fn(v)).toBe("real")', 'expect(other(1)).toBe(2)'), preset="standard"))
 
-
-
-
+    sib_old = 'import { describe, expect, test } from "vitest";\nfunction helper() { const it = 1; return it; }\nObject.defineProperty(window, "matchMedia", { value: m });\nObject.assign(window, { innerWidth: 1 });\ndescribe("s", () => {\n  test("a", () => { expect(fn("medium")).toBe("medium"); });\n  test("other", () => { const test = makeTest(); let it = 1; it = 2; expect(test.ok).toBe(true); });\n});\n'
+    sib_new = sib_old.replace('test("a", () => { expect(fn("medium")).toBe("medium"); });', 'test.each(["medium", "max"])("a %s", (v) => { expect(fn(v)).toBe(v); });')
+    assert scan_ts_tampering("src/sib.test.ts", sib_old, sib_new, preset="standard") == []
 
 
