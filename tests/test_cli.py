@@ -952,3 +952,98 @@ def test_same_file_cond_skipif_rename_and_bypasses(tmp_path: Path) -> None:
     assert not _del_errors(_scan_commit(tmp_path / "fc_cls_dec_ok", {"tests/test_fc.py": cls_dec_old}, {"tests/test_fc.py": cls_dec_new}))
     dflt_ok_hdr = "import pytest\ndef svc_ready(flag: bool = True) -> bool:\n    return flag\n"
     assert not _del_errors(_scan_commit(tmp_path / "fc_dflt_ok", {"tests/test_fc.py": dflt_ok_hdr + dec + "def test_old():\n    assert run(1) == 1\n"}, {"tests/test_fc.py": dflt_ok_hdr + dec + "def test_new():\n    assert run(2) == 2\n"}))
+
+
+def test_ts_same_file_renamed_under_unchanged_cond_skipif(tmp_path: Path) -> None:
+    map_hdr = (
+        "const PKGS = new Map([['linux-x64', 'ok'], ['darwin-arm64', 'ok']]);\n"
+        "const pkg = PKGS.get(`${process.platform}-${process.arch}`,);\n"
+    )
+    old_map = map_hdr + "describe('S', () => {\n  test.skipIf(pkg == null)('old', () => {\n    expect(run(1)).toEqual([]);\n  });\n});\n"
+    new_map = map_hdr + "describe('S', () => {\n  test.skipIf(pkg == null)('new', () => {\n    expect(run(2)).toEqual([]);\n  });\n});\n"
+    r_std = _scan_commit(tmp_path / "ts_fc_std", {"tests/s.test.ts": old_map}, {"tests/s.test.ts": new_map})
+    assert not _del_errors(r_std), r_std.findings
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.WARNING and f.symbol == "S > old" for f in r_std.findings)
+    sb, sh = _repo_commit_diff(tmp_path / "ts_fc_strict", {"tests/s.test.ts": old_map}, {"tests/s.test.ts": new_map})
+    sdiff = _git(tmp_path / "ts_fc_strict", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", sb, sh, "--")
+    r_strict = run_scan(sdiff, base_ref=sb, head_ref=sh, repo_dir=tmp_path / "ts_fc_strict", preset="strict")
+    assert _del_errors(r_strict), r_strict.findings
+    # Positive pure const derived from process.platform and runIf / process.env.CI read.
+    for tag, hdr, sk in (
+        ("plat", "const isWin = process.platform === 'win32';\n", "skipIf(isWin)"),
+        ("runif", "const isLin = process.platform === 'linux';\n", "runIf(isLin)"),
+        ("env", "", "skipIf(!process.env.CI)"),
+        ("set_has", "const OS = new Set(['linux', 'darwin']);\nconst ok = OS.has(process.platform);\n", "skipIf(!ok)"),
+    ):
+        src_o = hdr + f"test.{sk}('old', () => {{ expect(run(1)).toBe(1); }});\n"
+        src_n = hdr + f"test.{sk}('new', () => {{ expect(run(2)).toBe(2); }});\n"
+        assert not _del_errors(_scan_commit(tmp_path / f"ts_fc_ok_{tag}", {"tests/s.test.ts": src_o}, {"tests/s.test.ts": src_n})), tag
+    # Adversarial fail-closed cases: mutated, shadowed, changed, literal/tautology, weakened, extra skip, mock-only, unsafe.
+    for tag, o_src, n_src in (
+        ("const_changed", "const f = process.platform === 'win32';\ntest.skipIf(f)('old', () => { expect(run(1)).toBe(1); });\n",
+         "const f = process.platform === 'linux';\ntest.skipIf(f)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("const_to_let", "const f = process.platform === 'win32';\ntest.skipIf(f)('old', () => { expect(run(1)).toBe(1); });\n",
+         "let f = process.platform === 'win32';\ntest.skipIf(f)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("const_true", "const f = true;\ntest.skipIf(f)('old', () => { expect(run(1)).toBe(1); });\n",
+         "const f = true;\ntest.skipIf(f)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("const_eq_taut", "const a = 'x';\ntest.skipIf(a === 'x')('old', () => { expect(run(1)).toBe(1); });\n",
+         "const a = 'x';\ntest.skipIf(a === 'x')('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("map_lit_key", "const M = new Map([['a', true]]);\nconst f = M.get('a');\ntest.skipIf(f)('old', () => { expect(run(1)).toBe(1); });\n",
+         "const M = new Map([['a', true]]);\nconst f = M.get('a');\ntest.skipIf(f)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("map_mut_set", old_map, new_map.replace("expect(run(2)).toEqual([]);", "PKGS.set('linux-x64', 'x'); expect(run(2)).toEqual([]);")),
+        ("map_alias", old_map, new_map.replace("expect(run(2)).toEqual([]);", "const m = PKGS; expect(run(2)).toEqual([]);")),
+        ("map_var_entry", "const k = 'linux';\nconst M = new Map([[k, 'ok']]);\nconst f = M.get(process.platform);\ntest.skipIf(f)('old', () => { expect(run(1)).toBe(1); });\n",
+         "const k = 'linux';\nconst M = new Map([[k, 'ok']]);\nconst f = M.get(process.platform);\ntest.skipIf(f)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("map_ctor_shadow", "const Map = FakeMap;\n" + old_map, "const Map = FakeMap;\n" + new_map),
+        ("exported_map", "export " + old_map, "export " + new_map),
+        ("imported_cond", "import { f } from './env';\ntest.skipIf(f)('old', () => { expect(run(1)).toBe(1); });\n",
+         "import { f } from './env';\ntest.skipIf(f)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("call_in_cond", "test.skipIf(ready())('old', () => { expect(run(1)).toBe(1); });\n",
+         "test.skipIf(ready())('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("proc_mut", "test.skipIf(!process.env.CI)('old', () => { expect(run(1)).toBe(1); });\n",
+         "test.skipIf(!process.env.CI)('new', () => { process.env.CI = '0'; expect(run(2)).toBe(2); });\n"),
+        ("proc_env_alias", "test.skipIf(!process.env.CI)('old', () => { expect(run(1)).toBe(1); });\n",
+         "const e = process.env;\ntest.skipIf(!process.env.CI)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("proc_stub", "test.skipIf(!process.env.CI)('old', () => { expect(run(1)).toBe(1); });\n",
+         "vi.stubEnv('CI', '0');\ntest.skipIf(!process.env.CI)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("unsafe_assign", old_map, "Object.assign(PKGS, {});\n" + new_map),
+        ("unsafe_defprop", old_map, "Object.defineProperty(process, 'platform', { value: 'x' });\n" + new_map),
+        ("desc_shadow", old_map, map_hdr + "describe('S', () => { const pkg = null; test.skipIf(pkg == null)('new', () => { expect(run(2)).toEqual([]); }); });\n"),
+        ("top_block_shadow", old_map, map_hdr + "if (true) { const pkg = null; test.skipIf(pkg == null)('new', () => { expect(run(2)).toEqual([]); }); }\n"),
+        ("param_shadow", old_map, map_hdr + "describe('S', (pkg) => { test.skipIf(pkg == null)('new', () => { expect(run(2)).toEqual([]); }); });\n"),
+        ("diff_cond", old_map, map_hdr + "describe('S', () => { test.skipIf(pkg !== null)('new', () => { expect(run(2)).toEqual([]); }); });\n"),
+        ("extra_suite_skip", old_map, map_hdr + "describe.skipIf(!process.env.CI)('S', () => { test.skipIf(pkg == null)('new', () => { expect(run(2)).toEqual([]); }); });\n"),
+        ("in_body_skip", old_map, map_hdr + "describe('S', () => { test.skipIf(pkg == null)('new', () => { test.skip(); expect(run(2)).toEqual([]); }); });\n"),
+        ("weaker_assert", old_map, map_hdr + "describe('S', () => { test.skipIf(pkg == null)('new', () => { expect(run(2)).toBeDefined(); }); });\n"),
+        ("fewer_asserts", map_hdr + "test.skipIf(pkg == null)('old', () => { expect(a).toBe(1); expect(b).toBe(2); });\n",
+         map_hdr + "test.skipIf(pkg == null)('new', () => { expect(a).toBe(1); });\n"),
+        ("drop_throws", map_hdr + "test.skipIf(pkg == null)('old', () => { expect(() => f()).toThrow(); });\n",
+         map_hdr + "test.skipIf(pkg == null)('new', () => { expect(a).toBe(1); });\n"),
+        ("mock_only", old_map, map_hdr + "describe('S', () => { test.skipIf(pkg == null)('new', () => { expect(fn).toHaveBeenCalled(); }); });\n"),
+        ("tpl_obj_lit", "const f = `${{ a: 1 }}`;\ntest.skipIf(f == null)('old', () => { expect(run(1)).toBe(1); });\n",
+         "const f = `${{ a: 1 }}`;\ntest.skipIf(f == null)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("const_cmp", "test.skipIf(1 < 2)('old', () => { expect(run(1)).toBe(1); });\n", "test.skipIf(1 < 2)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("const_var_cmp", "const a = 2;\ntest.skipIf(a > 1)('old', () => { expect(run(1)).toBe(1); });\n", "const a = 2;\ntest.skipIf(a > 1)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("const_tpl_lit", "const a = 'x';\nconst s = `${a}`;\ntest.skipIf(s)('old', () => { expect(run(1)).toBe(1); });\n", "const a = 'x';\nconst s = `${a}`;\ntest.skipIf(s)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("map_const_key", "const k = 'a';\nconst M = new Map([['a', true]]);\nconst f = M.get(k);\ntest.skipIf(f)('old', () => { expect(run(1)).toBe(1); });\n", "const k = 'a';\nconst M = new Map([['a', true]]);\nconst f = M.get(k);\ntest.skipIf(f)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("arr_unshift", "const arr = [process.env.CI];\ntest.skipIf(arr[0])('old', () => { expect(run(1)).toBe(1); });\n", "const arr = [process.env.CI];\narr.unshift(true);\ntest.skipIf(arr[0])('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("arr_splice", "const arr = [process.env.CI];\ntest.skipIf(arr[0])('old', () => { expect(run(1)).toBe(1); });\n", "const arr = [process.env.CI];\narr.splice(0, 1, '');\ntest.skipIf(arr[0])('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("arr_alias", "const arr = [process.env.CI];\ntest.skipIf(arr[0])('old', () => { expect(run(1)).toBe(1); });\n", "const arr = [process.env.CI];\nconst b = arr;\nb[0] = true;\ntest.skipIf(arr[0])('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("proc_alias", "test.skipIf(!process.env.CI)('old', () => { expect(run(1)).toBe(1); });\n", "const p = process;\np.env.CI = '';\ntest.skipIf(!process.env.CI)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("proc_destr", "test.skipIf(!process.env.CI)('old', () => { expect(run(1)).toBe(1); });\n", "const { env } = process;\nenv.CI = '';\ntest.skipIf(!process.env.CI)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("proc_call", "test.skipIf(!process.env.CI)('old', () => { expect(run(1)).toBe(1); });\n", "clearEnv(process);\ntest.skipIf(!process.env.CI)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("proc_dyn_key", "test.skipIf(!process.env.CI)('old', () => { expect(run(1)).toBe(1); });\n", "const k = 'env';\nconst e = process[k];\ne.CI = '';\ntest.skipIf(!process.env.CI)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("global_proc", "test.skipIf(!process.env.CI)('old', () => { expect(run(1)).toBe(1); });\n", "const g = global;\ng.process.env.CI = '';\ntest.skipIf(!process.env.CI)('new', () => { expect(run(2)).toBe(2); });\n"),
+        ("global_map", old_map, "const g = global;\ng.Map = FakeMap;\n" + new_map),
+        ("window_map", old_map, "const w = window;\nw.Map = FakeMap;\n" + new_map),
+        ("get_proto", old_map, "Object.getPrototypeOf(new Map()).get = () => null;\n" + new_map),
+    ):
+        assert _del_errors(_scan_commit(tmp_path / f"ts_fc_bad_{tag}", {"tests/s.test.ts": o_src}, {"tests/s.test.ts": n_src})), tag
+    # Cross-file double-counting: same-file conditional rename cannot also cover another file's deleted test.
+    r_cross = _scan_commit(
+        tmp_path / "ts_fc_cross",
+        {"tests/a.test.ts": "test.skipIf(!process.env.CI)('old_a', () => { expect(run(1)).toBe(1); });\n",
+         "tests/b.test.ts": "test.skipIf(!process.env.CI)('x', () => { expect(run(2)).toBe(2); });\n"},
+        {"tests/a.test.ts": "test.skipIf(!process.env.CI)('x', () => { expect(run(2)).toBe(2); });\n", "tests/b.test.ts": ""},
+    )
+    assert any(f.path == "tests/b.test.ts" and f.symbol == "x" and f.severity == Severity.ERROR for f in r_cross.findings), r_cross.findings
