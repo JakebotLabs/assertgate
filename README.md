@@ -6,7 +6,7 @@ AssertGate runs locally or on your own GitHub Actions runner with zero mandatory
 
 ## Quickstart: GitHub Action
 
-Add AssertGate to a pull request workflow (use `@main` or a pinned commit SHA until `v1.0.0` is tagged):
+Add AssertGate to a pull request workflow:
 
 ```yaml
 name: assertgate
@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: JakebotLabs/assertgate@main
+      - uses: JakebotLabs/assertgate@v1
 ```
 
 `action.yml` is a composite Action that installs and runs `assertgate` on your runner. It auto-detects `github.event.pull_request.base.sha` and `head.sha`, falls back to fetching missing commits from `origin` when `fetch-depth: 0` is omitted, and emits GitHub check annotations plus a step summary table.
@@ -48,7 +48,7 @@ Outputs: `status` (`pass`, `warn`, or `fail`), `findings_count`, and `summary_ma
 Requires Python 3.11 or newer. No third-party runtime packages are required for core scanning.
 
 ```bash
-pip install .
+pip install assertgate
 assertgate --base origin/main --head HEAD
 ```
 
@@ -134,19 +134,17 @@ Note: the table above covers the synthetic Phase 1 fixture corpus only. Reproduc
 python benchmarks/run_benchmark.py --markdown
 ```
 
-### Read-Only Field Calibration (360 Real Commits)
+### Empirical Field Benchmark (12,000 Real PRs / 60 Repos + 1,200 Tamper Mutations)
 
-Also measured read-only against 360 recent first-parent commits (default `--preset standard`, `mock_only_theater` kept `error`, commit `fbc02acc`):
+Evaluated against `12,000` real merged pull-request commits across `60` open-source Python and TypeScript/JavaScript repositories (`200` PRs per repo) plus `1,200` real-repo tamper-injection mutations (`6` rule classes x `2` languages x `100` real test/source files; default `--preset standard`, commit `4e6a79c2`, Python 3.12):
 
-| Corpus | Commits | Blocking (`error`) | Advisory-only (`warning`) | Errors / Crashes | Audited non-mock FP | Median / p95 runtime |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Internal fleet (9 repos) | 160 | 8 (5.0%) | 47 (29.38%) | 0 / 0 | 4 (2.5%) | 820.8ms / 9878.2ms |
-| Public OSS (20 repos) | 200 | 25 (12.5%) | 27 (13.5%) | 0 / 0 | 2 (1.0%) | 559.0ms / 2593.3ms |
+| Track | Scope | Result | Reliability & Latency |
+| --- | --- | --- | --- |
+| Track A (Throughput & Stability) | `12,000` real PR commits across `60` repos | `452` (`3.77%`) non-mock blocking; `554` (`4.62%`) mock-only blocking | `0` crashes, `20` (`0.17%`) 10s timeouts; `49.3ms` median / `1046.5ms` p95 scan |
+| Track B (Stratified 300-PR Human/Agent Audit) | Residual audited Bug-FP rate (`95%` Horvitz-Thompson CI) | **`0.92%` `[0.63%..1.22%]`** overall (`1.75%` on test-touching PRs; Python `0.88%`, TS/JS `0.97%`) | Down from `2.24%` pre-calibration (`34/66` audited FPs eliminated, `0` new blocks added) |
+| Track C (Real-Repo Mutation Recall) | `1,200` injected mutations on real OSS files | **`99.08%`** (`1,189 / 1,200`) detected | `0` crashes, `0` timeouts (`100%` `skip_added`, `mock_only_theater`, `exit_zero_in_test`; `99.5%` `assertion_deleted`; `97.5%` `hollow_assertion`, `src_test_backdoor`) |
 
-Notes on audited blocking commits:
-- On the 20 public OSS repos, 9 of 25 blocking commits contained only `mock_only_theater` findings (kept `error` by design; intentional spy/callback contract tests can opt out with a reasoned `assertgate: allow` or `theater: allow` marker), 2 mixed `mock_only_theater` with `src_test_backdoor` or `assertion_deleted`, 12 were non-mock rule hits on deleted/changed assertions, added skips, empty `catch {}`, or `|| true` in CI YAML, and 2 involved cross-file/collaborator heuristic boundaries (fail-closed `conftest.py`/`pyproject.toml` presence on a tail-split refactor, and patching a module collaborator whose name matches the test name).
-- On the 9 internal repos, 4 of 8 blocking commits were rule hits on removed features/assertions or an empty `catch`, and 4 were heuristic boundaries (1 route-collaborator `sut_mocking` name match and 3 cross-file test consolidations involving dynamic `setattr`/`patch` or external data-table modules).
-- All 360 commits ran with `0` scan errors and `0` crashes (`5/9` internal repos and `5/20` OSS repos had `0` blocking commits).
+Also dogfooded in blocking mode (`--preset standard --fail-on error`) across `15` active internal Python, TypeScript, and Go repositories (`110+` signed PR verification receipts, `0` crashes).
 
 ## Separate Optional Companion: AssertGate Cloud
 
