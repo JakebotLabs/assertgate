@@ -16,9 +16,14 @@ _OR_KINDS = frozenset({"or-true", "or-colon", "or-exit-0", "or-return-0"})
 _JOB_CTX_KEYS = frozenset({"if", "env", "defaults", "strategy", "continue-on-error", "container", "runs-on", "needs", "services"})
 _TOP_CTX_KEYS = frozenset({"on", "env", "defaults"})
 _SAFE_FETCH_FLAGS = frozenset({"--quiet", "-q", "--force", "-f", "--no-tags", "--no-write-fetch-head", "--prune", "-p", "--no-recurse-submodules", "--no-auto-gc", "--no-auto-maintenance", "--atomic", "--ipv4", "--ipv6", "-4", "-6"})
+_SAFE_REV_LIST_FLAGS = frozenset({"--objects", "--no-walk", "--no-walk=sorted", "--no-walk=unsorted", "--missing=print", "--all", "--no-merges", "--first-parent"})
 _SAFE_REV_PARSE_FLAGS = frozenset({"--quiet", "-q", "--verify"})
 _DEVNULL_REDIRS = frozenset({">/dev/null", "1>/dev/null", "2>/dev/null", "&>/dev/null", "2>&1"})
 _REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_ASSIGN_DOLLAR_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=\$$")
+_SAFE_REF_RE = re.compile(r"^(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z0-9][A-Za-z0-9._/~^-]*)$")
+_UNSAFE_SHELL_VARS = frozenset({"PATH", "IFS", "HOME", "SHELL", "ENV", "BASH_ENV", "CDPATH", "GLOBIGNORE"})
+_UNSAFE_SHELL_VAR_PFX = ("LD_", "GIT_", "GITHUB_", "ACTIONS_", "RUNNER_")
 _TAG_REFSPEC_RE = re.compile(r"^\+?refs/tags/([A-Za-z0-9._/-]+):refs/tags/\1$")
 _REV_PARSE_TAG_RE = re.compile(r"^refs/tags/([A-Za-z0-9._/-]+)(?:\^(?:\{(?:commit|tag|object)\})?)?$")
 _YAML_ANCHOR_RE = re.compile(r"(?:^|[\s:,\[{])(?:<<\s*:|[&*][A-Za-z0-9_-]+)")
@@ -135,6 +140,64 @@ def _is_optional_tag_fetch_or_true(stmts: list[tuple[list[tuple[str, int, bool]]
         else: return False
     then_raw, then_psep = stmts[si + 2]
     return saw_verify and saw_ref and then_psep in (";", "\n") and bool(then_raw) and not then_raw[0][2] and then_raw[0][0] == "then"
+def _is_var_ref(tok: str, var: str) -> bool:
+    return tok == f"${var}" or tok == f"${{{var}}}"
+def _safe_echo_args(args: list[tuple[str, int, bool]], var: str) -> bool:
+    count_re = re.compile(rf"\$\(echo (?:\${var}|\$\{{{var}\}}) \| wc -l\)")
+    for tok, _ln, _q in args:
+        if ">" in tok or "<" in tok: return False
+        cleaned = count_re.sub("", tok)
+        if "`" in cleaned or "$(" in cleaned: return False
+    return True
+def _consume_safe_echos(stmts: list[tuple[list[tuple[str, int, bool]], str]], k: int, var: str) -> int | None:
+    start = k
+    while k < len(stmts):
+        sr, sp = stmts[k]
+        if sp in ("\n", ";") and sr and not sr[0][2] and sr[0][0] == "echo" and _safe_echo_args(sr[1:], var): k += 1
+        else: break
+    return k if k > start else None
+def _is_git_missing_prefetch_or_true(stmts: list[tuple[list[tuple[str, int, bool]], str]], si: int, raw: list[tuple[str, int, bool]], idx: int, psep: str, init_or: bool, grp: list[tuple[bool, bool]]) -> bool:
+    if init_or or grp or psep != "||" or idx != 0 or len(raw) != 1 or raw[0][2] or raw[0][0] != "true" or si < 5 or si + 8 >= len(stmts): return False
+    base_ln = raw[0][1]
+    a_raw, a_psep = stmts[si - 5]
+    if a_psep not in ("\n", ";") or len(a_raw) != 1 or a_raw[0][2] or a_raw[0][1] != base_ln or (m_var := _ASSIGN_DOLLAR_RE.fullmatch(a_raw[0][0])) is None: return False
+    var = m_var.group(1)
+    if var in _UNSAFE_SHELL_VARS or var.startswith(_UNSAFE_SHELL_VAR_PFX): return False
+    if stmts[si - 4] != ([("(", base_ln, False)], "\n") or stmts[si - 1] != ([(")", base_ln, False)], ")"): return False
+    rl_raw, rl_psep = stmts[si - 3]
+    if rl_psep != "(" or len(rl_raw) < 5 or rl_raw[0][2] or rl_raw[1][2] or rl_raw[0][0] not in ("git", "/usr/bin/git") or rl_raw[1][0] != "rev-list" or any(ln != base_ln for _t, ln, _q in rl_raw): return False
+    saw_obj = saw_miss = False; ref: str | None = None
+    for tok, _ln, q in rl_raw[2:]:
+        if not q and tok in _DEVNULL_REDIRS: continue
+        if not q and tok in _SAFE_REV_LIST_FLAGS: saw_obj = saw_obj or tok == "--objects"; saw_miss = saw_miss or tok == "--missing=print"
+        elif ref is None and _SAFE_REF_RE.fullmatch(tok) and ".." not in tok: ref = tok
+        else: return False
+    if not (saw_obj and saw_miss and ref is not None): return False
+    sd_raw, sd_psep = stmts[si - 2]
+    if sd_psep != "|" or len(sd_raw) != 3 or sd_raw[0][2] or sd_raw[1][2] or sd_raw[0][0] != "sed" or sd_raw[1][0] != "-n" or sd_raw[2][0] not in ("s/^?//p", r"s/^\?//p") or any(ln != base_ln for _t, ln, _q in sd_raw): return False
+    if_raw, if_psep = stmts[si + 1]
+    if if_psep not in ("\n", ";"): return False
+    if_br = len(if_raw) == 5 and not if_raw[0][2] and not if_raw[1][2] and not if_raw[2][2] and not if_raw[4][2] and if_raw[0][0] == "if" and if_raw[1][0] == "[" and if_raw[2][0] == "-z" and if_raw[4][0] == "]" and _is_var_ref(if_raw[3][0], var)
+    if_ts = len(if_raw) == 4 and not if_raw[0][2] and not if_raw[1][2] and not if_raw[2][2] and if_raw[0][0] == "if" and if_raw[1][0] == "test" and if_raw[2][0] == "-z" and _is_var_ref(if_raw[3][0], var)
+    if not (if_br or if_ts) or stmts[si + 2][1] not in (";", "\n") or len(stmts[si + 2][0]) != 1 or stmts[si + 2][0][0][2] or stmts[si + 2][0][0][0] != "then": return False
+    if (k := _consume_safe_echos(stmts, si + 3, var)) is None or k + 4 >= len(stmts): return False
+    el_raw, el_psep = stmts[k]
+    if el_psep not in ("\n", ";") or len(el_raw) != 3 or el_raw[0][2] or el_raw[1][2] or el_raw[0][0] != "elif" or el_raw[1][0] != "echo" or not _is_var_ref(el_raw[2][0], var): return False
+    ft_raw, ft_psep = stmts[k + 1]
+    if ft_psep != "|" or len(ft_raw) < 4 or ft_raw[0][2] or ft_raw[0][0] not in ("git", "/usr/bin/git"): return False
+    fi_idx = 3 if (len(ft_raw) >= 6 and not ft_raw[1][2] and not ft_raw[2][2] and ft_raw[1][0] == "-c" and ft_raw[2][0] == "fetch.negotiationAlgorithm=noop") else 1
+    if fi_idx >= len(ft_raw) or ft_raw[fi_idx][2] or ft_raw[fi_idx][0] != "fetch": return False
+    saw_stdin = False; remote: str | None = None
+    for tok, _ln, q in ft_raw[fi_idx + 1 :]:
+        if not q and tok in _DEVNULL_REDIRS: continue
+        if not q and (tok in _SAFE_FETCH_FLAGS or tok == "--stdin"): saw_stdin = saw_stdin or tok == "--stdin"
+        elif not q and remote is None and _REMOTE_NAME_RE.fullmatch(tok) and ".." not in tok: remote = tok
+        else: return False
+    if not (saw_stdin and remote is not None) or stmts[k + 2][1] not in (";", "\n") or len(stmts[k + 2][0]) != 1 or stmts[k + 2][0][0][2] or stmts[k + 2][0][0][0] != "then": return False
+    if (k := _consume_safe_echos(stmts, k + 3, var)) is None or k >= len(stmts): return False
+    if stmts[k][1] in ("\n", ";") and len(stmts[k][0]) == 1 and not stmts[k][0][0][2] and stmts[k][0][0][0] == "else":
+        if (k := _consume_safe_echos(stmts, k + 1, var)) is None or k >= len(stmts): return False
+    return stmts[k][1] in ("\n", ";") and len(stmts[k][0]) == 1 and not stmts[k][0][0][2] and stmts[k][0][0][0] == "fi"
 def _scan_shell(lines: list[tuple[int, str]], scope: str, folded: bool = False, depth: int = 0, init_or: bool = False) -> tuple[list[_Hit], list[tuple[int, str]]]:
     if depth > 4: return [], []
     toks, cmts = _tok_shell(lines, folded=folded); hits, stmts, cur, sep = [], [], [], "\n"
@@ -170,7 +233,7 @@ def _scan_shell(lines: list[tuple[int, str]], scope: str, folded: bool = False, 
                 if _PLUS_E_RE.match(a): hits.append((scope, "set-plus-e", "set +e", cln, "CI command disables fail-fast with set +e"))
                 elif a == "+o" and ai + 1 < len(args) and args[ai + 1] in ("errexit", "pipefail"): hits.append((scope, f"set-plus-{args[ai + 1]}", f"set +o {args[ai + 1]}", cln, f"CI command disables {args[ai + 1]} with set +o {args[ai + 1]}"))
         if in_or and (cmd in _TRUE_CMDS or cmd == ":"):
-            if not _is_optional_tag_fetch_or_true(stmts, si, raw, idx, psep, init_or, grp):
+            if not _is_optional_tag_fetch_or_true(stmts, si, raw, idx, psep, init_or, grp) and not _is_git_missing_prefetch_or_true(stmts, si, raw, idx, psep, init_or, grp):
                 lbl = "|| true" if cmd in _TRUE_CMDS else "|| :"; hits.append((scope, "or-true" if cmd in _TRUE_CMDS else "or-colon", lbl, cln, f"CI command masks failure with {lbl}"))
         elif in_or and cmd in ("exit", "return") and args and args[0] == "0": hits.append((scope, f"or-{cmd}-0", f"|| {cmd} 0", cln, f"CI command masks failure with || {cmd} 0"))
         elif not in_or and if_d == case_d == loop_d == 0 and not grp and saw_cmd and not in_and:
