@@ -30,6 +30,14 @@ _NI_CAP_GUARD_RE = re.compile(r"^(?:(?:ensure|require|check)_.+|.+_(?:allowed|su
 _NI_CAP_WATCH_NAMES = frozenset({"NotImplementedError", "str", "builtins"})
 _NI_CAP_TARGET_NAMES = _OS_CAP_TARGET_NAMES | _NI_CAP_WATCH_NAMES
 _NI_CAP_NAME_TARGETS = _OS_CAP_NAME_TARGETS | _NI_CAP_WATCH_NAMES
+_MEM_CAP_EXCS = frozenset({"MemoryError", "builtins.MemoryError"})
+_MEM_CAP_NP_FUNCS = frozenset({"numpy.zeros", "numpy.empty", "numpy.ones"})
+_MEM_CAP_NP_KW = frozenset({"shape", "dtype", "order"})
+_MEM_CAP_BUILTIN_FUNCS = frozenset({"bytearray", "bytes", "builtins.bytearray", "builtins.bytes"})
+_MEM_CAP_WATCH_NAMES = frozenset({"MemoryError", "numpy", "bytearray", "bytes", "zeros", "empty", "ones"})
+_MEM_CAP_TARGET_NAMES = _NI_CAP_TARGET_NAMES | _MEM_CAP_WATCH_NAMES
+_MEM_CAP_NAME_TARGETS = _NI_CAP_NAME_TARGETS | _MEM_CAP_WATCH_NAMES
+_MEM_CAP_MIN_BYTES = 1 << 20
 _EXIT_ZERO_CALLS = frozenset({"sys.exit", "os._exit", "exit", "quit", "builtins.exit", "builtins.quit"})
 _STRONG_UNITTEST = frozenset({"assertEqual", "assertEquals", "assertIs", "assertIsNone", "assertDictEqual", "assertListEqual", "assertTupleEqual", "assertSetEqual", "assertSequenceEqual", "assertMultiLineEqual", "assertCountEqual", "assertItemsEqual"})
 _UNITTEST_EQ_KW = {"assertDictEqual": ("d1", "d2"), "assertListEqual": ("list1", "list2"), "assertTupleEqual": ("tuple1", "tuple2")}
@@ -213,18 +221,18 @@ def _os_cap_mut_names(stmts: list[ast.stmt]) -> frozenset[str]:
     out: set[str] = set()
     for st in stmts:
         for n in ast.walk(st):
-            if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)) and (n.attr in _NI_CAP_TARGET_NAMES or _NI_CAP_GUARD_RE.match(n.attr)):
+            if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)) and (n.attr in _MEM_CAP_TARGET_NAMES or _NI_CAP_GUARD_RE.match(n.attr)):
                 out.add(n.attr)
-            elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and (n.id in _NI_CAP_NAME_TARGETS or _NI_CAP_GUARD_RE.match(n.id)):
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and (n.id in _MEM_CAP_NAME_TARGETS or _NI_CAP_GUARD_RE.match(n.id)):
                 out.add(n.id)
-            elif isinstance(n, _FN_CLS) and (n.name in _NI_CAP_TARGET_NAMES or _NI_CAP_GUARD_RE.match(n.name)):
+            elif isinstance(n, _FN_CLS) and (n.name in _MEM_CAP_TARGET_NAMES or _NI_CAP_GUARD_RE.match(n.name)):
                 out.add(n.name)
             elif isinstance(n, ast.Call) and (ch := _chain(n.func)) is not None and ch.rsplit(".", 1)[-1] in _OS_CAP_PATCH_LEAVES:
                 for a in (*n.args, *(k.value for k in n.keywords)):
                     for sub in ast.walk(a):
                         if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
                             leaf = sub.value.rsplit(".", 1)[-1]
-                            if leaf in _NI_CAP_TARGET_NAMES or _NI_CAP_GUARD_RE.match(leaf):
+                            if leaf in _MEM_CAP_TARGET_NAMES or _NI_CAP_GUARD_RE.match(leaf):
                                 out.add(leaf)
     return frozenset(out)
 def _rebinds_names(stmts: list[ast.stmt], names: frozenset[str]) -> bool:
@@ -300,6 +308,85 @@ def _is_os_cap_handler(body: list[ast.stmt], exc_type: ast.expr | None, aliases:
         return fres.rsplit(".", 1)[-1] not in mut_names
     if isinstance(call.func, ast.Attribute) and call.func.attr in _OS_CAP_METHODS and call.func.attr not in mut_names:
         return all(isinstance(n, _OS_CAP_RECV_NODES) for n in ast.walk(call.func.value))
+    return False
+def _mem_size_ok(node: ast.AST) -> bool:
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        return False
+    if isinstance(node, ast.Tuple):
+        if not node.elts:
+            return False
+        prod, all_const = 1, True
+        for elt in node.elts:
+            if isinstance(elt, ast.UnaryOp) and isinstance(elt.op, ast.USub):
+                return False
+            ok, val = _const_val(elt)
+            if ok:
+                if type(val) is not int or val <= 0:
+                    return False
+                prod *= val
+            else:
+                all_const = False
+        return (prod >= _MEM_CAP_MIN_BYTES) if all_const else True
+    ok, val = _const_val(node)
+    if ok:
+        return type(val) is int and val >= _MEM_CAP_MIN_BYTES
+    return True
+def _is_mem_cap_handler(body: list[ast.stmt], exc_type: ast.expr | None, aliases: dict[str, str], mut_names: frozenset[str]) -> bool:
+    if len(body) != 1 or exc_type is None:
+        return False
+    st = body[0]
+    tgt: ast.expr | None = None
+    if isinstance(st, ast.Expr):
+        call = st.value
+    elif isinstance(st, ast.Assign) and len(st.targets) == 1:
+        tgt, call = st.targets[0], st.value
+    elif isinstance(st, ast.AnnAssign) and st.value is not None:
+        if any(isinstance(n, _OPT_DEP_ARG_BAD) for n in ast.walk(st.annotation)):
+            return False
+        tgt, call = st.target, st.value
+    else:
+        return False
+    if not isinstance(call, ast.Call):
+        return False
+    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+        return False
+    if any(isinstance(n, _OPT_DEP_ARG_BAD) for a in (*call.args, *(k.value for k in call.keywords)) for n in ast.walk(a)):
+        return False
+    if (ch := _chain(call.func)) is None or (call_root := ch.split(".", 1)[0]) in mut_names:
+        return False
+    if tgt is not None:
+        if (tch := _chain(tgt)) is None:
+            return False
+        blocked_tgt = _MEM_CAP_WATCH_NAMES | {"builtins", "pytest", "unittest", call_root}
+        if any(p in blocked_tgt for p in tch.split(".")):
+            return False
+    items = exc_type.elts if isinstance(exc_type, ast.Tuple) else [exc_type]
+    if not items:
+        return False
+    for it in items:
+        if _chain(it) is None or (res := _resolve(it, aliases)) not in _MEM_CAP_EXCS or res.rsplit(".", 1)[-1] in mut_names:
+            return False
+        if res == "builtins.MemoryError" and "builtins" in mut_names:
+            return False
+    fres = _resolve(call.func, aliases)
+    if fres is None or fres.rsplit(".", 1)[-1] in mut_names:
+        return False
+    if fres in _MEM_CAP_BUILTIN_FUNCS:
+        if fres.startswith("builtins.") and "builtins" in mut_names:
+            return False
+        return len(call.args) == 1 and not call.keywords and _mem_size_ok(call.args[0])
+    if fres in _MEM_CAP_NP_FUNCS:
+        if "numpy" in mut_names:
+            return False
+        kw_seen: set[str] = set()
+        for k in call.keywords:
+            if k.arg not in _MEM_CAP_NP_KW or k.arg in kw_seen:
+                return False
+            kw_seen.add(k.arg)
+        if len(call.args) > 3 or (call.args and "shape" in kw_seen):
+            return False
+        shape = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "shape"), None)
+        return shape is not None and _mem_size_ok(shape)
     return False
 def _opt_dep_scope_binds(stmts: list[ast.stmt]) -> set[str]:
     globs, nonlocs, locs = _scope_info([s for s in stmts if not isinstance(s, _IMP_PAIR)])
@@ -1669,6 +1756,8 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
                             h_cond = True
                             if h.name and not _rebinds_names(h.body, frozenset({h.name, "str", "builtins"})):
                                 h_exc_name = h.name
+                        if not h_cond and os_cap_mut_fn is not None and _is_mem_cap_handler(s.body, h.type, opt_a, os_cap_mut_fn()):
+                            h_cond = True
                     ht = set(taint); (h.name and ht.discard(h.name)); used_taint |= walk(h.body, {**aliases, h.name: ""} if h.name else aliases, cur_env, {k: v for k, v in fns.items() if k != h.name}, scope_gn, False, h_cond, ht, cur_std_blk_fn, raised_skips, cur_opt_rb_fn, h_exc_name); (h.name and ht.discard(h.name)); merged |= ht
                 subj_t = isinstance(s, ast.Match) and _loads_tainted(s.subject, taint)
                 for mc in getattr(s, "cases", ()):
