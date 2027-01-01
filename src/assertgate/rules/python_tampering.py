@@ -353,12 +353,12 @@ def _cond_canon(expr: ast.AST, aliases: dict[str, str], mutated_roots: frozenset
             else: parts.append(f"{field}={val!r}")
         return f"{type(n).__name__}({','.join(parts)})"
     return rec(expr)
-def _cond_mut_roots(tree: ast.Module, mod_al: dict[str, set[str]]) -> tuple[bool, frozenset[str]]:
+def _cond_mut_roots(tree: ast.Module, mod_al: dict[str, set[str]], _excl_top_defs: frozenset[str] = frozenset()) -> tuple[bool, frozenset[str]]:
     if _mod_rebound(tree, False)[0]: return True, frozenset()
     mut: set[str] = set(); base_al = _init_al(mod_al); checked_p: set[int] = set(); bad_names = _DYN_NS_NAMES | _ATTR_MUT_CALLS | _OVERRIDE_DUNDERS | _ENV_ITEM_MUT_CALLS
     for st in tree.body:
         if isinstance(st, ast.ImportFrom) and st.level > 0: mut.update(a.asname or a.name for a in st.names if a.name != "*")
-        elif not isinstance(st, (ast.Import, ast.ImportFrom)): mut.update(_block_binds(st))
+        elif not isinstance(st, (ast.Import, ast.ImportFrom)) and not (isinstance(st, ast.FunctionDef) and st.name in _excl_top_defs): mut.update(_block_binds(st))
     for n in ast.walk(tree):
         if _is_dyn_ns(n) or (isinstance(n, ast.Name) and n.id in bad_names) or (isinstance(n, ast.Attribute) and n.attr in bad_names) or (isinstance(n, (ast.Import, ast.ImportFrom)) and any(a.name in bad_names or a.name == "*" for a in n.names)): return True, frozenset()
         if isinstance(n, ast.Global): mut.update(n.names)
@@ -1931,6 +1931,73 @@ def _remap_scope(scope: str, renames: dict[str, str]) -> str:
     while cur not in renames and "." in cur: cur = cur.rsplit(".", 1)[0]
     return renames[cur] + scope[len(cur):] if cur in renames else scope
 _SAFE_COND_BUILTINS = frozenset({"bool", "int", "float", "str", "bytes", "len", "isinstance", "issubclass", "hasattr", "getattr", "tuple", "list", "set", "frozenset", "dict", "any", "all", "min", "max"})
+_SAFE_HELP_BUILTINS = _SAFE_COND_BUILTINS | frozenset({"Exception", "BaseException", "OSError", "ImportError", "ModuleNotFoundError", "RuntimeError", "ValueError", "TypeError", "ConnectionError", "TimeoutError"})
+_HELP_BAD_NODES = (*_IMP_PAIR, *_GLOB_NONLOC, ast.FunctionDef, ast.ClassDef, ast.AsyncFunctionDef, ast.Delete, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom, ast.Lambda, *_COMPS)
+def _top_fn_binds(tree: ast.Module) -> tuple[dict[str, ast.FunctionDef], Counter[str]]:
+    defs: dict[str, ast.FunctionDef] = {}; cnt: Counter[str] = Counter()
+    for s in tree.body:
+        if isinstance(s, ast.FunctionDef):
+            cnt[s.name] += 1
+            if not s.decorator_list and s.name not in defs: defs[s.name] = s
+        elif isinstance(s, _IMP_PAIR):
+            for a in s.names: cnt[a.asname or a.name.split(".", 1)[0]] += 1
+        else:
+            for nm in _block_binds(s): cnt[nm] += 1
+    return defs, cnt
+def _hlp_refs_ok(fn: ast.FunctionDef, cands: set[str], old_a: dict[str, str], new_a: dict[str, str], mut_u: frozenset[str]) -> bool:
+    bound = _fn_args(fn)
+    for st in fn.body:
+        for n in ast.walk(st):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)): bound.add(n.id)
+            elif isinstance(n, ast.ExceptHandler) and n.name: bound.add(n.name)
+    def _ok_nodes(nodes, bnd: set[str] | frozenset[str]) -> bool:
+        for root in nodes:
+            for n in ast.walk(root):
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in bnd:
+                    if n.id in cands: continue
+                    if n.id in old_a and n.id in new_a and old_a[n.id] and old_a[n.id] == new_a[n.id] and not _hit_mut_root(n.id, mut_u) and not _hit_mut_root(old_a[n.id], mut_u): continue
+                    if n.id in _SAFE_HELP_BUILTINS and n.id not in old_a and n.id not in new_a and not _hit_mut_root(n.id, mut_u): continue
+                    return False
+                if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load) and (ch := _chain(n)) is not None:
+                    rt = ch.split(".", 1)[0]
+                    if rt not in bnd and (_hit_mut_root(ch, mut_u) or ((res := _resolve(n, old_a)) is not None and _hit_mut_root(res, mut_u))): return False
+        return True
+    sig_exprs = [
+        *fn.args.defaults,
+        *(d for d in fn.args.kw_defaults if d is not None),
+        *(a.annotation for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs, fn.args.vararg, fn.args.kwarg) if a is not None and a.annotation is not None),
+        *([fn.returns] if fn.returns is not None else ()),
+    ]
+    return _ok_nodes(sig_exprs, ()) and _ok_nodes(fn.body, bound)
+def _unchanged_cond_helpers(old_tree: ast.Module, new_tree: ast.Module, old_a: dict[str, str], new_a: dict[str, str], old_cmut: tuple[bool, frozenset[str]], new_cmut: tuple[bool, frozenset[str]], old_mal: dict[str, set[str]], new_mal: dict[str, set[str]]) -> tuple[frozenset[str], frozenset[str]]:
+    u_mut = old_cmut[1] | new_cmut[1]
+    if old_cmut[0] or new_cmut[0]: return frozenset(), u_mut
+    od, oc = _top_fn_binds(old_tree); nd, nc = _top_fn_binds(new_tree)
+    cands = {nm for nm, odf in od.items() if nm in nd and oc[nm] == 1 and nc[nm] == 1 and ast.dump(odf) == ast.dump(nd[nm]) and not any(x is not odf and isinstance(x, _HELP_BAD_NODES) for x in ast.walk(odf))}
+    if not cands: return frozenset(), u_mut
+    o_eff = _cond_mut_roots(old_tree, old_mal, frozenset(cands)); n_eff = _cond_mut_roots(new_tree, new_mal, frozenset(cands))
+    if o_eff[0] or n_eff[0]: return frozenset(), u_mut
+    mut_u = o_eff[1] | n_eff[1]; cands -= mut_u; changed = True
+    while changed and cands:
+        changed = False
+        for nm in list(cands):
+            if not _hlp_refs_ok(od[nm], cands, old_a, new_a, mut_u): cands.remove(nm); changed = True
+    return frozenset(cands), mut_u
+def _same_file_cond_sig(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str], reasoned: set[int], bad_cond: bool, mut_roots: frozenset[str], hlp_names: frozenset[str]) -> tuple[str, ...] | None:
+    if bad_cond: return None
+    if cls_node is not None and (cls_node.bases or cls_node.keywords): return None
+    cls_binds = set().union(*(_block_binds(st) for st in cls_node.body)) if cls_node is not None else set()
+    hlp_a = {**mod_a, **{h: f"<local_fn>.{h}" for h in hlp_names}} if hlp_names else mod_a
+    dec_hlp_a = {**hlp_a, **{k: "" for k in cls_binds}} if cls_binds else hlp_a
+    cls_skip_r = bool(cls_node and cls_node.decorator_list and any((cls_node.decorator_list[-1].end_lineno or cls_node.decorator_list[-1].lineno) < ln <= cls_node.lineno for ln in reasoned))
+    cls_decs = () if (cls_node is None or cls_skip_r) else cls_node.decorator_list
+    csigs: list[str] = []
+    for d, d_hlp_a in (*((d, hlp_a) for d in cls_decs), *((d, dec_hlp_a) for d in fn.decorator_list)):
+        if _skip_hits(d, mod_a) == 0 or any(d.lineno <= ln <= (d.end_lineno or d.lineno) for ln in reasoned): continue
+        h, u = _dec_skip_counts(d, mod_a)
+        if h != 1 or u != 0 or _dec_cond_expr(d, mod_a) is None or (cs := _dec_cond_sig(d, d_hlp_a, mut_roots, False)) is None: return None
+        csigs.append(cs)
+    return tuple(sorted(csigs)) if csigs else None
 def _has_module_skip(tree: ast.Module, aliases: dict[str, str]) -> bool:
     return any(isinstance(s, (ast.Assign, ast.AnnAssign)) and s.value is not None and any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in (s.targets if isinstance(s, ast.Assign) else (s.target,))) and _skip_hits(s.value, aliases) > 0 for s in tree.body)
 def _module_cond_skip_sig(tree: ast.Module, aliases: dict[str, str], cond_mut: tuple[bool, frozenset[str]]) -> tuple[str, ...] | None:
@@ -2589,6 +2656,11 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
     unmatched_new: dict[tuple[str, str, str, str], list[str]] = {}
     [unmatched_new.setdefault(_fn_sig(nfn), []).append(nq) for nq, (nfn, _) in new_t.items() if nq not in old_t]
     out: list[Finding] = []; del_moves: list[tuple] = []; add_moves: list[tuple] = []; matched_new = {q for q in old_t if q in new_t}; used_split_new: set[str] = set(); split_pairs: dict[int, tuple[int, str]] = {}; renames: dict[str, str] = {}
+    fc_box: list[tuple[frozenset[str], frozenset[str]] | None] = [None]
+    def _fc_sig(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str], r_set: set[int]) -> tuple[str, ...] | None:
+        if mod_skip or old_cmut[0] or new_cmut[0]: return None
+        if fc_box[0] is None: fc_box[0] = _unchanged_cond_helpers(old_tree, new_tree, old_a, new_a, old_cmut, new_cmut, old_mal, new_mal)
+        return _same_file_cond_sig(fn, cls_node, mod_a, r_set, False, fc_box[0][1], fc_box[0][0])
     for oq, (ofn, ocls) in old_t.items():
         oseqs = _seqs(old_tree, old_a, old_seqs, old_cls_cache, ocls, old_mr0)
         old_vis: set[int] = set(); new_vis: set[int] = set()
@@ -2600,7 +2672,8 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
                 hc, hs = _hlp_eff(old_tree, old_a, old_mal, old_r, old_hlp_cache, ocls, ofn)
                 f = Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, ofn.lineno, f"deleted test '{oq}' (asserts={oa} raises={ora})", oq)
                 dm = (oa, ora, os_, osk, ot, ousk, o_pm, _skip_dec_sig(ofn, ocls, old_a), (o_tot[0] + hc, o_tot[1], o_tot[2] + hs), o_csigs)
-                out.append(f); del_moves.append((path, f, osig, (*dm, same_pm_sig) if same_pm_sig is not None else dm))
+                fc_s = _fc_sig(ofn, ocls, old_a, old_r) if (osk > 0 and ousk == 0 and unmatched_new) else None
+                out.append(f); del_moves.append((path, f, osig, (*dm, same_pm_sig, fc_s) if (same_pm_sig is not None or fc_s is not None) else dm))
             continue
         matched_new.add(nq); nfn, ncls = new_t[nq]
         if nq != oq: renames[f"<module>.{oq}"] = f"<module>.{nq}"
@@ -2675,7 +2748,8 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
         if (not mod_skip or same_pm_sig is not None) and nq not in used_split_new:
             hc, hs = _hlp_eff(new_tree, new_a, new_mal, reasoned, new_hlp_cache, ncls, nfn)
             am = (nm[0], nm[1], nm[2], nm[5], nm[6], nm[9], nm[11], _skip_dec_sig(nfn, ncls, new_a), (nm[10][0] + hc, nm[10][1], nm[10][2] + hs), nm[12])
-            add_moves.append((path, nq, _fn_sig(nfn), (*am, same_pm_sig) if same_pm_sig is not None else am))
+            fc_s = _fc_sig(nfn, ncls, new_a, reasoned) if (nm[5] > 0 and nm[9] == 0 and del_moves) else None
+            add_moves.append((path, nq, _fn_sig(nfn), (*am, same_pm_sig, fc_s) if (same_pm_sig is not None or fc_s is not None) else am))
         if nm[5] > 0:
             sk_sev, sk_msg = (Severity.ERROR, "skip/xfail added on new test") if nm[9] > 0 else (cond_sk_sev, "conditional skip added on new test")
             out.append(Finding(RuleId.SKIP_ADDED, sk_sev, path, nfn.lineno, sk_msg, nq))

@@ -249,6 +249,7 @@ def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: l
     _is_blocked = lambda dest_path, nq: _is_blk(dest_path, nq, blocked_mods, blocked_syms)
     _is_hard_blocked = lambda dest_path, nq: _is_blk(dest_path, nq, hard_mods, hard_syms)
     _same_pm = lambda m: m[10] if len(m) > 10 else None
+    _same_fc = lambda m: m[11] if len(m) > 11 else None
     pool: dict[object, list[tuple[str, str, tuple]]] = {}
     for dest_path, nq, sig, nm in sorted(added, key=lambda x: (x[0], x[1])):
         if _same_pm(nm) is None: pool.setdefault(sig, []).append((dest_path, nq, nm))
@@ -286,6 +287,24 @@ def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: l
             if pm_demoted:
                 demote_ids.update(pm_demoted)
                 rem_del = [e for e in rem_del if id(e[1]) not in pm_demoted]
+        if rem_del:
+            same_fc_ok: dict[tuple[str, object], list[tuple[str, str, tuple]]] = {}
+            for dest_p, nq, _, m in added:
+                if (sfc := _same_fc(m)) is not None and _same_pm(m) is None and (dest_p, nq) not in used and not _is_hard_blocked(dest_p, nq) and m[3] == len(sfc) and m[4] == 0 and m[5] == 0 and _has_chk(m):
+                    same_fc_ok.setdefault((dest_p, sfc), []).append((dest_p, nq, m))
+            by_dp_fc: dict[tuple[str, object], list[tuple]] = {}
+            for entry in rem_del:
+                if (sfc := _same_fc(entry[2])) is not None and _same_pm(entry[2]) is None: by_dp_fc.setdefault((entry[0], sfc), []).append(entry)
+            fc_demoted: set[int] = set()
+            for key, grp in by_dp_fc.items():
+                if not (sf_adds := same_fc_ok.get(key)): continue
+                sf_dt = [_del_fb(m) for _, _, m in grp]; sf_at = [_add_tot(m) for _, _, m in sf_adds]
+                if sum(t[0] for t in sf_at) >= sum(t[0] for t in sf_dt) and sum(t[1] for t in sf_at) >= sum(t[1] for t in sf_dt) and sum(t[2] for t in sf_at) >= sum(t[2] for t in sf_dt):
+                    fc_demoted.update(id(fn) for _, fn, _ in grp)
+                    used.update((dp, nq) for dp, nq, _ in sf_adds)
+            if fc_demoted:
+                demote_ids.update(fc_demoted)
+                rem_del = [e for e in rem_del if id(e[1]) not in fc_demoted]
         if rem_del:
             cond_items = sorted([(dest_p, nq, m) for dest_p, nq, _, m in added if _same_pm(m) is None and (dest_p, nq) not in used and not _is_hard_blocked(dest_p, nq) and m[4] == 0 and _cond_ok(m) and _has_chk(m)], key=lambda x: (x[0], x[1]))
             clean_items = sorted([(dest_p, nq, m) for dest_p, nq, _, m in added if _same_pm(m) is None and (dest_p, nq) not in used and not _is_blocked(dest_p, nq) and m[3] == 0 and m[4] == 0 and m[5] == 0 and _has_chk(m)], key=lambda x: (x[0], x[1]))

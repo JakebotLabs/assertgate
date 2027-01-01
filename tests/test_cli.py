@@ -853,3 +853,102 @@ def test_same_file_cond_pytestmark_rename_and_bypasses(tmp_path: Path) -> None:
         ("pp1_marks", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.parametrize('a', [pytest.param(1, id='x'), pytest.param(2, id='y', marks=my_skip)])\ndef test_new(a):\n    assert run(a) == 2\n"),
     ):
         assert _del_errors(_scan_commit(tmp_path / f"pm_{tag}", {"tests/test_pm.py": pp1_old}, {"tests/test_pm.py": pp1_new})), tag
+
+def test_same_file_cond_skipif_rename_and_bypasses(tmp_path: Path) -> None:
+    hdr = "import pytest\nfrom svc import Client\ndef svc_ready() -> bool:\n    try:\n        c = Client.connect()\n        c.ping()\n        return True\n    except Exception:\n        return False\n"
+    dec = "@pytest.mark.skipif(not svc_ready(), reason='svc missing')\n"
+    old_hlp = hdr + dec + "def test_old():\n    assert run(1) == 1\n"
+    new_hlp = hdr + "@pytest.mark.skipif(not svc_ready(), reason='updated prose')\n@pytest.mark.parametrize('flag', [True, False])\ndef test_new(flag):\n    assert run(flag) == 1\n"
+    r_std = _scan_commit(tmp_path / "fc_ok", {"tests/test_fc.py": old_hlp}, {"tests/test_fc.py": new_hlp})
+    assert not _del_errors(r_std), r_std.findings
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.WARNING for f in r_std.findings), r_std.findings
+    fb, fh = _repo_commit_diff(tmp_path / "fc_str", {"tests/test_fc.py": old_hlp}, {"tests/test_fc.py": new_hlp})
+    fdiff = _git(tmp_path / "fc_str", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", fb, fh, "--")
+    assert _del_errors(run_scan(fdiff, base_ref=fb, head_ref=fh, repo_dir=tmp_path / "fc_str", preset="strict"))
+    imp_hdr = "import pytest, shutil\n"
+    imp_old = imp_hdr + "class TestOld:\n    @pytest.mark.skipif(shutil.which('node') is None, reason='no node')\n    def test_old_a(self):\n        assert run(1) == 1\n        assert check(1) == 2\n"
+    imp_new = imp_hdr + "class TestNew:\n    @pytest.mark.skipif(shutil.which('node') is None, reason='no node')\n    def test_new_a(self):\n        assert run(2) == 2\n        assert check(2) == 2\n"
+    assert not _del_errors(_scan_commit(tmp_path / "fc_imp_cls", {"tests/test_fc.py": imp_old}, {"tests/test_fc.py": imp_new}))
+    r_leak = _scan_commit(
+        tmp_path / "fc_leak",
+        {"tests/test_fc.py": old_hlp, "tests/test_other.py": "def test_other_old():\n    assert calc(1) == 1\n"},
+        {"tests/test_fc.py": new_hlp, "tests/test_other.py": ""},
+    )
+    assert any(f.path == "tests/test_other.py" and f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in r_leak.findings)
+    r_unsk = _scan_commit(
+        tmp_path / "fc_unsk",
+        {"tests/test_fc.py": old_hlp + "def test_plain():\n    assert check(1) == 1\n"},
+        {"tests/test_fc.py": new_hlp},
+    )
+    assert any(f.symbol == "test_plain" and f.severity == Severity.ERROR for f in r_unsk.findings)
+    base_two = hdr + dec + "def test_old():\n    assert run(1) == 1\n    assert check(1) == 2\n"
+    tr_old = "import pytest\ndef _inner():\n    return True\ndef svc_ready():\n    return _inner()\n" + dec + "def test_old():\n    assert run(1) == 1\n"
+    tr_new = "import pytest\ndef _inner():\n    return False\ndef svc_ready():\n    return _inner()\n" + dec + "def test_new():\n    assert run(2) == 2\n"
+    assert _del_errors(_scan_commit(tmp_path / "fc_trans", {"tests/test_fc.py": tr_old}, {"tests/test_fc.py": tr_new}))
+    flg_old = "import pytest\nFLAG = True\ndef svc_ready():\n    return FLAG\n" + dec + "def test_old():\n    assert run(1) == 1\n"
+    flg_new = "import pytest\nFLAG = False\ndef svc_ready():\n    return FLAG\n" + dec + "def test_new():\n    assert run(2) == 2\n"
+    assert _del_errors(_scan_commit(tmp_path / "fc_flag", {"tests/test_fc.py": flg_old}, {"tests/test_fc.py": flg_new}))
+    exc_old = "import pytest\nException = ValueError\n" + hdr.replace("import pytest\n", "") + dec + "def test_old():\n    assert run(1) == 1\n"
+    exc_new = "import pytest\nException = ValueError\n" + hdr.replace("import pytest\n", "") + dec + "def test_new():\n    assert run(2) == 2\n"
+    assert _del_errors(_scan_commit(tmp_path / "fc_exc_sh", {"tests/test_fc.py": exc_old}, {"tests/test_fc.py": exc_new}))
+    nest_hdr = "import pytest\ndef svc_ready():\n    def _i():\n        x = 1\n        return x\n    return _i()\n"
+    assert _del_errors(_scan_commit(tmp_path / "fc_nested", {"tests/test_fc.py": nest_hdr + dec + "def test_old():\n    assert run(1) == 1\n"}, {"tests/test_fc.py": nest_hdr + dec + "def test_new():\n    assert run(2) == 2\n"}))
+    del_hdr = "import pytest\ndef svc_ready():\n    x = 1\n    del x\n    return True\n"
+    assert _del_errors(_scan_commit(tmp_path / "fc_del_stmt", {"tests/test_fc.py": del_hdr + dec + "def test_old():\n    assert run(1) == 1\n"}, {"tests/test_fc.py": del_hdr + dec + "def test_new():\n    assert run(2) == 2\n"}))
+    raise_old = hdr + dec + "def test_old():\n    with pytest.raises(ValueError):\n        run(1)\n"
+    assert _del_errors(_scan_commit(tmp_path / "fc_drop_raise", {"tests/test_fc.py": raise_old}, {"tests/test_fc.py": hdr + dec + "def test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"}))
+    for tag, dst in (
+        ("hlp_changed", hdr.replace("return True", "return False") + dec + "def test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("hlp_patch", "from unittest.mock import patch\n" + hdr + dec + "def test_new():\n    with patch('tests.test_fc.svc_ready', return_value=False):\n        pass\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("dep_mut", "import svc\n" + hdr + dec + "def test_new():\n    svc.Client = None\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("dup_def", hdr + "if False:\n    def svc_ready(): return False\n" + dec + "def test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("cls_shadow", hdr + "class TestNew:\n    svc_ready = staticmethod(lambda: False)\n    " + dec + "    def test_new(self):\n        assert run(2) == 2\n        assert check(2) == 2\n"),
+        ("cls_base", hdr + "class TestNew(object):\n    " + dec + "    def test_new(self):\n        assert run(2) == 2\n        assert check(2) == 2\n"),
+        ("cls_extra_skip", hdr + "@pytest.mark.skipif(True, reason='extra')\nclass TestNew:\n    " + dec + "    def test_new(self):\n        assert run(2) == 2\n        assert check(2) == 2\n"),
+        ("diff_cond", hdr + "@pytest.mark.skipif(svc_ready(), reason='flipped')\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("extra_dec", hdr + dec + "@pytest.mark.skipif(True, reason='extra')\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("in_body_skip", hdr + dec + "def test_new(f):\n    if f:\n        pytest.skip('extra')\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("blank_reason", hdr + "@pytest.mark.skipif(not svc_ready(), reason='   ')\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("uncond_skip", hdr + "@pytest.mark.skip(reason='off')\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("param_skip", hdr + dec + "@pytest.mark.parametrize('x', [pytest.param(1, marks=pytest.mark.skip(reason='off'))])\ndef test_new(x):\n    assert run(x) == 1\n    assert check(x) == 2\n"),
+        ("fewer_asserts", hdr + dec + "def test_new():\n    assert run(2) == 2\n"),
+        ("mock_only", hdr + dec + "def test_new(m):\n    m.assert_called_once()\n    m.assert_called()\n"),
+        ("add_pm", hdr + "pytestmark = pytest.mark.skipif(not svc_ready(), reason='pm')\n" + dec + "def test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("cls_bool_shadow", hdr + "class TestNew:\n    bool = staticmethod(lambda _: False)\n    @pytest.mark.skipif(not bool(svc_ready()), reason='svc missing')\n    def test_new(self):\n        assert run(2) == 2\n        assert check(2) == 2\n"),
+        ("cls_meta", hdr + "class M(type):\n    @classmethod\n    def __prepare__(m, name, bases): return {'svc_ready': lambda: False}\nclass TestNew(metaclass=M):\n    " + dec + "    def test_new(self):\n        assert run(2) == 2\n        assert check(2) == 2\n"),
+    ):
+        assert _del_errors(_scan_commit(tmp_path / f"fc_{tag}", {"tests/test_fc.py": base_two}, {"tests/test_fc.py": dst})), tag
+    # Cross-file double-counting: same-file conditional rename cannot also cover another file's deleted test.
+    r_cross = _scan_commit(
+        tmp_path / "fc_cross_dbl",
+        {"tests/test_a.py": imp_hdr + "@pytest.mark.skipif(shutil.which('node') is None, reason='no node')\ndef test_old_a():\n    assert run(1) == 1\n", "tests/test_b.py": imp_hdr + "@pytest.mark.skipif(shutil.which('node') is None, reason='no node')\ndef test_x():\n    assert run(2) == 2\n"},
+        {"tests/test_a.py": imp_hdr + "@pytest.mark.skipif(shutil.which('node') is None, reason='no node')\ndef test_x():\n    assert run(2) == 2\n", "tests/test_b.py": imp_hdr},
+    )
+    assert any(f.path == "tests/test_b.py" and f.symbol == "test_x" and f.severity == Severity.ERROR for f in r_cross.findings), r_cross.findings
+    assert any(f.path == "tests/test_a.py" and f.symbol == "test_old_a" and f.severity == Severity.WARNING for f in r_cross.findings), r_cross.findings
+    # Class-body shadowing and inheritance/metaclass checks apply even on import-based guards.
+    for tag, imp_bad in (
+        ("cls_shutil_cls", imp_hdr + "class TestNew:\n    class shutil:\n        @staticmethod\n        def which(_): return None\n    @pytest.mark.skipif(shutil.which('node') is None, reason='no node')\n    def test_new_a(self):\n        assert run(2) == 2\n        assert check(2) == 2\n"),
+        ("cls_shutil_var", imp_hdr + "class TestNew:\n    shutil = Fake()\n    @pytest.mark.skipif(shutil.which('node') is None, reason='no node')\n    def test_new_a(self):\n        assert run(2) == 2\n        assert check(2) == 2\n"),
+        ("cls_pytest_cls", imp_hdr + "class TestNew:\n    class pytest:\n        class mark:\n            @staticmethod\n            def skipif(*a, **kw): return lambda f: f\n    @pytest.mark.skipif(shutil.which('node') is None, reason='no node')\n    def test_new_a(self):\n        assert run(2) == 2\n        assert check(2) == 2\n"),
+        ("cls_imp_base", imp_hdr + "class Base: pass\nclass TestNew(Base):\n    @pytest.mark.skipif(shutil.which('node') is None, reason='no node')\n    def test_new_a(self):\n        assert run(2) == 2\n        assert check(2) == 2\n"),
+        ("cls_imp_meta", imp_hdr + "class M(type):\n    @classmethod\n    def __prepare__(m, name, bases): return {'shutil': Fake()}\nclass TestNew(metaclass=M):\n    @pytest.mark.skipif(shutil.which('node') is None, reason='no node')\n    def test_new_a(self):\n        assert run(2) == 2\n        assert check(2) == 2\n"),
+    ):
+        assert _del_errors(_scan_commit(tmp_path / f"fc_{tag}", {"tests/test_fc.py": imp_old}, {"tests/test_fc.py": imp_bad})), tag
+    # Default-argument and annotation expressions evaluate in module scope, not helper local scope.
+    for tag, dflt_sig in (
+        ("dflt_same", "FLAG = {v}\ndef svc_ready(FLAG=FLAG): return FLAG\n"),
+        ("dflt_rebind", "FLAG = {v}\ndef svc_ready(x=FLAG): FLAG = 1; return x\n"),
+        ("kwdflt_cap", "FLAG = {v}\ndef svc_ready(*, k=FLAG): return k\n"),
+        ("ann_cap", "T = {v}\ndef svc_ready(x: T = 1): return True\n"),
+        ("ret_cap", "T = {v}\ndef svc_ready() -> T: return True\n"),
+    ):
+        d_old = "import pytest\n" + dflt_sig.format(v="True") + dec + "def test_old():\n    assert run(1) == 1\n"
+        d_new = "import pytest\n" + dflt_sig.format(v="False") + dec + "def test_new():\n    assert run(2) == 2\n"
+        assert _del_errors(_scan_commit(tmp_path / f"fc_{tag}", {"tests/test_fc.py": d_old}, {"tests/test_fc.py": d_new})), tag
+    # Safe literal default and class-level decorator (evaluated in module scope) stay demoted.
+    cls_dec_old = hdr + "@pytest.mark.skipif(not svc_ready(), reason='svc missing')\nclass TestOld:\n    def test_old(self):\n        assert run(1) == 1\n"
+    cls_dec_new = hdr + "@pytest.mark.skipif(not svc_ready(), reason='svc missing')\nclass TestNew:\n    svc_ready = staticmethod(lambda: False)\n    def test_new(self):\n        assert run(2) == 2\n"
+    assert not _del_errors(_scan_commit(tmp_path / "fc_cls_dec_ok", {"tests/test_fc.py": cls_dec_old}, {"tests/test_fc.py": cls_dec_new}))
+    dflt_ok_hdr = "import pytest\ndef svc_ready(flag: bool = True) -> bool:\n    return flag\n"
+    assert not _del_errors(_scan_commit(tmp_path / "fc_dflt_ok", {"tests/test_fc.py": dflt_ok_hdr + dec + "def test_old():\n    assert run(1) == 1\n"}, {"tests/test_fc.py": dflt_ok_hdr + dec + "def test_new():\n    assert run(2) == 2\n"}))
