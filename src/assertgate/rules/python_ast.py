@@ -8,6 +8,7 @@ import re
 import shlex
 import stat
 import tokenize
+from collections import Counter
 
 from typing import NamedTuple
 
@@ -77,8 +78,13 @@ _STDLIB_MOCK_ROOTS = frozenset({
     "os", "pathlib", "random", "re", "requests", "shutil", "socket", "subprocess",
     "sys", "tempfile", "time", "urllib",
 })
-_ALLOW_HINT_RE = re.compile(r"(?:theater|assertgate):\s*allow\b", re.IGNORECASE)
-_ALLOW_RE = re.compile(r"(?:theater|assertgate):\s*allow\b(.*)$", re.IGNORECASE)
+_ALLOW_HINT_RE = re.compile(r"(?:theater|assertgate):\s*allow(?!-)\b", re.IGNORECASE)
+_ALLOW_RE = re.compile(r"(?:theater|assertgate):\s*allow(?!-)\b(.*)$", re.IGNORECASE)
+_ALLOW_DEL_HINT_RE = re.compile(r"(?:theater|assertgate):\s*allow-deleted\b", re.IGNORECASE)
+_ALLOW_DEL_RE = re.compile(r"(?:theater|assertgate):\s*allow-deleted\b(.*)$", re.IGNORECASE)
+_ALLOW_DEL_SEP_RE = re.compile(r"\s+-\s+|(?<!:):(?!:)")
+_ALLOW_DEL_DUP_RE = re.compile(r"#\d+$")
+_ALLOW_DEL_BARE_EXT_RE = re.compile(r"(?:\.(?:pyi?|test\.[cm]?[jt]sx?|spec\.[cm]?[jt]sx?))$", re.I)
 _PLACEHOLDER_REASONS = frozenset({"", "none", "na", "n/a", "todo", "fixme"})
 _WORD_RE = re.compile(r"[A-Za-z0-9]{3,}")
 _SYSTEM_DIRS = frozenset({
@@ -146,6 +152,73 @@ def _scan_allows(tree: ast.Module, source: str, path: str, *, site_spans: dict[i
                 findings.append(f)
                 if site_spans is not None: site_spans[id(f)] = (fn.lineno, fn.body[0].end_lineno or fn.body[0].lineno)
     return findings, reasoned
+
+def _norm_del_path(raw: str) -> str:
+    p = raw.replace("\\", "/")
+    while p.startswith("./"): p = p[2:]
+    return p
+
+def _bad_del_path(raw: str) -> bool:
+    p = raw.replace("\\", "/")
+    if not p or p.startswith("/") or p.endswith("/") or "//" in p: return True
+    while p.startswith("./"): p = p[2:]
+    return not p or p.endswith("/") or any(s in ("", ".", "..") for s in p.split("/"))
+
+def _bad_del_sym(raw: str) -> bool:
+    return not raw or raw.lower() == "all" or raw in (".", "..") or raw.startswith((".", ">", "/")) or raw.endswith((".", ">", "/"))
+
+def _parse_allow_deleted(text: str) -> tuple[tuple[str | None, str | None] | None, str | None]:
+    if not (m := _ALLOW_DEL_RE.search(text)): return None, None
+    tail = m.group(1).strip()
+    if not tail or tail[0] in ("-", ":"): return None, "allow-deleted marker missing target"
+    if (sep := _ALLOW_DEL_SEP_RE.search(tail)) is None: return None, "allow-deleted marker missing reason"
+    target, reason = tail[: sep.start()].strip(), tail[sep.end() :].strip()
+    if not target: return None, "allow-deleted marker missing target"
+    if "*" in target or "?" in target: return None, "allow-deleted marker rejects wildcards"
+    if not _valid_reason(reason): return None, "allow-deleted marker missing reason"
+    if "::" in target:
+        rel_p, _, sym = target.partition("::")
+        rel_p, sym = rel_p.strip(), sym.strip()
+        if "::" in sym or _bad_del_path(rel_p) or _bad_del_sym(sym): return None, "allow-deleted marker has invalid target"
+        return (_norm_del_path(rel_p), sym), None
+    if "/" in target or "\\" in target:
+        if _bad_del_path(target): return None, "allow-deleted marker has invalid target"
+        return (_norm_del_path(target), None), None
+    if _bad_del_sym(target): return None, "allow-deleted marker has invalid target"
+    return (None, target), None
+
+def _scan_allow_deleted_py(tree: ast.Module, source: str, path: str) -> tuple[list[Finding], list[tuple[str | None, str | None]]]:
+    bad: list[Finding] = []; valid: list[tuple[str | None, str | None]] = []
+    if not _ALLOW_DEL_HINT_RE.search(source): return bad, valid
+    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+        if tok.type == tokenize.COMMENT and _ALLOW_DEL_HINT_RE.search(tok.string):
+            mk, err = _parse_allow_deleted(tok.string)
+            if err is not None: bad.append(Finding(RuleId.UNREASONED_ALLOW, Severity.ERROR, path, tok.start[0], err))
+            elif mk is not None: valid.append(mk)
+    if (doc := ast.get_docstring(tree, clean=False)) is not None and _ALLOW_DEL_HINT_RE.search(doc):
+        base_ln = tree.body[0].lineno
+        for offset, ln_txt in enumerate(doc.splitlines()):
+            if _ALLOW_DEL_HINT_RE.search(ln_txt):
+                mk, err = _parse_allow_deleted(ln_txt)
+                if err is not None: bad.append(Finding(RuleId.UNREASONED_ALLOW, Severity.ERROR, path, base_ln + offset, err))
+                elif mk is not None: valid.append(mk)
+    return bad, valid
+
+def _apply_allow_deleted(items: list[tuple[str, Finding]], markers: list[tuple[str | None, str | None]], *, path: str | None = None, is_ts: bool = False) -> set[int]:
+    if not items or not markers: return set()
+    norm_p = _norm_del_path(path) if path is not None else None
+    avail: Counter[str] = Counter(sym for rel, sym in markers if sym is not None and (rel is None or (norm_p is not None and rel == norm_p)))
+    if not avail: return set()
+    leaf_of = (lambda q: _ALLOW_DEL_DUP_RE.sub("", q).rsplit(" > ", 1)[-1]) if is_ts else (lambda q: q.rsplit(".", 1)[-1])
+    leaf_cnt = Counter(leaf_of(oq) for oq, _ in items)
+    suppressed: set[int] = set()
+    for oq, fn in items:
+        if avail[oq] > 0: avail[oq] -= 1; suppressed.add(id(fn))
+    for oq, fn in items:
+        if id(fn) in suppressed: continue
+        lf = leaf_of(oq)
+        if leaf_cnt[lf] == 1 and avail[lf] > 0: avail[lf] -= 1; suppressed.add(id(fn))
+    return suppressed
 
 def _fn_allows(fn: ast.FunctionDef | ast.AsyncFunctionDef, reasoned: set[int]) -> bool:
     start, end = min([fn.lineno, *(d.lineno for d in fn.decorator_list)]), (fn.end_lineno or fn.lineno)
