@@ -338,12 +338,26 @@ def test_optional_tag_fetch_or_true_and_fail_closed_guards() -> None:
         "fi"
     )
     assert scan_ci_force_green(WF, "", wf(valid_plain)) == []
+    # Also accept unquoted peel suffixes (^{commit}, ^{tag}, ^{object}) with or without redirects.
+    for peel in ("commit", "tag", "object"):
+        for tail in (" >/dev/null; then", "; then", "\nthen"):
+            unquoted_peel = (
+                "git fetch --quiet --force origin '+refs/tags/v1.0:refs/tags/v1.0' 2>/dev/null || true\n"
+                f"if git rev-parse --quiet --verify refs/tags/v1.0^{{{peel}}}{tail}\n"
+                "  echo found\n"
+                "fi"
+            )
+            assert scan_ci_force_green(WF, "", wf(unquoted_peel)) == [], (peel, tail)
     # Invalid / adversarial variations must all remain ERROR.
     bad_cases = [
         # Missing rev-parse guard.
         "git fetch --quiet --force origin '+refs/tags/t:refs/tags/t' 2>/dev/null || true\necho done",
         # Guard checks a different tag than the one fetched.
         "git fetch origin '+refs/tags/a:refs/tags/a' || true\nif git rev-parse --verify 'refs/tags/b^{commit}' >/dev/null; then\n  echo x\nfi",
+        "git fetch origin '+refs/tags/a:refs/tags/a' || true\nif git rev-parse --verify refs/tags/b^{commit} >/dev/null; then\n  echo x\nfi",
+        # Invalid peel suffix or chained command after unquoted peel suffix.
+        "git fetch origin '+refs/tags/a:refs/tags/a' || true\nif git rev-parse --verify refs/tags/a^{tree} >/dev/null; then\n  echo x\nfi",
+        "git fetch origin '+refs/tags/a:refs/tags/a' || true\nif git rev-parse --verify refs/tags/a^{commit}&&pytest; then\n  echo x\nfi",
         # Guard missing --verify.
         "git fetch origin '+refs/tags/a:refs/tags/a' || true\nif git rev-parse 'refs/tags/a^{commit}' >/dev/null; then\n  echo x\nfi",
         # Chained command before git fetch or after true or inside if condition.

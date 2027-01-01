@@ -105,8 +105,8 @@ def _tok_shell(lines: list[tuple[int, str]], folded: bool = False) -> tuple[list
                 if delim or dq: pending.append((delim, st))
                 continue
             if txt[i : i + 2] in ("||", "&&", "|&"): toks.append((txt[i : i + 2], ln, False)); i += 2; continue
-            if ch in ";&|(){}" and not (ch == "&" and txt[i : i + 2] == "&>"): toks.append((ch, ln, False)); i += 1; continue
-            word, i, q = _read_word(txt, i, " \t\r;|&(){}", hd=(arith == 0))
+            if (ch in ";&|()" and not (ch == "&" and txt[i : i + 2] == "&>")) or (ch == "{" and (i + 1 == n or txt[i + 1] in " \t\r;|&()")) or (ch == "}" and (i + 1 == n or txt[i + 1] in " \t\r;|&()<>")): toks.append((ch, ln, False)); i += 1; continue
+            word, i, q = _read_word(txt, i, " \t\r;|&()", hd=(arith == 0))
             if word or q: toks.append((word, ln, q))
         if not ((rt := txt.rstrip()).endswith("\\") and not rt.endswith("\\\\")): toks.append(("\n", ln, False)); active = bool(pending)
     return toks, cmts
