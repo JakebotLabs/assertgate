@@ -453,7 +453,7 @@ def _iter_tests(tree: ast.Module) -> dict[str, tuple[ast.FunctionDef | ast.Async
 def _is_callable_raises(call: ast.Call, aliases: dict[str, str]) -> bool | None:
     return None if not (res := _resolve_or_self(call.func, aliases)[1]) or (leaf := res.rsplit(".", 1)[-1]) not in _RAISES_SUFFIXES else (len(call.args) > (idx := 2 if leaf.endswith("Regex") else 1) and not (isinstance(call.args[idx], ast.Constant) and call.args[idx].value is None))
 _fn_args = lambda fn: {a.arg for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs, fn.args.vararg, fn.args.kwarg) if a is not None}
-def _scope_info(stmts: list[ast.stmt]) -> tuple[set[str], set[str], set[str]]:
+def _scope_info(stmts: list[ast.stmt], *, include_imports: bool = True, keep_gn: bool = False) -> tuple[set[str], set[str], set[str]]:
     globs: set[str] = set(); nonlocs: set[str] = set(); locs: set[str] = set()
     def rec(node: ast.AST) -> None:
         nt = type(node)
@@ -467,7 +467,9 @@ def _scope_info(stmts: list[ast.stmt]) -> tuple[set[str], set[str], set[str]]:
             for ex in (*node.decorator_list, *exs): rec(ex)
             return
         if isinstance(node, _GLOB_NONLOC): (globs if nt is ast.Global else nonlocs).update(node.names); return
-        if isinstance(node, _IMP_PAIR): locs.update(a.asname or a.name.split(".", 1)[0] for a in node.names if a.name != "*"); return
+        if isinstance(node, _IMP_PAIR):
+            if include_imports: locs.update(a.asname or a.name.split(".", 1)[0] for a in node.names if a.name != "*")
+            return
         if nm := (node.name if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) else (node.rest if nt is ast.MatchMapping else (node.name.id if _TYPE_ALIAS and nt is _TYPE_ALIAS and type(node.name) is ast.Name else None))): locs.add(nm)
         if isinstance(node, _COMPS):
             for ch in ast.iter_child_nodes(node):
@@ -478,7 +480,7 @@ def _scope_info(stmts: list[ast.stmt]) -> tuple[set[str], set[str], set[str]]:
             return
         for ch in ast.iter_child_nodes(node): rec(ch)
     for st in stmts: rec(st)
-    return globs, nonlocs, locs - globs - nonlocs
+    return globs, nonlocs, locs if keep_gn else (locs - globs - nonlocs)
 _fn_scope_info, _block_binds = (lambda fn: _scope_info(fn.body)), (lambda st: set().union(*_scope_info([st])))
 _is_dc = lambda n, ia, sh: isinstance(n, ast.Call) and ia is not None and bool(ch := _chain(n.func)) and ch.split(".")[0] not in (sh or ()) and _resolve(n.func, ia) == "copy.deepcopy"
 def _root_name(node: ast.AST, imp_a: dict[str, str] | None = None, sh: set[str] | None = None) -> str | None:
@@ -2399,44 +2401,58 @@ def _is_split_cls_eq(ms: _Sig, hit_w: set[str], o_eq_pairs: list[tuple[ast.expr,
             used_new.update(used_idxs)
             return True
     return False
-def _collect_nested_fns(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef | None]]:
-    found: dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef | None]] = {}; dups: set[str] = set()
-    def _walk_stmts(stmts: list[ast.stmt], prefix: str, cls_node: ast.ClassDef | None) -> None:
+def _collect_nested_fns(fn: ast.FunctionDef | ast.AsyncFunctionDef, outer_a: dict[str, str], sc_cache: dict[int, tuple[set[str], set[str], set[str]]] | None = None) -> dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef | None, dict[str, str], tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...]]]:
+    found: dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef | None, dict[str, str], tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...]]] = {}; dups: set[str] = set()
+    def _enter_def(dfn: ast.FunctionDef | ast.AsyncFunctionDef, base_a: dict[str, str]) -> tuple[dict[str, str], set[str]]:
+        _, _, locs = _cached_scope(dfn, sc_cache)
+        _, _, non_imp = _scope_info(dfn.body, include_imports=False, keep_gn=True)
+        non_imp |= _fn_args(dfn); cur = dict(base_a)
+        for nm in locs | non_imp: cur[nm] = ""
+        return cur, non_imp
+    def _walk_stmts(stmts: list[ast.stmt], prefix: str, cls_node: ast.ClassDef | None, base_a: dict[str, str], non_imp: set[str], in_cls: bool, enc_defs: tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...]) -> None:
+        cur_a = dict(base_a)
         for s in stmts:
             if isinstance(s, _FN):
-                qual = f"{prefix}{s.name}"
-                dups.add(qual) if qual in found else found.__setitem__(qual, (s, cls_node))
-                _walk_stmts(s.body, f"{qual}.", None)
+                qual = f"{prefix}{s.name}"; fn_a = dict(cur_a)
+                dups.add(qual) if qual in found else found.__setitem__(qual, (s, cls_node, fn_a, enc_defs))
+                sub_a, sub_non_imp = _enter_def(s, fn_a)
+                _walk_stmts(s.body, f"{qual}.", None, sub_a, sub_non_imp, False, (*enc_defs, s))
             elif isinstance(s, ast.ClassDef):
-                _walk_stmts(s.body, f"{prefix}{s.name}.", s)
+                _walk_stmts(s.body, f"{prefix}{s.name}.", s, cur_a, non_imp, True, enc_defs)
+            elif isinstance(s, _IMP_PAIR):
+                if not in_cls:
+                    tmp: dict[str, str] = {}; _apply_alias(tmp, s)
+                    for k, v in tmp.items():
+                        if k not in non_imp: cur_a[k] = v
             elif isinstance(s, _COMPOUND):
                 for attr in ("body", "orelse", "finalbody"):
-                    if isinstance(sub := getattr(s, attr, None), list): _walk_stmts(sub, prefix, cls_node)
-                for h in getattr(s, "handlers", ()): _walk_stmts(h.body, prefix, cls_node)
-                for mc in getattr(s, "cases", ()): _walk_stmts(mc.body, prefix, cls_node)
-    _walk_stmts(fn.body, "", None)
+                    if isinstance(sub := getattr(s, attr, None), list): _walk_stmts(sub, prefix, cls_node, cur_a, non_imp, in_cls, enc_defs)
+                for h in getattr(s, "handlers", ()): _walk_stmts(h.body, prefix, cls_node, cur_a, non_imp, in_cls, enc_defs)
+                for mc in getattr(s, "cases", ()): _walk_stmts(mc.body, prefix, cls_node, cur_a, non_imp, in_cls, enc_defs)
+    root_a, root_non_imp = _enter_def(fn, outer_a)
+    _walk_stmts(fn.body, "", None, root_a, root_non_imp, False, (fn,))
     return {k: v for k, v in found.items() if k not in dups}
 def _scan_nested_tampering(path: str, nq: str, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, old_a: dict[str, str], new_a: dict[str, str], old_r: set[int], reasoned: set[int], old_vis: set[int], new_vis: set[int], old_cmut: tuple[bool, frozenset[str]], new_cmut: tuple[bool, frozenset[str]], cond_sk_sev: Severity, *, sa_cache, sc_cache, bb_cache, cb_cache, old_std_blk_fn, new_std_blk_fn, old_std_a, new_std_a, old_rmut_fn, new_rmut_fn, old_mr1, new_mr1, old_os_cap_fn, new_os_cap_fn, old_dyn_fn, new_dyn_fn, old_pmut_fn, new_pmut_fn, old_tree, new_tree, old_mr0, new_mr0) -> list[Finding]:
-    old_n, new_n = _collect_nested_fns(ofn), _collect_nested_fns(nfn)
+    old_n, new_n = _collect_nested_fns(ofn, old_a, sc_cache), _collect_nested_fns(nfn, new_a, sc_cache)
     shared = sorted((q for q in old_n if q in new_n), key=lambda q: (q.count("."), q))
     if not shared: return []
-    old_bn, new_bn = _fn_bound_names(ofn), _fn_bound_names(nfn)
-    nested_oa = {k: v for k, v in old_a.items() if k not in old_bn}
-    nested_na = {k: v for k, v in new_a.items() if k not in new_bn}
-    _pop_fn_args(nested_oa, ofn); _pop_fn_args(nested_na, nfn)
-    old_std_box: list[frozenset[str] | None] = [None]; new_std_box: list[frozenset[str] | None] = [None]
-    def old_std_nested() -> frozenset[str]:
-        if old_std_box[0] is None: old_std_box[0] = old_std_blk_fn() | _std_shadowed(ofn.body, extra_exprs=tuple(ofn.decorator_list))
-        return old_std_box[0]
-    def new_std_nested() -> frozenset[str]:
-        if new_std_box[0] is None: new_std_box[0] = new_std_blk_fn() | _std_shadowed(nfn.body, extra_exprs=tuple(nfn.decorator_list))
-        return new_std_box[0]
+    std_cache: dict[tuple[int, ...], frozenset[str]] = {}
+    def _make_std_fn(base_fn, enc_defs: tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...]):
+        key = tuple(id(d) for d in enc_defs)
+        def _get() -> frozenset[str]:
+            if key not in std_cache:
+                blk = base_fn()
+                for d in enc_defs: blk = blk | _std_shadowed(d.body, extra_exprs=tuple(d.decorator_list))
+                std_cache[key] = blk
+            return std_cache[key]
+        return _get
     out: list[Finding] = []
     for qual in shared:
-        osub, ocls_s = old_n[qual]; nsub, ncls_s = new_n[qual]
+        osub, ocls_s, nested_oa, o_enc = old_n[qual]; nsub, ncls_s, nested_na, n_enc = new_n[qual]
         if _fn_allows(nsub, reasoned) or (ncls_s is not None and _fn_allows(ncls_s, reasoned)): continue
         o_seen, n_seen = id(osub) in old_vis, id(nsub) in new_vis
         if o_seen and n_seen: continue
+        old_std_nested, new_std_nested = _make_std_fn(old_std_blk_fn, o_enc), _make_std_fn(new_std_blk_fn, n_enc)
         sub_ov: set[int] = set(); sub_nv: set[int] = set()
         oa_s, ora_s, os_s, _, ow_s, osk_s, ot_s, o_eq_s, _, ousk_s, _, _, _ = _fn_metrics(osub, ocls_s, nested_oa, old_r, cond_mut=old_cmut, sa_cache=sa_cache, sc_cache=sc_cache, bb_cache=bb_cache, cb_cache=cb_cache, std_blocked_fn=old_std_nested, std_aliases=old_std_a, raises_mut_fn=old_rmut_fn, opt_dep_rb=old_mr1, os_cap_mut_fn=old_os_cap_fn, visited_out=sub_ov)
         na_s, nra_s, ns_s, nsl_s, nw_s, nsk_s, nt_s, _, n_full_s, nusk_s, _, _, _ = _fn_metrics(nsub, ncls_s, nested_na, reasoned, cond_mut=new_cmut, sa_cache=sa_cache, sc_cache=sc_cache, bb_cache=bb_cache, cb_cache=cb_cache, std_blocked_fn=new_std_nested, std_aliases=new_std_a, raises_mut_fn=new_rmut_fn, opt_dep_rb=new_mr1, os_cap_mut_fn=new_os_cap_fn, visited_out=sub_nv)

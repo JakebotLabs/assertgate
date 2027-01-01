@@ -2813,6 +2813,27 @@ def test_nested_callback_and_class_method_tampering() -> None:
         (RuleId.SKIP_ADDED, Severity.ERROR, "test_ck.cb")
     ]
 
+    # Outer lexical shadowing blocks FPs; sibling/class bindings do not leak into unrelated callbacks.
+    shadow_clean = [
+        ("outer_assign_before", "import pytest\ndef test_f(run):\n    pytest = Fake()\n    def cb():\n        pytest.skip('a')\n    run(cb)\n", "import pytest\ndef test_f(run):\n    pytest = Fake()\n    def cb():\n        pytest.skip('a')\n        pytest.skip('b')\n    run(cb)\n"),
+        ("outer_assign_after", "import pytest\ndef test_f(run):\n    def cb():\n        pytest.skip('a')\n    pytest = Fake()\n    run(cb)\n", "import pytest\ndef test_f(run):\n    def cb():\n        pytest.skip('a')\n        pytest.skip('b')\n    pytest = Fake()\n    run(cb)\n"),
+        ("outer_with_as", "import pytest\ndef test_f(run, patch):\n    with patch('x') as pytest:\n        def cb():\n            pytest.skip('a')\n    run(cb)\n", "import pytest\ndef test_f(run, patch):\n    with patch('x') as pytest:\n        def cb():\n            pytest.skip('a')\n            pytest.skip('b')\n    run(cb)\n"),
+        ("outer_raises_shadow", "from pytest import raises\ndef test_f(run):\n    raises = Fake()\n    def cb():\n        with raises(ValueError):\n            pass\n    run(cb)\n", "from pytest import raises\ndef test_f(run):\n    raises = Fake()\n    def cb():\n        pass\n    run(cb)\n"),
+        ("inner_def_shadow_only", "import pytest as pt\ndef test_f(run):\n    def outer():\n        pt = Fake()\n        def cb():\n            pt.skip('a')\n        run(cb)\n    run(outer)\n", "import pytest as pt\ndef test_f(run):\n    def outer():\n        pt = Fake()\n        def cb():\n            pt.skip('a')\n            pt.skip('b')\n        run(cb)\n    run(outer)\n"),
+    ]
+    for tag, old_src, new_src in shadow_clean:
+        assert scan_python_tampering("tests/test_shadow_nested.py", old_src, new_src) == [], tag
+
+    nonleak_hits = [
+        ("class_attr_nonleak_cb", "from pytest import skip\ndef test_f(run):\n    class Sub:\n        xfail = False\n        def skip(self):\n            return False\n    def cb(x):\n        assert x == 1\n    run(Sub, cb)\n", "from pytest import skip\ndef test_f(run):\n    class Sub:\n        xfail = False\n        def skip(self):\n            return False\n    def cb(x):\n        skip('nope')\n        assert x == 1\n    run(Sub, cb)\n", "test_f.cb"),
+        ("class_attr_nonleak_method", "from pytest import skip\ndef test_f(run):\n    class Sub:\n        def skip(self):\n            return False\n        def m(self, x):\n            assert x == 1\n    run(Sub)\n", "from pytest import skip\ndef test_f(run):\n    class Sub:\n        def skip(self):\n            return False\n        def m(self, x):\n            skip('nope')\n            assert x == 1\n    run(Sub)\n", "test_f.Sub.m"),
+        ("sibling_local_nonleak", "import pytest as pt\ndef test_f(run):\n    def cb2():\n        pt = 1\n    def cb1(x):\n        assert x == 1\n    run(cb1, cb2)\n", "import pytest as pt\ndef test_f(run):\n    def cb2():\n        pt = 1\n    def cb1(x):\n        pt.skip('nope')\n        assert x == 1\n    run(cb1, cb2)\n", "test_f.cb1"),
+        ("enclosing_local_import", "def test_f(run):\n    import pytest as pt\n    def cb(x):\n        assert x == 1\n    run(cb)\n", "def test_f(run):\n    import pytest as pt\n    def cb(x):\n        pt.skip('nope')\n        assert x == 1\n    run(cb)\n", "test_f.cb"),
+    ]
+    for tag, old_src, new_src, exp_sym in nonleak_hits:
+        res = scan_python_tampering("tests/test_nonleak_nested.py", old_src, new_src)
+        assert [(f.rule_id, f.severity, f.symbol) for f in res] == [(RuleId.SKIP_ADDED, Severity.ERROR, exp_sym)], (tag, res)
+
 
 
 
