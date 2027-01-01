@@ -1357,6 +1357,44 @@ def _local_bindings(toks: list[Tok], s: int, e: int, m: dict[int, int], init: tu
         i += 1
     while (nxt := {src for dst, src in aliases if dst in pmut and src not in pmut}): pmut.update(nxt); bad.update(nxt)
     bad.update(nm for nm, cnt in c_cnt.items() if cnt > 1); return out, bad
+def _has_global_exit(toks: list[Tok], a: int, b: int) -> bool:
+    return any(toks[k].kind == "id" and _is_bare(toks, k) and toks[k].val == "globalThis" and toks[k + 1].val == "." and toks[k + 2].val in ("process", "Deno") and toks[k + 3].val == "." and toks[k + 4].val == "exit" for k in range(a, b - 4))
+def _try_catch_throw_body(toks: list[Tok], i: int, e: int, m: dict[int, int], is_ts: bool) -> tuple[int, int, tuple[str, ...]] | None:
+    if i + 1 >= e or toks[i + 1].val != "{" or i + 1 not in m or (tb_end := m[i + 1]) >= e: return None
+    if _has_early_exit(toks, i + 2, tb_end, m, is_ts) or _has_global_exit(toks, i + 2, tb_end): return None
+    if (c_kw := tb_end + 1) >= e or toks[c_kw].kind != "id" or not _is_bare(toks, c_kw) or toks[c_kw].val != "catch": return None
+    c_params: list[str] = []; cb_open = c_kw + 1
+    if cb_open < e and toks[cb_open].val == "(" and cb_open in m and m[cb_open] < e:
+        d = 0
+        for tk in toks[cb_open + 1 : m[cb_open]]:
+            if is_ts and d == 0 and tk.val == ":": break
+            d += (tk.val in "({[") - (tk.val in ")}]") if tk.kind == "punc" else 0
+            if tk.kind == "id": c_params.append(tk.val)
+        cb_open = m[cb_open] + 1
+    if cb_open >= e or toks[cb_open].val != "{" or cb_open not in m or (cb_end := m[cb_open]) >= e: return None
+    if _has_global_exit(toks, cb_open + 1, cb_end): return None
+    nxt = cb_end + 1
+    while nxt < e and toks[nxt].val == ";": nxt += 1
+    if nxt >= e or toks[nxt].kind != "id" or not _is_bare(toks, nxt) or toks[nxt].val != "throw": return None
+    if nxt + 1 >= e or toks[nxt + 1].line != toks[nxt].line or toks[nxt + 1].val == ";": return None
+    k = cb_open + 1; has_ret = False
+    while k < cb_end:
+        while k < cb_end and toks[k].val == ";": k += 1
+        if k >= cb_end or (tk := toks[k]).val == "}": break
+        br = tk.kind == "id" and _is_bare(toks, k)
+        if br and k + 1 < cb_end and toks[k + 1].val == ":": k += 2; continue
+        if br and tk.val == "return": has_ret = True; break
+        if br and tk.val in ("throw", "yield", "break", "continue"): break
+        if br and ((tk.val in ("process", "Deno") and k + 2 < cb_end and toks[k + 1].val == "." and toks[k + 2].val == "exit") or (tk.val in ("t", "ctx", "context", "test", "it", "this") and k + 2 < cb_end and toks[k + 1].val == "." and toks[k + 2].val in _SKIP_PROP_CALLS)): break
+        if br and tk.val in ("function", "class") and ((cb := _extract_cb(toks, k, cb_end, m, is_ts)) is not None or (tk.val == "class" and (cl := _parse_class(toks, k, cb_end, m, is_ts)))): k = cb[2] if cb is not None else cl[4]; continue
+        if (br and tk.val in _CTRL_KW) or (tk.val == "{" and k in m and m[k] < cb_end):
+            sk = _skip_stmt_body(toks, k, cb_end, m, is_ts) if br else m[k] + 1
+            if _has_early_exit(toks, k + (not br), sk - (not br), m, is_ts): break
+            k = sk; continue
+        se = _stmt_end(toks, k, cb_end, m, is_ts)
+        if _has_early_exit(toks, k, se, m, is_ts): break
+        k = max(k + 1, se + (se < cb_end and toks[se].val == ";"))
+    return (cb_open + 1, cb_end, tuple(c_params)) if has_ret else None
 def _eval_helper_asserts(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool, helpers: _H_TYPE, hdr_idx: int, is_test: bool, is_async_fn: bool, cb_params: tuple[str, ...], seen: frozenset[tuple[int, int]] = frozenset(), deliv: bool = True, spans: list | None = None, frames: tuple = ()) -> tuple[int, int, int, int]:
     if not helpers or s >= e or ((ls := _local_bindings(toks, s, e, m, cb_params, is_ts))[0] & _ASSERT_IDS): return (0, 0, 0, 0)
     shadow, bad_const = ls; real_n = mock_n = throws_n = taut_n = 0; i = s; is_concise = s > 0 and toks[s - 1].val == "=>"; pend: dict[str, list] = {}
@@ -1376,6 +1414,10 @@ def _eval_helper_asserts(toks: list[Tok], s: int, e: int, m: dict[int, int], is_
         bare = t.kind == "id" and _is_bare(toks, i)
         if bare and i + 1 < e and toks[i + 1].val == ":": i += 2; continue
         if bare and t.val in ("function", "class") and ((cb := _extract_cb(toks, i, e, m, is_ts)) is not None or (t.val == "class" and (cl := _parse_class(toks, i, e, m, is_ts)))): i = cb[2] if cb is not None else cl[4]; continue
+        if not is_test and bare and t.val == "try" and (tc := _try_catch_throw_body(toks, i, e, m, is_ts)) is not None:
+            cs, ce, c_ps = tc; c_set = frozenset(c_ps)
+            c_fr = (*frames[:-1], (frames[-1][0], frames[-1][1], frames[-1][2], tuple((pn, at) for pn, at in frames[-1][3] if pn not in c_set))) if (spans is not None and frames and c_set) else frames
+            _add_c(_eval_helper_asserts(toks, cs, ce, m, is_ts, helpers, hdr_idx, False, is_async_fn, tuple(shadow | c_set), seen, deliv, spans, c_fr)); break
         if (bare and t.val in _CTRL_KW) or (t.val == "{" and i in m and m[i] < e):
             nxt = _skip_stmt_body(toks, i, e, m, is_ts) if bare else m[i] + 1
             if _has_early_exit(toks, i + (not bare), nxt - (not bare), m, is_ts): break
