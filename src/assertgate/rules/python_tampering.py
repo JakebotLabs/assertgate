@@ -1946,19 +1946,29 @@ def _top_fn_binds(tree: ast.Module) -> tuple[dict[str, ast.FunctionDef], Counter
     return defs, cnt
 def _hlp_refs_ok(fn: ast.FunctionDef, cands: set[str], old_a: dict[str, str], new_a: dict[str, str], mut_u: frozenset[str]) -> bool:
     bound = _fn_args(fn)
-    for n in ast.walk(fn):
-        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)): bound.add(n.id)
-        elif isinstance(n, ast.ExceptHandler) and n.name: bound.add(n.name)
-    for n in ast.walk(fn):
-        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in bound:
-            if n.id in cands: continue
-            if n.id in old_a and n.id in new_a and old_a[n.id] and old_a[n.id] == new_a[n.id] and not _hit_mut_root(n.id, mut_u) and not _hit_mut_root(old_a[n.id], mut_u): continue
-            if n.id in _SAFE_HELP_BUILTINS and n.id not in old_a and n.id not in new_a and not _hit_mut_root(n.id, mut_u): continue
-            return False
-        if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load) and (ch := _chain(n)) is not None:
-            rt = ch.split(".", 1)[0]
-            if rt not in bound and (_hit_mut_root(ch, mut_u) or ((res := _resolve(n, old_a)) is not None and _hit_mut_root(res, mut_u))): return False
-    return True
+    for st in fn.body:
+        for n in ast.walk(st):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)): bound.add(n.id)
+            elif isinstance(n, ast.ExceptHandler) and n.name: bound.add(n.name)
+    def _ok_nodes(nodes, bnd: set[str] | frozenset[str]) -> bool:
+        for root in nodes:
+            for n in ast.walk(root):
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in bnd:
+                    if n.id in cands: continue
+                    if n.id in old_a and n.id in new_a and old_a[n.id] and old_a[n.id] == new_a[n.id] and not _hit_mut_root(n.id, mut_u) and not _hit_mut_root(old_a[n.id], mut_u): continue
+                    if n.id in _SAFE_HELP_BUILTINS and n.id not in old_a and n.id not in new_a and not _hit_mut_root(n.id, mut_u): continue
+                    return False
+                if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load) and (ch := _chain(n)) is not None:
+                    rt = ch.split(".", 1)[0]
+                    if rt not in bnd and (_hit_mut_root(ch, mut_u) or ((res := _resolve(n, old_a)) is not None and _hit_mut_root(res, mut_u))): return False
+        return True
+    sig_exprs = [
+        *fn.args.defaults,
+        *(d for d in fn.args.kw_defaults if d is not None),
+        *(a.annotation for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs, fn.args.vararg, fn.args.kwarg) if a is not None and a.annotation is not None),
+        *([fn.returns] if fn.returns is not None else ()),
+    ]
+    return _ok_nodes(sig_exprs, ()) and _ok_nodes(fn.body, bound)
 def _unchanged_cond_helpers(old_tree: ast.Module, new_tree: ast.Module, old_a: dict[str, str], new_a: dict[str, str], old_cmut: tuple[bool, frozenset[str]], new_cmut: tuple[bool, frozenset[str]], old_mal: dict[str, set[str]], new_mal: dict[str, set[str]]) -> tuple[frozenset[str], frozenset[str]]:
     u_mut = old_cmut[1] | new_cmut[1]
     if old_cmut[0] or new_cmut[0]: return frozenset(), u_mut
@@ -1975,14 +1985,17 @@ def _unchanged_cond_helpers(old_tree: ast.Module, new_tree: ast.Module, old_a: d
     return frozenset(cands), mut_u
 def _same_file_cond_sig(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str], reasoned: set[int], bad_cond: bool, mut_roots: frozenset[str], hlp_names: frozenset[str]) -> tuple[str, ...] | None:
     if bad_cond: return None
-    if cls_node is not None and hlp_names and (cls_node.bases or any((isinstance(s, _IMP_PAIR) and any((a.asname or a.name.split(".", 1)[0]) in hlp_names for a in s.names)) or (not isinstance(s, _IMP_PAIR) and any(nm in hlp_names for nm in _block_binds(s))) for s in cls_node.body)): return None
+    if cls_node is not None and (cls_node.bases or cls_node.keywords): return None
+    cls_binds = set().union(*(_block_binds(st) for st in cls_node.body)) if cls_node is not None else set()
     hlp_a = {**mod_a, **{h: f"<local_fn>.{h}" for h in hlp_names}} if hlp_names else mod_a
+    dec_hlp_a = {**hlp_a, **{k: "" for k in cls_binds}} if cls_binds else hlp_a
     cls_skip_r = bool(cls_node and cls_node.decorator_list and any((cls_node.decorator_list[-1].end_lineno or cls_node.decorator_list[-1].lineno) < ln <= cls_node.lineno for ln in reasoned))
+    cls_decs = () if (cls_node is None or cls_skip_r) else cls_node.decorator_list
     csigs: list[str] = []
-    for d in (*( () if (cls_node is None or cls_skip_r) else cls_node.decorator_list ), *fn.decorator_list):
+    for d, d_hlp_a in (*((d, hlp_a) for d in cls_decs), *((d, dec_hlp_a) for d in fn.decorator_list)):
         if _skip_hits(d, mod_a) == 0 or any(d.lineno <= ln <= (d.end_lineno or d.lineno) for ln in reasoned): continue
         h, u = _dec_skip_counts(d, mod_a)
-        if h != 1 or u != 0 or _dec_cond_expr(d, mod_a) is None or (cs := _dec_cond_sig(d, hlp_a, mut_roots, False)) is None: return None
+        if h != 1 or u != 0 or _dec_cond_expr(d, mod_a) is None or (cs := _dec_cond_sig(d, d_hlp_a, mut_roots, False)) is None: return None
         csigs.append(cs)
     return tuple(sorted(csigs)) if csigs else None
 def _has_module_skip(tree: ast.Module, aliases: dict[str, str]) -> bool:
