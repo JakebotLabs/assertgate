@@ -118,7 +118,9 @@ def test_action_uses_refs_are_sha_pinned() -> None:
         remote_refs = [r for r in wf_refs if r != "./" and not r.startswith("./")]
         assert remote_refs and all(_PINNED_USES_RE.fullmatch(ref) for ref in remote_refs), (wf.name, wf_refs)
         assert re.search(r"(?m)^permissions:\s*$", text), f"{wf.name} missing explicit permissions block"
-        assert not re.search(r"(?m)^\s+[a-z-]+:\s*write\s*(?:#.*)?$", text), f"{wf.name} grants unexpected write permission"
+        write_perms = re.findall(r"(?m)^\s+([a-z-]+):\s*write\s*(?:#.*)?$", text)
+        allowed_writes = ["id-token"] if wf.name == "publish-pypi.yml" else []
+        assert write_perms == allowed_writes, f"{wf.name} grants unexpected write permission: {write_perms}"
     assert _extract_uses_refs("steps:\n  - uses: actions/setup-python@v5\n  - run: |\n      uses: ignored@v1\n  # uses: commented@v1\n  - uses: \"org/repo@0123456789abcdef0123456789abcdef01234567\" # pin\n  - uses: ./\n") == ["actions/setup-python@v5", "org/repo@0123456789abcdef0123456789abcdef01234567", "./"]
     assert not _PINNED_USES_RE.fullmatch("actions/setup-python@v5")
     assert not _PINNED_USES_RE.fullmatch("actions/setup-python@A26AF69BE951A213D495A4C3E4E4022E16D87065")
