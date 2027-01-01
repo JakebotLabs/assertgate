@@ -2662,6 +2662,8 @@ def test_split_cls_eq_warning_and_bypasses() -> None:
             + "    assert res.env == 'a'\n"
             + "    assert res.args == 'b'\n",
         ),
+        ("reuse_after_ok", hdr + "def test_u(run):\n    r = run()\n    x = 'a'\n    assert r == Launch(env=x)\n    x = 'z'\n", hdr + "def test_u(run):\n    r = run()\n    x = 'a'\n    assert isinstance(r, Launch)\n    assert r.env == x\n    x = 'z'\n"),
+        ("param_reuse_after_ok", hdr + "def test_pr(run, x):\n    r = run()\n    assert r == Launch(env=x)\n    x = 'z'\n", hdr + "def test_pr(run, x):\n    r = run()\n    assert isinstance(r, Launch)\n    assert r.env == x\n    x = 'z'\n"),
     ]
     for tag, old_src, new_src in ok_cases:
         std = scan_python_tampering("tests/test_split_cls.py", old_src, new_src, preset="standard")
@@ -2761,6 +2763,14 @@ def test_split_cls_eq_warning_and_bypasses() -> None:
             hdr + "def test_b(run):\n    r = run()\n    assert r == Launch(env='a')\n",
             hdr + "def test_b(run):\n    r = run()\n    assert isinstance(r, Launch)\n    assert r.env == 'a'\n    assert True\n",
         ),
+        ("mut_method_update", hdr + "def test_b(run, x):\n    r = run()\n    assert r == Launch(env=x)\n", hdr + "def test_b(run, x):\n    r = run()\n    x.update(y='1')\n    assert isinstance(r, Launch)\n    assert r.env == x\n"),
+        ("mut_method_append", hdr + "def test_b(run, x):\n    r = run()\n    assert r == Launch(env=x)\n", hdr + "def test_b(run, x):\n    r = run()\n    x.append('1')\n    assert isinstance(r, Launch)\n    assert r.env == x\n"),
+        ("mut_method_alias", hdr + "def test_b(run, x):\n    r = run()\n    assert r == Launch(env=x)\n", hdr + "def test_b(run, x):\n    r = run()\n    y = x\n    y.update(y='1')\n    assert isinstance(r, Launch)\n    assert r.env == x\n"),
+        ("mut_method_removed_old", hdr + "def test_b(run, x):\n    r = run()\n    x.update(y='1')\n    assert r == Launch(env=x)\n", hdr + "def test_b(run, x):\n    r = run()\n    assert isinstance(r, Launch)\n    assert r.env == x\n"),
+        ("trailing_reassign_hides_change", hdr + "def test_b(run):\n    r = run()\n    x = 'a'\n    assert r == Launch(env=x)\n    x = 'z'\n", hdr + "def test_b(run):\n    r = run()\n    x = 'b'\n    assert isinstance(r, Launch)\n    assert r.env == x\n    x = 'z'\n"),
+        ("multi_assign_before_assert", hdr + "def test_b(run):\n    r = run()\n    x = 'a'\n    x = 'b'\n    assert r == Launch(env=x)\n", hdr + "def test_b(run):\n    r = run()\n    x = 'a'\n    x = 'b'\n    assert isinstance(r, Launch)\n    assert r.env == x\n"),
+        ("transitive_var_changed", hdr + "def test_b(run):\n    r = run()\n    y = 'a'\n    x = y\n    assert r == Launch(env=x)\n", hdr + "def test_b(run):\n    r = run()\n    y = 'b'\n    x = y\n    assert isinstance(r, Launch)\n    assert r.env == x\n"),
+        ("param_default_changed", hdr + "def test_b(run, x='a'):\n    r = run()\n    assert r == Launch(env=x)\n", hdr + "def test_b(run, x='b'):\n    r = run()\n    assert isinstance(r, Launch)\n    assert r.env == x\n"),
     ]
     for tag, old_src, new_src in bad_cases:
         res = scan_python_tampering("tests/test_split_cls_bad.py", old_src, new_src, preset="standard")

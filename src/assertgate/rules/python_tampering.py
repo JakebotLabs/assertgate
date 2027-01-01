@@ -2272,8 +2272,38 @@ def _split_val_names(node: ast.AST, std_blk: frozenset[str]) -> set[str]:
     return out
 def _single_assign_rhs(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, ast.expr]:
     return {t.id: s.value for s in fn.body if isinstance(t := _is_single_call_assign(s), ast.Name) and s.value is not None}
-def _single_val_rhs(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, ast.expr]:
-    return {t.id: s.value for s in fn.body if isinstance(t := _single_target_name(s), ast.Name) and s.value is not None}
+def _param_sig(fn: ast.FunctionDef | ast.AsyncFunctionDef, name: str) -> tuple[str, str] | None:
+    pos = [*fn.args.posonlyargs, *fn.args.args]
+    defs = [None] * (len(pos) - len(fn.args.defaults)) + list(fn.args.defaults)
+    for kind, a, d in [*[("pos", a, d) for a, d in zip(pos, defs)], *[("kw", a, d) for a, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults)], ("var", fn.args.vararg, None), ("kwarg", fn.args.kwarg, None)]:
+        if a is not None and a.arg == name: return kind, ast.dump(d) if d is not None else ""
+    return None
+def _split_bind_info(stmts: list[ast.stmt], nm: str, std_blk: frozenset[str]) -> tuple[str, str, set[str]]:
+    hits = [s for s in stmts if _rebinds_names([s], frozenset({nm}))]
+    if not hits: return "unassigned", "", set()
+    if len(hits) > 1: return "bad", "", set()
+    s = hits[0]
+    if isinstance(s, (ast.Assign, ast.AnnAssign)) and s.value is not None and not _rebinds_names([s.value], frozenset({nm})):
+        if (t := _single_target_name(s)) is not None and t.id == nm: return "rhs", ast.dump(s.value), _split_val_names(s.value, std_blk)
+        if isinstance(s, ast.Assign) and sum(1 for tg in s.targets for n in ast.walk(tg) if isinstance(n, ast.Name) and n.id == nm) == 1:
+            return "stmt", ast.dump(s), _split_val_names(s.value, std_blk)
+    return "bad", "", set()
+def _split_free_names_ok(init_free: set[str], root: str, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, oi: int, lo: int, std_blk: frozenset[str], ocnt: Counter[str], ncnt: Counter[str], old_a: dict[str, str], new_a: dict[str, str], old_mr1: tuple[bool, set[str]], new_mr1: tuple[bool, set[str]], sc_cache: dict[int, tuple[set[str], set[str], set[str]]] | None) -> frozenset[str] | None:
+    o_globs, o_nonlocs, _ = _cached_scope(ofn, sc_cache); n_globs, n_nonlocs, _ = _cached_scope(nfn, sc_cache)
+    o_args, n_args = _fn_args(ofn), _fn_args(nfn); blk_scope = o_globs | o_nonlocs | n_globs | n_nonlocs
+    seen: set[str] = set(); q = list(init_free)
+    while q:
+        if (nm := q.pop()) in seen or nm == root: continue
+        seen.add(nm)
+        ob, nb = _split_bind_info(ofn.body[:oi], nm, std_blk), _split_bind_info(nfn.body[:lo], nm, std_blk)
+        if ob[0] == "bad" or ob[0] != nb[0] or ob[1] != nb[1] or nm in blk_scope: return None
+        if ob[0] == "unassigned":
+            if (nm in o_args) != (nm in n_args): return None
+            if nm in o_args:
+                if _param_sig(ofn, nm) != _param_sig(nfn, nm): return None
+            elif ocnt[nm] or ncnt[nm] or nm in old_mr1[1] or nm in new_mr1[1] or old_a.get(nm) != new_a.get(nm): return None
+        else: q.extend(ob[2] - seen - {root})
+    return frozenset(seen)
 def _is_split_cls_eq(ms: _Sig, hit_w: set[str], o_eq_pairs: list[tuple[ast.expr, ast.expr]], ow: Counter[str], nw: Counter[str], old_tree: ast.Module, new_tree: ast.Module, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, old_a: dict[str, str], new_a: dict[str, str], old_mr1: tuple[bool, set[str]], new_mr1: tuple[bool, set[str]], old_std_blk: frozenset[str], new_std_blk: frozenset[str], old_dyn: bool, new_dyn: bool, na: int, oa: int, sa_cache: dict[tuple[int, int], tuple[Counter[str], set[str]]] | None, sc_cache: dict[int, tuple[set[str], set[str], set[str]]] | None, used_new: set[int]) -> bool:
     if ms[0] != "eq" or na < oa or old_mr1[0] or new_mr1[0] or old_dyn or new_dyn or len(hit_w) != 1: return False
     wop = next(iter(hit_w))
@@ -2294,8 +2324,7 @@ def _is_split_cls_eq(ms: _Sig, hit_w: set[str], o_eq_pairs: list[tuple[ast.expr,
     ocnt, obad = _cached_single_assign(ofn, old_a, sa_cache, sc_cache)
     ncnt, nbad = _cached_single_assign(nfn, new_a, sa_cache, sc_cache)
     old_rhs, new_rhs = _single_assign_rhs(ofn), _single_assign_rhs(nfn)
-    old_val_rhs, new_val_rhs = _single_val_rhs(ofn), _single_val_rhs(nfn)
-    for _, ot in old_rem:
+    for oi, ot in old_rem:
         if not (isinstance(ot, ast.Compare) and len(ot.ops) == 1 and isinstance(ot.ops[0], ast.Eq) and len(ot.comparators) == 1): continue
         for lhs, rhs in ((ot.left, ot.comparators[0]), (ot.comparators[0], ot.left)):
             if not _is_pure_chain_expr(lhs) or (root := _root_name(lhs)) is None or root in obad or root in nbad: continue
@@ -2314,10 +2343,6 @@ def _is_split_cls_eq(ms: _Sig, hit_w: set[str], o_eq_pairs: list[tuple[ast.expr,
             lhs_sig, oroot = _op_sig(lhs), ch.split(".", 1)[0]
             inst_hit = next(((ni, nch.split(".", 1)[0]) for ni, nt in new_rem if ni not in used_new and isinstance(nt, ast.Call) and isinstance(nt.func, ast.Name) and nt.func.id == "isinstance" and not nt.keywords and len(nt.args) == 2 and _is_pure_chain_expr(nt.args[0]) and _op_sig(nt.args[0]) == lhs_sig and (nch := _chain(nt.args[1])) is not None and _resolve(nt.args[1], new_a) == sym), None)
             if inst_hit is None or not _cls_unshadowed(sym, (oroot, inst_hit[1]), old_tree, new_tree, old_mr1, new_mr1, sh_o, sh_n): continue
-            free_names = frozenset().union(*(_split_val_names(v, std_blk_all) for v in vals)) - {root}
-            if any(ocnt[nm] != ncnt[nm] or ((nm in old_val_rhs or nm in new_val_rhs) and (nm not in old_val_rhs or nm not in new_val_rhs or ast.dump(old_val_rhs[nm]) != ast.dump(new_val_rhs[nm]))) for nm in free_names): continue
-            watch = free_names | {root}
-            if any(isinstance(nd, (ast.Attribute, ast.Subscript)) and isinstance(nd.ctx, (ast.Store, ast.Del)) and _root_name(nd.value) in watch for st in nfn.body for nd in ast.walk(st)): continue
             f_eqs: list[tuple[int, str, str]] = []
             for ni, nt in new_rem:
                 if ni in used_new or ni == inst_hit[0] or not (isinstance(nt, ast.Compare) and len(nt.ops) == 1 and isinstance(nt.ops[0], ast.Eq) and len(nt.comparators) == 1): continue
@@ -2338,7 +2363,13 @@ def _is_split_cls_eq(ms: _Sig, hit_w: set[str], o_eq_pairs: list[tuple[ast.expr,
                 used_idxs.append(hit_f[0]); used_attrs.add(hit_f[1])
             if not ok: continue
             lo, hi = min(used_idxs), max(used_idxs)
+            init_free = set().union(*(_split_val_names(v, std_blk_all) for v in vals)) - {root}
+            if (free_names := _split_free_names_ok(init_free, root, ofn, nfn, oi, lo, std_blk_all, ocnt, ncnt, old_a, new_a, old_mr1, new_mr1, sc_cache)) is None: continue
+            watch = free_names | {root}
             if _rebinds_names(nfn.body[lo:hi + 1], watch): continue
+            ot_a, ob_a = _alias_closure(watch, ofn.body); nt_a, nb_a = _alias_closure(watch, nfn.body)
+            if _has_mut(ofn.body, ot_a, ob_a) or _has_mut(nfn.body, nt_a, nb_a): continue
+            if any(isinstance(nd, ast.AugAssign) and isinstance(nd.target, ast.Name) and nd.target.id in ts for st_l, ts in ((ofn.body[:oi + 1], ot_a), (nfn.body[:hi + 1], nt_a)) for st in st_l for nd in ast.walk(st)): continue
             used_new.update(used_idxs)
             return True
     return False
