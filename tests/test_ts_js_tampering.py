@@ -1852,6 +1852,114 @@ def test_tobeinstanceof_consolidated_into_ctor_map_equality() -> None:
     assert not any(f.severity == Severity.ERROR for f in scan_ts_tampering("test/raw-sql.test.ts", old_src, ok_unrelated, preset="standard"))
 
 
+def test_it_each_lossless_parameterization_and_adversarial_bypasses():
+    hdr = 'import { describe, expect, it, vi } from "vitest";\n'
+    # Real pattern modeled on cline/cline 7606e910 (as const + quote normalization + multi-use param).
+    old_one = (
+        hdr
+        + 'describe("ChatInputBar", () => {\n'
+        + '  it("seeds an unset thinking level from the remembered choice", async () => {\n'
+        + '    window.localStorage.setItem("k", JSON.stringify({ cline: "medium", anthropic: "high" }));\n'
+        + '    const onChange = vi.fn();\n'
+        + '    await vi.waitFor(() => {\n'
+        + '      expect(onChange).toHaveBeenCalledWith({ thinking: true, reasoningEffort: "medium" });\n'
+        + '    });\n'
+        + '    expect(onChange).not.toHaveBeenCalledWith({ thinking: false, reasoningEffort: "low" });\n'
+        + '  });\n'
+        + '});\n'
+    )
+    new_each = (
+        hdr
+        + 'describe("ChatInputBar", () => {\n'
+        + '  it.each([\n    "medium",\n    "max",\n  ] as const)("seeds an unset thinking level (%s)", async (remembered) => {\n'
+        + '    window.localStorage.setItem("k", JSON.stringify({ cline: remembered, anthropic: "high" }));\n'
+        + '    const onChange = vi.fn();\n'
+        + '    await vi.waitFor(() => {\n'
+        + '      expect(onChange).toHaveBeenCalledWith({ thinking: true, reasoningEffort: remembered });\n'
+        + '    });\n'
+        + '    expect(onChange).not.toHaveBeenCalledWith({ thinking: false, reasoningEffort: "low" });\n'
+        + '  });\n'
+        + '});\n'
+    )
+    assert scan_ts_tampering("src/bar.test.tsx", old_one, new_each, preset="standard") == []
+
+    # Two distinct deleted tests both claimed by distinct elements of one it.each.
+    old_two = (
+        hdr
+        + 'describe("s", () => {\n'
+        + '  it("a", () => { expect(fn("medium")).toBe("medium"); });\n'
+        + '  it("b", () => { expect(fn("max")).toBe("max"); });\n'
+        + '});\n'
+    )
+    new_two = (
+        hdr
+        + 'describe("s", () => {\n'
+        + '  it.each(["medium", "max"])("case %s", (v) => { expect(fn(v)).toBe(v); });\n'
+        + '});\n'
+    )
+    assert scan_ts_tampering("src/s.test.ts", old_two, new_two, preset="standard") == []
+
+    # Single-quote element matches double-quote literal in old test; typed TS param and shorthand object supported.
+    old_typed = hdr + 'describe("s", () => {\n  it("a", () => { expect(fn({ mode: "fast" })).toBe(1); });\n});\n'
+    new_typed = hdr + "describe('s', () => {\n  it.each(['fast', 'slow'])('m %s', (mode: string) => { expect(fn({ mode })).toBe(1); });\n});\n"
+    assert scan_ts_tampering("src/t.test.ts", old_typed, new_typed, preset="standard") == []
+
+    # Duplicate deleted tests cannot both claim the same single matching element.
+    old_dup = (
+        hdr
+        + 'describe("s", () => {\n'
+        + '  it("a1", () => { expect(fn("medium")).toBe(1); });\n'
+        + '  it("a2", () => { expect(fn("medium")).toBe(1); });\n'
+        + '});\n'
+    )
+    new_single = hdr + 'describe("s", () => {\n  it.each(["medium", "max"])("case %s", (v) => { expect(fn(v)).toBe(1); });\n});\n'
+    dup_res = scan_ts_tampering("src/dup.test.ts", old_dup, new_single, preset="standard")
+    assert len([f for f in dup_res if f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR]) == 1
+
+    # Adversarial cases: every one must still emit an ERROR.
+    old_base = hdr + 'describe("s", () => {\n  it("a", () => { expect(fn("medium")).toBe("medium"); });\n});\n'
+    bad_cases = (
+        ("wrong_value", hdr + 'describe("s", () => {\n  it.each(["other"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
+        ("non_lit_var", hdr + 'const arr = ["medium"];\ndescribe("s", () => {\n  it.each(arr)("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
+        ("spread_elem", hdr + 'describe("s", () => {\n  it.each([...xs])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
+        ("default_param", hdr + 'describe("s", () => {\n  it.each(["medium"])("a %s", (v = "x") => { expect(fn(v)).toBe(v); });\n});\n'),
+        ("destr_param", hdr + 'describe("s", () => {\n  it.each(["medium"])("a %s", ({ v }) => { expect(fn(v)).toBe(v); });\n});\n'),
+        ("two_params", hdr + 'describe("s", () => {\n  it.each(["medium"])("a %s", (v, extra) => { expect(fn(v)).toBe(v); });\n});\n'),
+        ("inner_shadow_const", hdr + 'describe("s", () => {\n  it.each(["medium"])("a %s", (v) => { const v = "x"; expect(fn(v)).toBe(v); });\n});\n'),
+        ("inner_shadow_arrow", hdr + 'describe("s", () => {\n  it.each(["medium"])("a %s", (v) => { [1].map((v) => v); expect(fn(v)).toBe(v); });\n});\n'),
+        ("inner_shadow_catch", hdr + 'describe("s", () => {\n  it.each(["medium"])("a %s", (v) => { try {} catch (v) {} expect(fn(v)).toBe(v); });\n});\n'),
+        ("mutated_param", hdr + 'describe("s", () => {\n  it.each(["medium"])("a %s", (v) => { v = "x"; expect(fn(v)).toBe(v); });\n});\n'),
+        ("guarded_if", hdr + 'describe("s", () => {\n  it.each(["medium"])("a %s", (v) => { if (v === "medium") return; expect(fn(v)).toBe(v); });\n});\n'),
+        ("double_each", hdr + 'describe("s", () => {\n  it.each(["medium"]).each(["medium"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
+        ("body_changed", hdr + 'describe("s", () => {\n  it.each(["medium"])("a %s", (v) => { expect(fn(v)).toBe("other"); });\n});\n'),
+        ("skip_each", hdr + 'describe("s", () => {\n  it.skip.each(["medium"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
+        ("only_each", hdr + 'describe("s", () => {\n  it.only.each(["medium"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
+        ("shadow_it_suite", hdr + 'describe("s", () => {\n  const it = fakeIt;\n  it.each(["medium"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
+        ("shadow_it_param", hdr + 'describe("s", (it) => {\n  it.each(["medium"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
+        ("reassign_it_each", hdr + 'it.each = () => () => {};\ndescribe("s", () => {\n  it.each(["medium"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
+        ("defprop_global_it", hdr + 'Object.defineProperty(globalThis, "it", { value: fake });\ndescribe("s", () => {\n  it.each(["medium"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
+        ("other_describe", hdr + 'describe("other", () => {\n  it.each(["medium"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
+        ("empty_array", hdr + 'describe("s", () => {\n  it.each([])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
+        ("tagged_tpl_each", hdr + 'describe("s", () => {\n  it.each`v\n  ${"medium"}`("a $v", (v) => { expect(fn(v)).toBe(v); });\n});\n'),
+    )
+    for tag, nsrc in bad_cases:
+        res = scan_ts_tampering("src/bad.test.ts", old_base, nsrc, preset="standard")
+        assert any(f.severity == Severity.ERROR for f in res), (tag, res)
+
+    # Conditional skipIf on it.each must still flag SKIP_ADDED (warning in standard, error in strict).
+    new_skipif = hdr + 'describe("s", () => {\n  it.skipIf(isCi).each(["medium"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'
+    sk_std = scan_ts_tampering("src/sk.test.ts", old_base, new_skipif, preset="standard")
+    sk_str = scan_ts_tampering("src/sk.test.ts", old_base, new_skipif, preset="strict")
+    assert any(f.rule_id == RuleId.SKIP_ADDED and f.severity == Severity.WARNING for f in sk_std), sk_std
+    assert any(f.rule_id == RuleId.SKIP_ADDED and f.severity == Severity.ERROR for f in sk_str), sk_str
+
+    # Test-context fixture parameter in old test must not be conflated with an .each case datum.
+    old_ctx = hdr + 'describe("s", () => {\n  it("a", (ctx) => { expect(fn("medium")).toBe("medium"); });\n});\n'
+    new_ctx = hdr + 'describe("s", () => {\n  it.each(["medium"])("a %s", (v) => { expect(fn(v)).toBe(v); });\n});\n'
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("src/ctx.test.ts", old_ctx, new_ctx, preset="standard"))
+
+
+
 
 
 
