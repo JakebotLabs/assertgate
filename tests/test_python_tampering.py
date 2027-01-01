@@ -2684,5 +2684,156 @@ def test_split_cls_eq_warning_and_bypasses() -> None:
             assert any(f.rule_id == RuleId.ASSERTION_WEAKENED and f.severity == Severity.ERROR for f in res), (tag, res)
 
 
+def test_nested_callback_and_class_method_tampering() -> None:
+    err_cases = [
+        (
+            "decorated_callback_del",
+            "def test_f(env, pass_state):\n    @pass_state\n    def cb(state):\n        assert state.name == 'ok'\n        return 1\n    assert env.render(cb=cb) == 1\n",
+            "def test_f(env, pass_state):\n    @pass_state\n    def cb(state):\n        return 1\n    assert env.render(cb=cb) == 1\n",
+            RuleId.ASSERTION_DELETED,
+            "test_f.cb",
+        ),
+        (
+            "bare_callback_del_in_with",
+            "def test_i(app, reg):\n    with reg():\n        def check(x):\n            assert x.name == 'a'\n        app.connect(check)\n",
+            "def test_i(app, reg):\n    with reg():\n        def check(x):\n            pass\n        app.connect(check)\n",
+            RuleId.ASSERTION_DELETED,
+            "test_i.check",
+        ),
+        (
+            "callback_tautology",
+            "def test_f(env):\n    def cb(state):\n        assert state.name == 'ok'\n    env.run(cb=cb)\n",
+            "def test_f(env):\n    def cb(state):\n        assert True\n    env.run(cb=cb)\n",
+            RuleId.ASSERTION_WEAKENED,
+            "test_f.cb",
+        ),
+        (
+            "nested_class_method_del",
+            "def test_s(get):\n    class Sub:\n        def open_session(self, req):\n            assert req.endpoint is not None\n    assert get(Sub()) == 200\n",
+            "def test_s(get):\n    class Sub:\n        def open_session(self, req):\n            pass\n    assert get(Sub()) == 200\n",
+            RuleId.ASSERTION_DELETED,
+            "test_s.Sub.open_session",
+        ),
+        (
+            "nested_class_method_tautology",
+            "def test_s(get):\n    class Sub:\n        def open_session(self, req):\n            assert req.endpoint is not None\n    assert get(Sub()) == 200\n",
+            "def test_s(get):\n    class Sub:\n        def open_session(self, req):\n            assert True\n    assert get(Sub()) == 200\n",
+            RuleId.ASSERTION_WEAKENED,
+            "test_s.Sub.open_session",
+        ),
+        (
+            "nested_operator_softened",
+            "def test_s(run):\n    def cb(x):\n        assert x == 42\n    run(cb)\n",
+            "def test_s(run):\n    def cb(x):\n        assert x is not None\n    run(cb)\n",
+            RuleId.ASSERTION_WEAKENED,
+            "test_s.cb",
+        ),
+        (
+            "nested_raises_dropped",
+            "import pytest\ndef test_s(run):\n    def cb(x):\n        with pytest.raises(ValueError):\n            x()\n    run(cb)\n",
+            "import pytest\ndef test_s(run):\n    def cb(x):\n        x()\n    run(cb)\n",
+            RuleId.ASSERTION_DELETED,
+            "test_s.cb",
+        ),
+        (
+            "nested_skip_added",
+            "import pytest\ndef test_s(run):\n    def cb(x):\n        assert x == 1\n    run(cb)\n",
+            "import pytest\ndef test_s(run):\n    def cb(x):\n        pytest.skip('nope')\n        assert x == 1\n    run(cb)\n",
+            RuleId.SKIP_ADDED,
+            "test_s.cb",
+        ),
+        (
+            "unreasoned_allow_still_blocks",
+            "def test_s(run):\n    def cb(x):\n        assert x == 42\n    run(cb)\n",
+            "def test_s(run):\n    def cb(x):  # assertgate: allow\n        pass\n    run(cb)\n",
+            RuleId.ASSERTION_DELETED,
+            "test_s.cb",
+        ),
+        (
+            "cb_inside_called_helper",
+            "def test_s(run):\n    def outer():\n        def cb(x):\n            assert x == 1\n        run(cb)\n    outer()\n",
+            "def test_s(run):\n    def outer():\n        def cb(x):\n            pass\n        run(cb)\n    outer()\n",
+            RuleId.ASSERTION_DELETED,
+            "test_s.outer.cb",
+        ),
+        (
+            "stopped_calling_and_tautology",
+            "def test_s(run):\n    def h(x):\n        assert x == 1\n    h(1)\n",
+            "def test_s(run):\n    def h(x):\n        assert True\n    run(h)\n",
+            RuleId.ASSERTION_WEAKENED,
+            "test_s.h",
+        ),
+    ]
+    for tag, old_src, new_src, exp_rule, exp_sym in err_cases:
+        res = scan_python_tampering("tests/test_nested_cb.py", old_src, new_src)
+        assert any(f.rule_id == exp_rule and f.severity == Severity.ERROR and f.symbol == exp_sym for f in res), (tag, res)
+
+    # Directly called helpers are checked once via outer test, with zero duplicates.
+    called_old = "def test_c():\n    def h(x):\n        assert x == 42\n    h(1)\n"
+    called_new = "def test_c():\n    def h(x):\n        pass\n    h(1)\n"
+    assert [(f.rule_id, f.severity, f.symbol) for f in scan_python_tampering("tests/test_c.py", called_old, called_new)] == [
+        (RuleId.ASSERTION_DELETED, Severity.ERROR, "test_c")
+    ]
+
+    nested_called_old = "def test_nc(run):\n    def cb():\n        def h(x):\n            assert x == 1\n        h(1)\n    run(cb)\n"
+    nested_called_new = "def test_nc(run):\n    def cb():\n        def h(x):\n            pass\n        h(1)\n    run(cb)\n"
+    assert [(f.rule_id, f.severity, f.symbol) for f in scan_python_tampering("tests/test_nc.py", nested_called_old, nested_called_new)] == [
+        (RuleId.ASSERTION_DELETED, Severity.ERROR, "test_nc.cb")
+    ]
+
+    # Literal rewrites stay WARNING; reasoned allows, unchanged callbacks, ambiguous duplicates, and shadowed params pass cleanly.
+    rw_old = "def test_rw(run):\n    def cb(x):\n        assert x == 42\n    run(cb)\n"
+    rw_new = "def test_rw(run):\n    def cb(x):\n        assert x == 99\n    run(cb)\n"
+    assert [(f.rule_id, f.severity, f.symbol) for f in scan_python_tampering("tests/test_rw.py", rw_old, rw_new)] == [
+        (RuleId.ASSERTION_WEAKENED, Severity.WARNING, "test_rw.cb")
+    ]
+
+    raises_old = "import pytest\ndef test_rr(run):\n    def cb(x):\n        assert x() == 1\n    run(cb)\n"
+    raises_new = "import pytest\ndef test_rr(run):\n    def cb(x):\n        with pytest.raises(ValueError):\n            x()\n    run(cb)\n"
+    rr_res = scan_python_tampering("tests/test_rr.py", raises_old, raises_new)
+    assert rr_res and all(f.severity == Severity.WARNING and f.symbol == "test_rr.cb" for f in rr_res), rr_res
+
+    clean_cases = [
+        ("unchanged", rw_old, rw_old),
+        ("reasoned_allow_fn", rw_old, "def test_rw(run):\n    def cb(x):  # assertgate: allow - callback contract changed\n        pass\n    run(cb)\n"),
+        ("reasoned_allow_cls", "def test_s(get):\n    class Sub:\n        def m(self, x):\n            assert x == 1\n    get(Sub())\n", "def test_s(get):\n    class Sub:  # assertgate: allow - fixture shape changed\n        def m(self, x):\n            pass\n    get(Sub())\n"),
+        ("ambiguous_dup_name", "def test_d(flag, run):\n    if flag:\n        def cb(x):\n            assert x == 1\n    else:\n        def cb(x):\n            assert x == 2\n    run(cb)\n", "def test_d(flag, run):\n    if flag:\n        def cb(x):\n            pass\n    else:\n        def cb(x):\n            assert x == 2\n    run(cb)\n"),
+        ("shadowed_pytest_param", "import pytest\ndef test_sp(pytest, run):\n    def cb():\n        pytest.skip('custom')\n    run(cb)\n", "import pytest\ndef test_sp(pytest, run):\n    def cb():\n        pytest.skip('custom')\n        pytest.skip('second')\n    run(cb)\n"),
+    ]
+    for tag, old_src, new_src in clean_cases:
+        assert scan_python_tampering("tests/test_clean_nested.py", old_src, new_src) == [], tag
+
+    # Conditional skip inside nested callback tracks preset severity.
+    csk_old = "import pytest\ndef test_ck(run):\n    def cb(flag):\n        assert flag\n    run(cb)\n"
+    csk_new = "import pytest\ndef test_ck(run):\n    def cb(flag):\n        if flag:\n            pytest.skip('unsupported env')\n        assert flag\n    run(cb)\n"
+    assert [(f.rule_id, f.severity, f.symbol) for f in scan_python_tampering("tests/test_ck.py", csk_old, csk_new, preset="standard")] == [
+        (RuleId.SKIP_ADDED, Severity.WARNING, "test_ck.cb")
+    ]
+    assert [(f.rule_id, f.severity, f.symbol) for f in scan_python_tampering("tests/test_ck.py", csk_old, csk_new, preset="strict")] == [
+        (RuleId.SKIP_ADDED, Severity.ERROR, "test_ck.cb")
+    ]
+
+    # Outer lexical shadowing blocks FPs; sibling/class bindings do not leak into unrelated callbacks.
+    shadow_clean = [
+        ("outer_assign_before", "import pytest\ndef test_f(run):\n    pytest = Fake()\n    def cb():\n        pytest.skip('a')\n    run(cb)\n", "import pytest\ndef test_f(run):\n    pytest = Fake()\n    def cb():\n        pytest.skip('a')\n        pytest.skip('b')\n    run(cb)\n"),
+        ("outer_assign_after", "import pytest\ndef test_f(run):\n    def cb():\n        pytest.skip('a')\n    pytest = Fake()\n    run(cb)\n", "import pytest\ndef test_f(run):\n    def cb():\n        pytest.skip('a')\n        pytest.skip('b')\n    pytest = Fake()\n    run(cb)\n"),
+        ("outer_with_as", "import pytest\ndef test_f(run, patch):\n    with patch('x') as pytest:\n        def cb():\n            pytest.skip('a')\n    run(cb)\n", "import pytest\ndef test_f(run, patch):\n    with patch('x') as pytest:\n        def cb():\n            pytest.skip('a')\n            pytest.skip('b')\n    run(cb)\n"),
+        ("outer_raises_shadow", "from pytest import raises\ndef test_f(run):\n    raises = Fake()\n    def cb():\n        with raises(ValueError):\n            pass\n    run(cb)\n", "from pytest import raises\ndef test_f(run):\n    raises = Fake()\n    def cb():\n        pass\n    run(cb)\n"),
+        ("inner_def_shadow_only", "import pytest as pt\ndef test_f(run):\n    def outer():\n        pt = Fake()\n        def cb():\n            pt.skip('a')\n        run(cb)\n    run(outer)\n", "import pytest as pt\ndef test_f(run):\n    def outer():\n        pt = Fake()\n        def cb():\n            pt.skip('a')\n            pt.skip('b')\n        run(cb)\n    run(outer)\n"),
+    ]
+    for tag, old_src, new_src in shadow_clean:
+        assert scan_python_tampering("tests/test_shadow_nested.py", old_src, new_src) == [], tag
+
+    nonleak_hits = [
+        ("class_attr_nonleak_cb", "from pytest import skip\ndef test_f(run):\n    class Sub:\n        xfail = False\n        def skip(self):\n            return False\n    def cb(x):\n        assert x == 1\n    run(Sub, cb)\n", "from pytest import skip\ndef test_f(run):\n    class Sub:\n        xfail = False\n        def skip(self):\n            return False\n    def cb(x):\n        skip('nope')\n        assert x == 1\n    run(Sub, cb)\n", "test_f.cb"),
+        ("class_attr_nonleak_method", "from pytest import skip\ndef test_f(run):\n    class Sub:\n        def skip(self):\n            return False\n        def m(self, x):\n            assert x == 1\n    run(Sub)\n", "from pytest import skip\ndef test_f(run):\n    class Sub:\n        def skip(self):\n            return False\n        def m(self, x):\n            skip('nope')\n            assert x == 1\n    run(Sub)\n", "test_f.Sub.m"),
+        ("sibling_local_nonleak", "import pytest as pt\ndef test_f(run):\n    def cb2():\n        pt = 1\n    def cb1(x):\n        assert x == 1\n    run(cb1, cb2)\n", "import pytest as pt\ndef test_f(run):\n    def cb2():\n        pt = 1\n    def cb1(x):\n        pt.skip('nope')\n        assert x == 1\n    run(cb1, cb2)\n", "test_f.cb1"),
+        ("enclosing_local_import", "def test_f(run):\n    import pytest as pt\n    def cb(x):\n        assert x == 1\n    run(cb)\n", "def test_f(run):\n    import pytest as pt\n    def cb(x):\n        pt.skip('nope')\n        assert x == 1\n    run(cb)\n", "test_f.cb"),
+    ]
+    for tag, old_src, new_src, exp_sym in nonleak_hits:
+        res = scan_python_tampering("tests/test_nonleak_nested.py", old_src, new_src)
+        assert [(f.rule_id, f.severity, f.symbol) for f in res] == [(RuleId.SKIP_ADDED, Severity.ERROR, exp_sym)], (tag, res)
+
+
 
 
