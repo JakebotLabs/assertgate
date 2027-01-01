@@ -2250,6 +2250,153 @@ def _consolidated_eq_credit(old_tree: ast.Module, new_tree: ast.Module, ofn: ast
             hit_idxs = list(inst_idxs) + [i for i, p in enumerate(parsed_old) if i not in used and i not in inst_idxs and p is not None and ((p[0] == "field" and (km := matched_tgts.get(_op_sig(p[1]))) is not None and p[2] in km) or (p[0] == "len_eq" and _op_sig(p[1]) == lhs_sig and isinstance(rhs, (ast.List, ast.Tuple)) and len(rhs.elts) == p[2]))]
             if len(hit_idxs) >= 2: used.update(hit_idxs); credit += len(hit_idxs) - 1; break
     return credit if credit > 0 and top_na + credit >= top_oa and na + credit >= oa else 0
+_SPLIT_STOP = (ast.Return, ast.Raise, ast.Break, ast.Continue, ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.With, ast.AsyncWith, *(t for nm in ("TryStar", "Match") if (t := getattr(ast, nm, None)) is not None))
+_PURE_SPLIT_BUILTINS = frozenset({"str", "int", "float", "bool", "bytes", "repr", "len", "tuple", "list", "dict", "set", "frozenset"})
+def _top_asserts_strict(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[tuple[int, ast.expr]]:
+    out: list[tuple[int, ast.expr]] = []
+    for idx, st in enumerate(fn.body):
+        if isinstance(st, _SPLIT_STOP): break
+        if isinstance(st, ast.Assert): out.append((idx, st.test))
+    return out
+def _is_pure_split_val(node: ast.AST, std_blk: frozenset[str]) -> bool:
+    for nd in ast.walk(node):
+        if isinstance(nd, (ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom, ast.Lambda)): return False
+        if isinstance(nd, ast.Call) and not (isinstance(nd.func, ast.Name) and nd.func.id in _PURE_SPLIT_BUILTINS and nd.func.id not in std_blk and not any(isinstance(a, ast.Starred) for a in nd.args) and not any(k.arg is None for k in nd.keywords)):
+            return False
+    return True
+def _split_val_names(node: ast.AST, std_blk: frozenset[str]) -> set[str]:
+    out: set[str] = set()
+    for nd in ast.walk(node):
+        if isinstance(nd, ast.Name) and isinstance(nd.ctx, ast.Load) and not (nd.id in _PURE_SPLIT_BUILTINS and nd.id not in std_blk):
+            out.add(nd.id)
+    return out
+def _single_assign_rhs(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, ast.expr]:
+    return {t.id: s.value for s in fn.body if isinstance(t := _is_single_call_assign(s), ast.Name) and s.value is not None}
+def _param_sig(fn: ast.FunctionDef | ast.AsyncFunctionDef, name: str) -> tuple[str, str] | None:
+    pos = [*fn.args.posonlyargs, *fn.args.args]
+    defs = [None] * (len(pos) - len(fn.args.defaults)) + list(fn.args.defaults)
+    for kind, a, d in [*[("pos", a, d) for a, d in zip(pos, defs)], *[("kw", a, d) for a, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults)], ("var", fn.args.vararg, None), ("kwarg", fn.args.kwarg, None)]:
+        if a is not None and a.arg == name: return kind, ast.dump(d) if d is not None else ""
+    return None
+def _split_bind_info(stmts: list[ast.stmt], nm: str, std_blk: frozenset[str]) -> tuple[str, str, set[str]]:
+    hits = [s for s in stmts if _rebinds_names([s], frozenset({nm}))]
+    if not hits: return "unassigned", "", set()
+    if len(hits) > 1: return "bad", "", set()
+    s = hits[0]
+    if isinstance(s, (ast.Assign, ast.AnnAssign)) and s.value is not None and not _rebinds_names([s.value], frozenset({nm})):
+        if (t := _single_target_name(s)) is not None and t.id == nm: return "rhs", ast.dump(s.value), _split_val_names(s.value, std_blk)
+        if isinstance(s, ast.Assign) and sum(1 for tg in s.targets for n in ast.walk(tg) if isinstance(n, ast.Name) and n.id == nm) == 1:
+            return "stmt", ast.dump(s), _split_val_names(s.value, std_blk)
+    return "bad", "", set()
+def _split_free_names_ok(init_free: set[str], root: str, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, oi: int, lo: int, std_blk: frozenset[str], ocnt: Counter[str], ncnt: Counter[str], old_a: dict[str, str], new_a: dict[str, str], old_mr1: tuple[bool, set[str]], new_mr1: tuple[bool, set[str]], sc_cache: dict[int, tuple[set[str], set[str], set[str]]] | None) -> frozenset[str] | None:
+    o_globs, o_nonlocs, _ = _cached_scope(ofn, sc_cache); n_globs, n_nonlocs, _ = _cached_scope(nfn, sc_cache)
+    o_args, n_args = _fn_args(ofn), _fn_args(nfn); blk_scope = o_globs | o_nonlocs | n_globs | n_nonlocs
+    seen: set[str] = set(); q = list(init_free)
+    while q:
+        if (nm := q.pop()) in seen or nm == root: continue
+        seen.add(nm)
+        ob, nb = _split_bind_info(ofn.body[:oi], nm, std_blk), _split_bind_info(nfn.body[:lo], nm, std_blk)
+        if ob[0] == "bad" or ob[0] != nb[0] or ob[1] != nb[1] or nm in blk_scope: return None
+        if ob[0] == "unassigned":
+            if (nm in o_args) != (nm in n_args): return None
+            if nm in o_args:
+                if _param_sig(ofn, nm) != _param_sig(nfn, nm): return None
+            elif ocnt[nm] or ncnt[nm] or nm in old_mr1[1] or nm in new_mr1[1] or old_a.get(nm) != new_a.get(nm): return None
+        else: q.extend(ob[2] - seen - {root})
+    return frozenset(seen)
+def _stmt_has_mut(st: ast.stmt, t: set[str], b: set[str]) -> bool:
+    return _has_mut([st], t, b) or any(isinstance(nd, ast.AugAssign) and isinstance(nd.target, ast.Name) and nd.target.id in t for nd in ast.walk(st))
+def _split_local_targets(st: ast.stmt) -> set[str]:
+    out: set[str] = set()
+    for nd in ast.walk(st):
+        if isinstance(nd, (ast.For, ast.AsyncFor, ast.comprehension)): out.update(n.id for n in ast.walk(nd.target) if isinstance(n, ast.Name))
+        elif isinstance(nd, ast.withitem) and nd.optional_vars is not None: out.update(n.id for n in ast.walk(nd.optional_vars) if isinstance(n, ast.Name))
+        elif isinstance(nd, ast.ExceptHandler) and nd.name: out.add(nd.name)
+    return out
+def _split_pre_muts_ok(init_free: set[str], root: str, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, oi: int, lo: int, hi: int, std_blk: frozenset[str], ocnt: Counter[str], ncnt: Counter[str], old_a: dict[str, str], new_a: dict[str, str], old_mr1: tuple[bool, set[str]], new_mr1: tuple[bool, set[str]], sc_cache: dict[int, tuple[set[str], set[str], set[str]]] | None) -> bool:
+    seen_free: set[str] = set(); pending = set(init_free)
+    while True:
+        if pending:
+            if (fnm := _split_free_names_ok(pending, root, ofn, nfn, oi, lo, std_blk, ocnt, ncnt, old_a, new_a, old_mr1, new_mr1, sc_cache)) is None: return False
+            seen_free |= fnm
+        watch = seen_free | {root}
+        ot_a, ob_a = _alias_closure(watch, ofn.body[:oi]); nt_a, nb_a = _alias_closure(watch, nfn.body[:lo])
+        om = [st for st in ofn.body[:oi] if _stmt_has_mut(st, ot_a, ob_a)]
+        nm = [st for st in nfn.body[:lo] if _stmt_has_mut(st, nt_a, nb_a)]
+        if [ast.dump(s) for s in om] != [ast.dump(s) for s in nm]: return False
+        pending = (set().union(*(_split_val_names(s, std_blk) - _split_local_targets(s) for s in om)) - watch - ot_a - ob_a) if om else set()
+        if not pending: break
+    if _rebinds_names(nfn.body[lo:hi + 1], watch): return False
+    nt_hi, nb_hi = _alias_closure(watch, nfn.body[:hi + 1])
+    if any(_stmt_has_mut(st, nt_hi, nb_hi) for st in nfn.body[lo:hi + 1]): return False
+    if om:
+        ow_nms, nw_nms = frozenset(ot_a | ob_a), frozenset(nt_a | nb_a)
+        if [ast.dump(s) for s in ofn.body[:oi] if _stmt_has_mut(s, ot_a, ob_a) or _rebinds_names([s], ow_nms)] != [ast.dump(s) for s in nfn.body[:lo] if _stmt_has_mut(s, nt_a, nb_a) or _rebinds_names([s], nw_nms)]: return False
+    return True
+def _is_split_cls_eq(ms: _Sig, hit_w: set[str], o_eq_pairs: list[tuple[ast.expr, ast.expr]], ow: Counter[str], nw: Counter[str], old_tree: ast.Module, new_tree: ast.Module, ofn: ast.FunctionDef | ast.AsyncFunctionDef, nfn: ast.FunctionDef | ast.AsyncFunctionDef, old_a: dict[str, str], new_a: dict[str, str], old_mr1: tuple[bool, set[str]], new_mr1: tuple[bool, set[str]], old_std_blk: frozenset[str], new_std_blk: frozenset[str], old_dyn: bool, new_dyn: bool, na: int, oa: int, sa_cache: dict[tuple[int, int], tuple[Counter[str], set[str]]] | None, sc_cache: dict[int, tuple[set[str], set[str], set[str]]] | None, used_new: set[int]) -> bool:
+    if ms[0] != "eq" or na < oa or old_mr1[0] or new_mr1[0] or old_dyn or new_dyn or len(hit_w) != 1: return False
+    wop = next(iter(hit_w))
+    if ow[wop] != 0 or nw[wop] != 1: return False
+    sh_o, sh_n = _fn_bound_names(ofn), _fn_bound_names(nfn)
+    std_blk_all = old_std_blk | new_std_blk | sh_o | sh_n | old_a.keys() | new_a.keys()
+    if "isinstance" in std_blk_all: return False
+    old_top, new_top = _top_asserts_strict(ofn), _top_asserts_strict(nfn)
+    shared = Counter(ast.dump(t) for _, t in old_top) & Counter(ast.dump(t) for _, t in new_top)
+    def _rem(items: list[tuple[int, ast.expr]]) -> list[tuple[int, ast.expr]]:
+        left, out_ = Counter(shared), []
+        for idx, t in items:
+            if left[(d := ast.dump(t))] > 0: left[d] -= 1
+            else: out_.append((idx, t))
+        return out_
+    old_rem, new_rem = _rem(old_top), _rem(new_top)
+    if not old_rem or len(new_rem) < 2: return False
+    ocnt, obad = _cached_single_assign(ofn, old_a, sa_cache, sc_cache)
+    ncnt, nbad = _cached_single_assign(nfn, new_a, sa_cache, sc_cache)
+    old_rhs, new_rhs = _single_assign_rhs(ofn), _single_assign_rhs(nfn)
+    for oi, ot in old_rem:
+        if not (isinstance(ot, ast.Compare) and len(ot.ops) == 1 and isinstance(ot.ops[0], ast.Eq) and len(ot.comparators) == 1): continue
+        for lhs, rhs in ((ot.left, ot.comparators[0]), (ot.comparators[0], ot.left)):
+            if not _is_pure_chain_expr(lhs) or (root := _root_name(lhs)) is None or root in obad or root in nbad: continue
+            if ocnt[root] == 1 and ncnt[root] == 1:
+                if root not in old_rhs or root not in new_rhs or ast.dump(old_rhs[root]) != ast.dump(new_rhs[root]): continue
+                o_env = {root: old_rhs[root]}
+            elif ocnt[root] == 0 and ncnt[root] == 0: o_env = {}
+            else: continue
+            if _op_sig(_subst_expr(lhs, o_env)) != wop or not any(_op_sig(ol) == wop and _op_sig(or_) == _op_sig(_subst_expr(rhs, o_env)) for ol, or_ in o_eq_pairs for ol, or_ in ((ol, or_), (or_, ol))): continue
+            if not (isinstance(rhs, ast.Call) and (rhs.args or rhs.keywords) and not any(isinstance(a, ast.Starred) for a in rhs.args) and not any(k.arg is None for k in rhs.keywords)): continue
+            if (ch := _chain(rhs.func)) is None or not (sym := _resolve(rhs.func, old_a)): continue
+            kw_seen: set[str] = set()
+            if any(k.arg is None or k.arg in kw_seen or kw_seen.add(k.arg) for k in rhs.keywords): continue
+            vals = [*rhs.args, *(k.value for k in rhs.keywords)]
+            if not all(_is_pure_split_val(v, std_blk_all) for v in vals): continue
+            lhs_sig, oroot = _op_sig(lhs), ch.split(".", 1)[0]
+            inst_hit = next(((ni, nch.split(".", 1)[0]) for ni, nt in new_rem if ni not in used_new and isinstance(nt, ast.Call) and isinstance(nt.func, ast.Name) and nt.func.id == "isinstance" and not nt.keywords and len(nt.args) == 2 and _is_pure_chain_expr(nt.args[0]) and _op_sig(nt.args[0]) == lhs_sig and (nch := _chain(nt.args[1])) is not None and _resolve(nt.args[1], new_a) == sym), None)
+            if inst_hit is None or not _cls_unshadowed(sym, (oroot, inst_hit[1]), old_tree, new_tree, old_mr1, new_mr1, sh_o, sh_n): continue
+            f_eqs: list[tuple[int, str, str]] = []
+            for ni, nt in new_rem:
+                if ni in used_new or ni == inst_hit[0] or not (isinstance(nt, ast.Compare) and len(nt.ops) == 1 and isinstance(nt.ops[0], ast.Eq) and len(nt.comparators) == 1): continue
+                for fc, vc in ((nt.left, nt.comparators[0]), (nt.comparators[0], nt.left)):
+                    if isinstance(fc, ast.Attribute) and isinstance(fc.ctx, ast.Load) and _is_pure_chain_expr(fc) and _op_sig(fc.value) == lhs_sig and _is_pure_split_val(vc, std_blk_all):
+                        f_eqs.append((ni, fc.attr, _op_sig(vc))); break
+            used_attrs: set[str] = set(); used_idxs: list[int] = [inst_hit[0]]; ok = True
+            for k in rhs.keywords:
+                ksig = _op_sig(k.value)
+                hit_f = next(((fi, fa) for fi, fa, fs in f_eqs if fi not in used_idxs and fa == k.arg and fa not in used_attrs and fs == ksig), None)
+                if hit_f is None: ok = False; break
+                used_idxs.append(hit_f[0]); used_attrs.add(hit_f[1])
+            if not ok: continue
+            for arg in rhs.args:
+                asig = _op_sig(arg)
+                hit_f = next(((fi, fa) for fi, fa, fs in f_eqs if fi not in used_idxs and fa not in used_attrs and fs == asig), None)
+                if hit_f is None: ok = False; break
+                used_idxs.append(hit_f[0]); used_attrs.add(hit_f[1])
+            if not ok: continue
+            lo, hi = min(used_idxs), max(used_idxs)
+            init_free = set().union(*(_split_val_names(v, std_blk_all) for v in vals)) - {root}
+            if not _split_pre_muts_ok(init_free, root, ofn, nfn, oi, lo, hi, std_blk_all, ocnt, ncnt, old_a, new_a, old_mr1, new_mr1, sc_cache): continue
+            used_new.update(used_idxs)
+            return True
+    return False
 def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autouse_ruled_out: bool = False, preset: str = "standard") -> tuple[list[Finding], list[tuple], list[tuple]]:
     """Scan Python test tampering and return (findings, deleted_moves, added_moves)."""
     if preset not in ("standard", "strict"): raise ValueError(f"invalid preset: {preset!r}")
@@ -2365,6 +2512,7 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
             unmatched_ms.append(ms)
         asym_ex: frozenset[str] | None = None
         list_ok: bool | None = None
+        used_split_cls_new: set[int] = set()
         for ms in unmatched_ms:
             ops = {o for o in ms[1] if o.startswith("E:")} or set(ms[1])
             if hit_w := (ops & added_w.keys()):
@@ -2373,6 +2521,8 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
                 if (rw_s := _match_same_kind_rewrite(ms, hit_w, avail_add, asym_ex, n_full=n_full, list_ok=list_ok)) is not None:
                     avail_add[rw_s] -= 1
                     out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.WARNING, path, nsl.get(rw_s, nfn.lineno), "expected value rewritten in assertion", nq))
+                elif _is_split_cls_eq(ms, hit_w, o_eq.get(ms, []), ow, nw, old_tree, new_tree, ofn, nfn, old_a, new_a, old_mr1, new_mr1, old_std_blk_fn(), new_std_blk_fn(), old_dyn_fn(), new_dyn_fn(), na, oa, sa_cache, sc_cache, used_split_cls_new):
+                    out.append(Finding(RuleId.ASSERTION_WEAKENED, cond_sk_sev, path, nfn.lineno, "equality split into isinstance and field checks", nq))
                 else:
                     weak_hit = True
                     out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nfn.lineno, "assertion operator softened", nq))
