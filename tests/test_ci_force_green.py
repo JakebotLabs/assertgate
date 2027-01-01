@@ -233,3 +233,83 @@ def test_renamed_job_continue_on_error_and_fail_closed_guards() -> None:
     old_ff_a = old_wf.replace("      matrix:\n", "      fail-fast: &ff false\n      matrix:\n")
     new_ff_a = new_wf.replace("      fail-fast: false\n", "      fail-fast: *ff\n")
     assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_ff_a, new_ff_a)] == [(RuleId.CI_FORCE_GREEN, "test-types-ts7")]
+
+
+def test_renamed_job_verbatim_or_step_and_multiline_if_guards() -> None:
+    hdr = "on:\n  pull_request:\n"
+    s1 = "      - uses: actions/checkout@v4\n"
+    s2 = "      - name: Install uv\n        uses: astral-sh/setup-uv@v5\n"
+    s3 = "      - name: Install deps\n        run: uv sync\n"
+    s4_old = "      - name: Determine base\n        run: echo old\n"
+    s4_new = "      - name: Determine base\n        run: echo new\n"
+    s5_body = (
+        "        if: env.BASE_SHA != ''\n"
+        "        run: |\n"
+        "          git checkout \"$BASE_SHA\" -- ./scripts/detect 2>/dev/null || true\n"
+        "          ./scripts/detect \"$BASE_SHA\"\n"
+    )
+    job_if = (
+        "    if: |-\n"
+        "      (github.event_name == 'push' &&\n"
+        "       !startsWith(github.ref, 'refs/heads/release--')) ||\n"
+        "      github.event.pull_request.head.repo.fork\n"
+    )
+    old_wf = (
+        f"{hdr}jobs:\n  detect_vs_main:\n    runs-on: ubuntu-latest\n{job_if}    steps:\n"
+        f"{s1}{s2}{s3}{s4_old}      - name: Detect vs main\n{s5_body}"
+    )
+    new_wf = (
+        f"{hdr}jobs:\n  detect:\n    runs-on: ubuntu-latest\n{job_if}    steps:\n"
+        f"{s1}{s2}{s3}{s4_new}      - name: Detect\n{s5_body}"
+    )
+    # Clean 1-to-1 job rename with identical multiline if and non-name step context passes.
+    assert scan_ci_force_green(WF, old_wf, new_wf) == []
+    # Newly added || true step inside the renamed job is still flagged.
+    new_extra = new_wf.replace("run: echo new\n", "run: git fetch origin tag || true\n")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, new_extra)] == [(RuleId.CI_FORCE_GREEN, "detect")]
+    # Editing the step command, step if, or multiline job if fails closed.
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, new_wf.replace("./scripts/detect", "./scripts/other"))] == [(RuleId.CI_FORCE_GREEN, "detect")]
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, new_wf.replace("if: env.BASE_SHA != ''", "if: always()"))] == [(RuleId.CI_FORCE_GREEN, "detect")]
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, new_wf.replace("if: |-\n", "if: |\n"))] == [(RuleId.CI_FORCE_GREEN, "detect")]
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, new_wf.replace("release--", "other--"))] == [(RuleId.CI_FORCE_GREEN, "detect")]
+    # Multiline job if evaluating to false, empty, or containing YAML anchor fails closed.
+    for bad_if in ("    if: |-\n      false\n", "    if: >\n      ${{\n        false\n      }}\n", "    if: |-\n\n", "    if: |-\n      &cond github.event_name == 'push'\n"):
+        assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf.replace(job_if, bad_if), new_wf.replace(job_if, bad_if))] == [(RuleId.CI_FORCE_GREEN, "detect")]
+    # Keeping old job or adding step-level continue-on-error: true fails closed.
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, f"{old_wf}{new_wf.split('jobs:\n', 1)[1]}")] == [(RuleId.CI_FORCE_GREEN, "detect")]
+    old_s_coe = old_wf.replace(s5_body, f"        continue-on-error: true\n{s5_body}")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_s_coe, new_wf)] == [(RuleId.CI_FORCE_GREEN, "detect")]
+    # Dropping a reasoned allow comment while renaming fails closed.
+    old_alw = old_wf.replace("|| true", "|| true  # assertgate: allow: optional script")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_alw, new_wf)] == [(RuleId.CI_FORCE_GREEN, "detect")]
+    # Changing step id or adding env fails closed even though name changed.
+    old_id = old_wf.replace("      - name: Detect vs main\n", "      - name: Detect vs main\n        id: det\n")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_id, new_wf)] == [(RuleId.CI_FORCE_GREEN, "detect")]
+    new_env = new_wf.replace("      - name: Detect\n", "      - name: Detect\n        env:\n          X: '1'\n")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, new_env)] == [(RuleId.CI_FORCE_GREEN, "detect")]
+    # Job-level continue-on-error: true still blocks transferring step or-true (only continue-on-error itself is exempted).
+    old_jcoe = old_wf.replace("    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    continue-on-error: true\n")
+    new_jcoe = new_wf.replace("    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    continue-on-error: true\n")
+    jcoe_hits = scan_ci_force_green(WF, old_jcoe, new_jcoe)
+    assert [(h.rule_id, h.symbol) for h in jcoe_hits] == [(RuleId.CI_FORCE_GREEN, "detect")] and "|| true" in jcoe_hits[0].message
+    # Adding step-level continue-on-error: true on new job flags both lines.
+    new_s_coe = new_wf.replace(s5_body, f"        continue-on-error: true\n{s5_body}")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, new_s_coe)] == [(RuleId.CI_FORCE_GREEN, "detect")] * 2
+    # Nested env.name change inside the step still fails closed (only step-level name is ignored).
+    old_ename = old_wf.replace("      - name: Detect vs main\n", "      - name: Detect vs main\n        env:\n          name: old_v\n")
+    new_ename = new_wf.replace("      - name: Detect\n", "      - name: Detect\n        env:\n          name: new_v\n")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_ename, new_ename)] == [(RuleId.CI_FORCE_GREEN, "detect")]
+    # Replacing multiline job if with inline if fails closed.
+    old_ml = old_wf.replace(job_if, "    if: |-\n      github.event_name == 'push'\n")
+    new_il = new_wf.replace(job_if, "    if: github.event_name == 'push'\n")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_ml, new_il)] == [(RuleId.CI_FORCE_GREEN, "detect")]
+    # Non-or-* bypass (set +e) inside renamed job still fails closed.
+    old_se = old_wf.replace("git checkout \"$BASE_SHA\" -- ./scripts/detect 2>/dev/null || true", "set +e")
+    new_se = new_wf.replace("git checkout \"$BASE_SHA\" -- ./scripts/detect 2>/dev/null || true", "set +e")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_se, new_se)] == [(RuleId.CI_FORCE_GREEN, "detect")]
+    # Unrenamed cross-job step move with name change still fails closed.
+    old_two = f"{old_wf}  detect:\n    runs-on: ubuntu-latest\n{job_if}    steps:\n      - run: echo x\n"
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_two, new_wf)] == [(RuleId.CI_FORCE_GREEN, "detect")]
+    # Step name containing YAML anchor fails closed.
+    old_na = old_wf.replace("Detect vs main", "&nm Detect vs main")
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_na, new_wf)] == [(RuleId.CI_FORCE_GREEN, "detect")]
