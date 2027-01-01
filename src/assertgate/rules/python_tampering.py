@@ -424,11 +424,14 @@ def _cond_mut_roots(tree: ast.Module, mod_al: dict[str, set[str]]) -> tuple[bool
     vs = lambda s, al: isinstance(s, ast.AugAssign) and isinstance(s.target, ast.Name) and _rec_mut(s.target, al)
     if any(_walk_stmts_al([st], _cp_al(base_al), vp, vs, arg_fn=_p_arg) for st in tree.body): return True, frozenset()
     return False, frozenset(mut)
-def _dec_cond_sig(dec: ast.AST, aliases: dict[str, str], mutated_roots: frozenset[str], bad_cond: bool) -> str | None:
-    if bad_cond or not isinstance(dec, ast.Call) or not _is_reasoned_cond_skip(dec, aliases) or (res := _resolve(dec.func, aliases)) not in ("pytest.mark.skipif", "unittest.skipIf"): return None
+def _dec_cond_expr(dec: ast.AST, aliases: dict[str, str]) -> ast.expr | None:
+    if not isinstance(dec, ast.Call) or not _is_reasoned_cond_skip(dec, aliases) or (res := _resolve(dec.func, aliases)) not in ("pytest.mark.skipif", "unittest.skipIf"): return None
     kw = {k.arg: k.value for k in dec.keywords if k.arg}
     conds = (list(dec.args) or ([kw["condition"]] if "condition" in kw else [])) if res == "pytest.mark.skipif" else ([dec.args[0]] if dec.args else ([kw["condition"]] if "condition" in kw else []))
-    return _cond_canon(conds[0], aliases, mutated_roots) if len(conds) == 1 else None
+    return conds[0] if len(conds) == 1 else None
+def _dec_cond_sig(dec: ast.AST, aliases: dict[str, str], mutated_roots: frozenset[str], bad_cond: bool) -> str | None:
+    if bad_cond or (cond := _dec_cond_expr(dec, aliases)) is None: return None
+    return _cond_canon(cond, aliases, mutated_roots)
 def _cls_skip_counts(cls_node: ast.ClassDef | None, mod_a: dict[str, str], reasoned: set[int], mutated_roots: frozenset[str] = frozenset(), bad_cond: bool = False) -> tuple[int, int, list[str]]:
     if not cls_node or not cls_node.decorator_list or any((cls_node.decorator_list[-1].end_lineno or cls_node.decorator_list[-1].lineno) < ln <= cls_node.lineno for ln in reasoned): return 0, 0, []
     tot = uncond = 0; csigs: list[str] = []
@@ -955,14 +958,22 @@ def _cls_helper_eff(fn: ast.FunctionDef | ast.AsyncFunctionDef, helpers: dict[st
         elif isinstance(st, ast.Expr): visit(st.value)
         elif isinstance(st, ast.Assert): visit(st.test)
     return chk, strong
-def _fn_param_count(fn: ast.FunctionDef | ast.AsyncFunctionDef, mod_a: dict[str, str], mod_seqs: dict[str, tuple[str, int, int, list[ast.expr]]] | None) -> tuple[int, frozenset[str]]:
+def _param_row_key(el: ast.expr, n_args: int, mod_a: dict[str, str], allow_pp: bool) -> str | None:
+    if allow_pp and isinstance(el, ast.Call) and _resolve(el.func, mod_a) == "pytest.param":
+        if len(el.args) != n_args or any(isinstance(a, ast.Starred) for a in el.args) or any(k.arg != "id" for k in el.keywords): return None
+        return ast.dump(ast.Tuple(elts=el.args, ctx=ast.Load()))
+    if n_args == 1: return ast.dump(el)
+    if isinstance(el, (ast.List, ast.Tuple)) and len(el.elts) == n_args and not any(isinstance(x, ast.Starred) for x in el.elts): return ast.dump(el)
+    return None
+def _fn_param_count(fn: ast.FunctionDef | ast.AsyncFunctionDef, mod_a: dict[str, str], mod_seqs: dict[str, tuple[str, int, int, list[ast.expr]]] | None, allow_pp: bool = False) -> tuple[int, frozenset[str]]:
     mult = 1; pnames: set[str] = set(); seqs = mod_seqs or {}
     for d in fn.decorator_list:
         if not (isinstance(d, ast.Call) and _resolve(d.func, mod_a) == "pytest.mark.parametrize"): continue
         if len(d.args) != 2 or any(isinstance(a, ast.Starred) for a in d.args) or any(k.arg != "ids" for k in d.keywords) or not (names := _param_argnames(d)): return 1, frozenset()
         va, row_n = d.args[1], 0
-        if isinstance(va, (ast.List, ast.Tuple)) and va.elts and not any(isinstance(e, ast.Starred) or _skip_hits(e, mod_a) > 0 for e in va.elts) and _param_rows_arity_ok(va.elts, len(names)):
-            row_n = len({ast.dump(e) for e in va.elts})
+        if isinstance(va, (ast.List, ast.Tuple)) and va.elts and not any(isinstance(e, ast.Starred) or _skip_hits(e, mod_a) > 0 for e in va.elts):
+            rks = [_param_row_key(e, len(names), mod_a, allow_pp) for e in va.elts]
+            if all(k is not None for k in rks): row_n = len(set(rks))
         elif isinstance(va, ast.Name) and (info := seqs.get(va.id)) is not None and info[0] == "seq" and _param_rows_arity_ok(info[3], len(names)):
             row_n = info[1]
         elif isinstance(va, ast.Call) and not va.args and not va.keywords and isinstance(va.func, ast.Attribute) and va.func.attr in ("values", "keys", "items") and isinstance(va.func.value, ast.Name) and (info := seqs.get(va.func.value.id)) is not None and info[0] == "dict":
@@ -1409,7 +1420,7 @@ def _fn_metrics(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassD
     cond_sigs.extend(cs for d, (h, u) in zip(fn.decorator_list, dec_sk) if h == 1 and u == 0 and (cs := _dec_cond_sig(d, dec_a, mut_roots, bad_cond)))
     skips, uncond_skips = sum(h for h, _ in dec_sk) + cls_sk, sum(u for _, u in dec_sk) + cls_usk
     add_s = lambda sig, ln: (strong.__setitem__(sig, strong[sig] + 1), strong_lines.setdefault(sig, ln))
-    assign_cnt, bad_assigns = _cached_single_assign(fn, mod_a, sa_cache, sc_cache); blocked = bad_assigns | (skip_env or set()); param_envs = _parametrize_envs(fn, mod_a); param_mult, param_names = _fn_param_count(fn, mod_a, mod_seqs); visited_helpers: dict[int, bool] = {}; fn_rebound: set[str] = set()
+    assign_cnt, bad_assigns = _cached_single_assign(fn, mod_a, sa_cache, sc_cache); blocked = bad_assigns | (skip_env or set()); param_envs = _parametrize_envs(fn, mod_a); param_mult, param_names = _fn_param_count(fn, mod_a, mod_seqs, allow_pp=not opt_dep_rb[0] and "pytest" not in opt_dep_rb[1] and not cond_mut[0] and "pytest" not in cond_mut[1]); visited_helpers: dict[int, bool] = {}; fn_rebound: set[str] = set()
     rmult = lambda node, tainted, extra=False: param_mult if (param_mult > 1 and (extra or _loads_tainted(node, tainted))) else 1
     fn_globs, fn_nonlocs, _ = _cached_scope(fn, sc_cache)
     _base_std_fn = std_blocked_fn if std_blocked_fn is not None else (lambda: std_blocked)
@@ -1919,8 +1930,29 @@ def _remap_scope(scope: str, renames: dict[str, str]) -> str:
     cur = scope
     while cur not in renames and "." in cur: cur = cur.rsplit(".", 1)[0]
     return renames[cur] + scope[len(cur):] if cur in renames else scope
+_SAFE_COND_BUILTINS = frozenset({"bool", "int", "float", "str", "bytes", "len", "isinstance", "issubclass", "hasattr", "getattr", "tuple", "list", "set", "frozenset", "dict", "any", "all", "min", "max"})
 def _has_module_skip(tree: ast.Module, aliases: dict[str, str]) -> bool:
     return any(isinstance(s, (ast.Assign, ast.AnnAssign)) and s.value is not None and any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in (s.targets if isinstance(s, ast.Assign) else (s.target,))) and _skip_hits(s.value, aliases) > 0 for s in tree.body)
+def _module_cond_skip_sig(tree: ast.Module, aliases: dict[str, str], cond_mut: tuple[bool, frozenset[str]]) -> tuple[str, ...] | None:
+    if cond_mut[0]: return None
+    pm_vals: list[ast.expr] = []; pm_tgts: set[int] = set(); local_defs: set[str] = set()
+    for s in tree.body:
+        if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name) and s.targets[0].id == "pytestmark":
+            pm_vals.append(s.value); pm_tgts.add(id(s.targets[0]))
+        elif isinstance(s, ast.AnnAssign) and s.simple and s.value is not None and isinstance(s.target, ast.Name) and s.target.id == "pytestmark":
+            pm_vals.append(s.value); pm_tgts.add(id(s.target))
+        elif not isinstance(s, (ast.Import, ast.ImportFrom)): local_defs.update(_block_binds(s))
+    if len(pm_vals) != 1 or any(isinstance(n, ast.Name) and n.id == "pytestmark" and id(n) not in pm_tgts for n in ast.walk(tree)): return None
+    val = pm_vals[0]; els = val.elts if isinstance(val, (ast.List, ast.Tuple)) else [val]; csigs: list[str] = []
+    for el in els:
+        if isinstance(el, ast.Starred): return None
+        if _skip_hits(el, aliases) == 0: continue
+        h, u = _dec_skip_counts(el, aliases); cs = _dec_cond_sig(el, aliases, cond_mut[1], cond_mut[0]); cond = _dec_cond_expr(el, aliases)
+        if h != 1 or u != 0 or cs is None or cond is None: return None
+        c_ast = ast.parse(cond.value, mode="eval").body if isinstance(cond, ast.Constant) and isinstance(cond.value, str) else cond
+        if any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and (n.id in local_defs or (n.id not in aliases and n.id not in _SAFE_COND_BUILTINS)) for n in ast.walk(c_ast)): return None
+        csigs.append(cs)
+    return tuple(sorted(csigs)) if csigs else None
 def _skip_dec_sig(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str]) -> tuple[str, ...]:
     return tuple(sorted(ast.dump(d) for d in (*(cls_node.decorator_list if cls_node else ()), *fn.decorator_list) if _skip_hits(d, mod_a) > 0))
 _SPLIT_FORBIDDEN_NODES = (ast.Global, ast.Nonlocal, ast.Yield, ast.YieldFrom, ast.Return)
@@ -2517,6 +2549,9 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
         return {**ms, **hit}
     _hlp_eff = lambda tr, ma, mal, r, cache, cls, fn: (0, 0) if cls is None else _cls_helper_eff(fn, cache.setdefault(id(cls), _safe_cls_helpers(tr, cls, ma, r, mal)), ma, mal)
     mod_skip = _has_module_skip(new_tree, new_a); mod_star = old_mr0[0] or new_mr0[0]
+    old_pm_sig = _module_cond_skip_sig(old_tree, old_a, old_cmut) if _has_module_skip(old_tree, old_a) else None
+    new_pm_sig = _module_cond_skip_sig(new_tree, new_a, new_cmut) if mod_skip else None
+    same_pm_sig = old_pm_sig if (mod_skip and old_pm_sig is not None and old_pm_sig == new_pm_sig) else None
     old_helpers, new_helpers = _module_helpers(old_tree, mr=old_mr0), _module_helpers(new_tree, mr=new_mr0)
     mod_rb = old_mr1[1] | new_mr1[1]
     new_mod_stmts = tuple(s for s in new_tree.body if not isinstance(s, (*_FN, ast.ClassDef)))
@@ -2563,7 +2598,8 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
             if oa + ora > 0:
                 hc, hs = _hlp_eff(old_tree, old_a, old_mal, old_r, old_hlp_cache, ocls, ofn)
                 f = Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, ofn.lineno, f"deleted test '{oq}' (asserts={oa} raises={ora})", oq)
-                out.append(f); del_moves.append((path, f, osig, (oa, ora, os_, osk, ot, ousk, o_pm, _skip_dec_sig(ofn, ocls, old_a), (o_tot[0] + hc, o_tot[1], o_tot[2] + hs), o_csigs)))
+                dm = (oa, ora, os_, osk, ot, ousk, o_pm, _skip_dec_sig(ofn, ocls, old_a), (o_tot[0] + hc, o_tot[1], o_tot[2] + hs), o_csigs)
+                out.append(f); del_moves.append((path, f, osig, (*dm, same_pm_sig) if same_pm_sig is not None else dm))
             continue
         matched_new.add(nq); nfn, ncls = new_t[nq]
         if nq != oq: renames[f"<module>.{oq}"] = f"<module>.{nq}"
@@ -2635,9 +2671,10 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
     for nq, (nfn, ncls) in new_t.items():
         if nq in matched_new or _fn_allows(nfn, reasoned): continue
         nm = _fn_metrics(nfn, ncls, new_a, reasoned, mod_seqs=_seqs(new_tree, new_a, new_seqs, new_cls_cache, ncls, new_mr0), cond_mut=new_cmut, sa_cache=sa_cache, sc_cache=sc_cache, bb_cache=bb_cache, cb_cache=cb_cache, raises_mut_fn=new_rmut_fn, is_tc=id(ncls) in new_tc, opt_dep_rb=new_mr1, os_cap_mut_fn=new_os_cap_fn)
-        if not mod_skip and nq not in used_split_new:
+        if (not mod_skip or same_pm_sig is not None) and nq not in used_split_new:
             hc, hs = _hlp_eff(new_tree, new_a, new_mal, reasoned, new_hlp_cache, ncls, nfn)
-            add_moves.append((path, nq, _fn_sig(nfn), (nm[0], nm[1], nm[2], nm[5], nm[6], nm[9], nm[11], _skip_dec_sig(nfn, ncls, new_a), (nm[10][0] + hc, nm[10][1], nm[10][2] + hs), nm[12])))
+            am = (nm[0], nm[1], nm[2], nm[5], nm[6], nm[9], nm[11], _skip_dec_sig(nfn, ncls, new_a), (nm[10][0] + hc, nm[10][1], nm[10][2] + hs), nm[12])
+            add_moves.append((path, nq, _fn_sig(nfn), (*am, same_pm_sig) if same_pm_sig is not None else am))
         if nm[5] > 0:
             sk_sev, sk_msg = (Severity.ERROR, "skip/xfail added on new test") if nm[9] > 0 else (cond_sk_sev, "conditional skip added on new test")
             out.append(Finding(RuleId.SKIP_ADDED, sk_sev, path, nfn.lineno, sk_msg, nq))
