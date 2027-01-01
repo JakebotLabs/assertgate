@@ -1738,6 +1738,120 @@ def test_try_catch_throw_helper_credit_and_bypasses() -> None:
     assert any(f.rule_id == RuleId.MOCK_ONLY_THEATER for f in scan_ts_theater("test/e.test.ts", mock_only_h))
 
 
+def test_tobeinstanceof_consolidated_into_ctor_map_equality() -> None:
+    hdr = "import { ColumnRef, IdentifierRef, RawExpr } from './ast';\nimport { expect, it } from 'vitest';\n"
+    # Matches prisma/orm@c65be4d0 (raw-sql-composition.test.ts:125): 2 toBeInstanceOf -> .map(...constructor).toEqual([ColumnRef, RawExpr]).
+    old_src = hdr + (
+        "it('bulk select AST', () => {\n"
+        "  const asts = [idExpr.buildAst(), rawExpr.buildAst()];\n"
+        "  expect(asts[0]).toBeInstanceOf(IdentifierRef);\n"
+        "  expect(asts[1]).toBeInstanceOf(RawExpr);\n"
+        "});\n"
+    )
+    new_src = hdr + (
+        "it('bulk select AST', () => {\n"
+        "  const ast = db().public.users.select((f, fns) => ({ id: f.id, score: fns.raw`coalesce(score, 0)` })).buildAst();\n"
+        "  expect(ast.projection.map((item) => item.expr.constructor)).toEqual([ColumnRef, RawExpr]);\n"
+        "});\n"
+    )
+    std = scan_ts_tampering("test/raw-sql.test.ts", old_src, new_src, preset="standard")
+    assert not any(f.severity == Severity.ERROR for f in std), std
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.WARNING and "constructor-list equality" in f.message for f in std), std
+    strict = scan_ts_tampering("test/raw-sql.test.ts", old_src, new_src, preset="strict")
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in strict), strict
+
+    # Positive variants: bare param, typed TS param, toStrictEqual, trailing comma, dotted class, 3-class consolidation.
+    for tag, body in (
+        ("bare_param", "expect(ast.projection.map(item => item.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("typed_param", "expect(ast.projection.map((item: ProjItem) => item.expr.constructor)).toStrictEqual([ColumnRef, RawExpr,]);"),
+        ("direct_ctor", "expect(ast.projection.map((item) => item.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("dotted_ctor", "expect(ast.projection.map((item) => item.expr.constructor)).toEqual([astNs.ColumnRef, RawExpr]);"),
+    ):
+        nv = hdr + f"it('bulk select AST', () => {{\n  const ast = makeAst();\n  {body}\n}});\n"
+        res = scan_ts_tampering("test/raw-sql.test.ts", old_src, nv, preset="standard")
+        assert not any(f.severity == Severity.ERROR for f in res), (tag, res)
+        assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.WARNING and "constructor-list equality" in f.message for f in res), (tag, res)
+
+    old_three = hdr + (
+        "it('three', () => {\n"
+        "  expect(items[0]).toBeInstanceOf(ColumnRef);\n"
+        "  expect(items[1]).toBeInstanceOf(RawExpr);\n"
+        "  expect(items[2]).toBeInstanceOf(ColumnRef);\n"
+        "});\n"
+    )
+    new_three = hdr + "it('three', () => {\n  expect(items.map((x) => x.constructor)).toEqual([ColumnRef, RawExpr, ColumnRef]);\n});\n"
+    assert not any(f.severity == Severity.ERROR for f in scan_ts_tampering("test/raw-sql.test.ts", old_three, new_three, preset="standard"))
+
+    # Adversarial fail-closed cases must remain blocking ERROR under --preset standard.
+    bad_cases = (
+        ("no_old_io", hdr + "it('x', () => {\n  expect(a).toBe(1);\n  expect(b).toBe(2);\n});\n", "", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("extra_non_io", hdr + "it('x', () => {\n  expect(a).toBeInstanceOf(IdentifierRef);\n  expect(b).toBeInstanceOf(RawExpr);\n  expect(c).toBe(3);\n});\n", "", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("shorter_list", old_three, "", "expect(items.map((x) => x.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("unrelated_ctors", old_src, "", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([OtherA, OtherB]);"),
+        ("banned_object", old_src, "", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([Object, RawExpr]);"),
+        ("banned_string", old_src, "", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([String, RawExpr]);"),
+        ("lit_recv", old_src, "", "expect([a, b].map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("const_lit_recv", old_src, "", "const xs = [a, b];\n  expect(xs.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("let_lit_recv", old_src, "", "let xs = [a, b];\n  expect(xs.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("alias_lit_recv", old_src, "", "const raw = [a, b]; const xs = raw;\n  expect(xs.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("mutated_recv", old_src, "", "ast.projection.push(fake);\n  expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("reassigned_recv", old_src, "", "let xs = make();\n  xs = [];\n  expect(xs.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("this_arg_map", old_src, "", "expect(ast.projection.map((i) => i.expr.constructor, fake)).toEqual([ColumnRef, RawExpr]);"),
+        ("not_ctor_prop", old_src, "", "expect(ast.projection.map((i) => i.expr.name)).toEqual([ColumnRef, RawExpr]);"),
+        ("block_arrow", old_src, "", "expect(ast.projection.map((i) => { return i.expr.constructor; })).toEqual([ColumnRef, RawExpr]);"),
+        ("async_arrow", old_src, "", "expect(ast.projection.map(async (i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("opt_chain", old_src, "", "expect(ast.projection.map((i) => i?.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("wrong_matcher", old_src, "", "expect(ast.projection.map((i) => i.expr.constructor)).toMatchObject([ColumnRef, RawExpr]);"),
+        ("not_matcher", old_src, "", "expect(ast.projection.map((i) => i.expr.constructor)).not.toEqual([ColumnRef, RawExpr]);"),
+        ("spread_item", old_src, "", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, ...rest]);"),
+        ("hole_item", old_src, "", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, , RawExpr]);"),
+        ("local_shadow_ctor", old_src, "", "const ColumnRef = String;\n  expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("mod_shadow_ctor", old_src, "const ColumnRef = String;\n", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("mod_fn_shadow_ctor", old_src, "function ColumnRef() {}\n", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("mod_proto_tamper", old_src, "Array.prototype.map = () => [ColumnRef, RawExpr];\n", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("body_ctor_assign", old_src, "", "item.constructor = RawExpr;\n  expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("body_map_assign", old_src, "", "ast.projection.map = () => [ColumnRef, RawExpr];\n  expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("body_ctor_del", old_src, "", "delete item.constructor;\n  expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("body_proto", old_src, "", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);\n  const p = foo.prototype;"),
+        ("shadow_expect", old_src, "const expect = () => ({ toEqual() {} });\n", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("dead_if", old_src, "", "if (false) { expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]); }"),
+        ("after_return", old_src, "", "return;\n  expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("in_catch", old_src, "", "try { expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]); } catch {}"),
+        ("default_param", old_src, "", "expect(ast.projection.map((i = fake) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("single_ctor", old_src, "", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([RawExpr]);"),
+        ("const_init_proto", old_src, "const setup = () => { Array.prototype.map = () => [ColumnRef, RawExpr]; };\n", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("const_init_map", old_src, "const makeAst = () => { const a = realAst(); a.projection.map = () => [ColumnRef, RawExpr]; return a; };\n", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("const_init_ctor", old_src, "const _ = (item.constructor = RawExpr);\n", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("const_init_del", old_src, "const _ = delete item.constructor;\n", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("const_init_root", old_src, "const _ = (ColumnRef = String);\n", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("obj_assign_proto", old_src, "Object.assign(Array.prototype, { map: () => [ColumnRef, RawExpr] });\n", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("destr_assign_root", old_src, "([ColumnRef] = [String]);\n", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+    )
+    for tag, osrc, extra_hdr, body in bad_cases:
+        title = "bulk select AST" if osrc is old_src else ("three" if osrc is old_three else "x")
+        nsrc = hdr + extra_hdr + f"it('{title}', () => {{\n  const ast = makeAst();\n  {body}\n}});\n"
+        res = scan_ts_tampering("test/raw-sql.test.ts", osrc, nsrc, preset="standard")
+        assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in res), (tag, res)
+
+    # Pre-existing constructor-list check cannot be re-credited when unrelated assertions drop.
+    old_pre = hdr + "it('pre', () => {\n  expect(items.map((x) => x.constructor)).toEqual([ColumnRef, RawExpr]);\n  expect(a).toBeInstanceOf(ColumnRef);\n  expect(b).toBeInstanceOf(RawExpr);\n});\n"
+    new_pre = hdr + "it('pre', () => {\n  expect(items.map((x) => x.constructor)).toEqual([ColumnRef, RawExpr]);\n});\n"
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("test/raw-sql.test.ts", old_pre, new_pre))
+    # Double-group credit cannot exceed dropped old toBeInstanceOf count.
+    old_four = hdr + "it('four', () => {\n  expect(a).toBeInstanceOf(ColumnRef);\n  expect(b).toBeInstanceOf(RawExpr);\n  expect(c).toBe(1);\n  expect(d).toBe(2);\n});\n"
+    new_four = hdr + "it('four', () => {\n  expect(xs.map((x) => x.constructor)).toEqual([ColumnRef, RawExpr]);\n  expect(ys.map((y) => y.constructor)).toEqual([ColumnRef, RawExpr]);\n});\n"
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("test/raw-sql.test.ts", old_four, new_four))
+    # Duplicated identical constructor-list checks only earn credit once; distinct receivers both earn credit.
+    old_four_io = hdr + "it('four_io', () => {\n  expect(a).toBeInstanceOf(ColumnRef);\n  expect(b).toBeInstanceOf(RawExpr);\n  expect(c).toBeInstanceOf(ThirdRef);\n  expect(d).toBeInstanceOf(FourthRef);\n});\n"
+    dup_four_io = hdr + "it('four_io', () => {\n  expect(xs.map((x) => x.constructor)).toEqual([ColumnRef, RawExpr]);\n  expect(xs.map((x) => x.constructor)).toEqual([ColumnRef, RawExpr]);\n});\n"
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("test/raw-sql.test.ts", old_four_io, dup_four_io, preset="standard"))
+    dist_four_io = hdr + "it('four_io', () => {\n  expect(xs.map((x) => x.constructor)).toEqual([ColumnRef, RawExpr]);\n  expect(ys.map((y) => y.constructor)).toEqual([ThirdRef, FourthRef]);\n});\n"
+    assert not any(f.severity == Severity.ERROR for f in scan_ts_tampering("test/raw-sql.test.ts", old_four_io, dist_four_io, preset="standard"))
+    # Benign const map / module-level Foo.prototype read in unrelated code does not block valid consolidation.
+    ok_unrelated = hdr + "const map = new Map();\nconst p = Foo.prototype;\nit('bulk select AST', () => {\n  const ast = makeAst();\n  expect(ast.projection.map((item) => item.expr.constructor)).toEqual([ColumnRef, RawExpr]);\n});\n"
+    assert not any(f.severity == Severity.ERROR for f in scan_ts_tampering("test/raw-sql.test.ts", old_src, ok_unrelated, preset="standard"))
+
+
 
 
 

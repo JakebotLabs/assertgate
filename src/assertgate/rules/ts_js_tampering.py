@@ -1498,6 +1498,153 @@ def _tobedefined_keys_eq_credit(
                     for k in hits: del left_old[k]
                     break
     return credit
+_BANNED_CTOR_IDS = frozenset({"Object", "Function", "Array", "String", "Number", "Boolean", "Symbol", "BigInt", "undefined", "null", "true", "false", "NaN", "Infinity", "globalThis", "arguments"})
+_CTOR_PROTO_BAD = frozenset({"__proto__", "prototype"})
+_CTOR_MAP_MUT_TOKS = _OBJ_MUT_TOKS | _CTOR_PROTO_BAD
+def _is_valid_ctor_chain(expr: list[Tok]) -> tuple[str, ...] | None:
+    ch = _pure_id_chain(expr)
+    if ch is None or ch[0] in _BANNED_CTOR_IDS or ch[-1] in _BANNED_CTOR_IDS or any(seg in _CTOR_PROTO_BAD or seg == "constructor" for seg in ch): return None
+    return ch
+def _parse_ctor_list(expr: list[Tok]) -> tuple[tuple[str, ...], ...] | None:
+    u = _unwrap(expr)
+    if len(u) < 4 or u[0].val != "[" or u[-1].val != "]" or match_delims(u).get(0) != len(u) - 1: return None
+    body = u[1:-1]; parts = _split_top(body, frozenset({","})); ctors: list[tuple[str, ...]] = []
+    for idx, (a, b) in enumerate(parts):
+        seg = body[a:b]
+        if not seg and idx == len(parts) - 1: continue
+        if not seg or seg[0].val == "..." or (ch := _is_valid_ctor_chain(seg)) is None: return None
+        ctors.append(ch)
+    return tuple(ctors) if len(ctors) >= 2 else None
+def _parse_ctor_map_target(expr: list[Tok], is_ts: bool) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    u = _unwrap(expr)
+    if len(u) < 9 or u[-1].val != ")": return None
+    mp_open = _match_back(u, ")", "(")
+    if mp_open < 3 or u[mp_open - 1].kind != "id" or u[mp_open - 1].val != "map" or u[mp_open - 2].val != ".": return None
+    rch = _pure_id_chain(u[: mp_open - 2])
+    if rch is None or rch[0] in _BANNED_CTOR_IDS or any(seg in _CTOR_PROTO_BAD or seg == "constructor" for seg in rch): return None
+    inner = _unwrap(u[mp_open + 1 : -1])
+    if not inner or inner[-1].val == "," or len(split_args(u, mp_open, len(u) - 1, match_delims(u), is_ts=is_ts)) != 1: return None
+    if len(inner) >= 4 and inner[0].kind == "id" and inner[1].kind == "op" and inner[1].val == "=>":
+        param, body = inner[0].val, inner[2:]
+    elif inner[0].val == "(" and (pcl := match_delims(inner).get(0)) is not None and pcl + 2 < len(inner) and inner[pcl + 1].kind == "op" and inner[pcl + 1].val == "=>":
+        ps = inner[1:pcl]
+        if not ps or ps[0].kind != "id": return None
+        if len(ps) > 1 and (not is_ts or ps[1].val != ":" or any(tk.val in (",", "=", "...") for tk in ps[1:])): return None
+        param, body = ps[0].val, inner[pcl + 2 :]
+    else: return None
+    if param in (_KW_NON_CHAIN | _BANNED_CTOR_IDS | {"expect"}): return None
+    bch = _pure_id_chain(body)
+    if bch is None or len(bch) < 2 or bch[0] != param or bch[-1] != "constructor" or any(seg in _CTOR_PROTO_BAD or seg == "constructor" for seg in bch[:-1]): return None
+    return rch, bch[1:]
+def _ctor_map_file_unsafe(toks: list[Tok], m: dict[int, int], is_ts: bool, ctor_roots: set[str]) -> bool:
+    n, i = len(toks), 0
+    while i < n:
+        t = toks[i]
+        if t.val in ("{", "[") and i in m and m[i] + 1 < n and (toks[m[i] + 1].val in _INC_ASSIGN_OPS or (i >= 2 and toks[i - 1].val == "(" and toks[i - 2].val in ("for", "await") and toks[m[i] + 1].val in ("of", "in"))) and any(x.kind == "id" and x.val in ctor_roots for x in toks[i + 1 : m[i]]):
+            return True
+        if t.kind == "id" and _is_bare(toks, i):
+            prev, nxt_v = (toks[i - 1].val if i > 0 else ""), (toks[i + 1].val if i + 1 < n else "")
+            if t.val in ("const", "let", "var") and i + 1 < n and toks[i + 1].val != ":":
+                ds, _ = _walk_decls(toks, i, n, m, is_ts)
+                if any(nm in ctor_roots for a, b, _, _ in ds for nm, _ in _pattern_ids(toks, a, a + 1 if a == b else b + 1, m, is_ts)): return True
+                i += 1; continue
+            if t.val in ctor_roots and (prev in ("delete", "++", "--") or nxt_v in _INC_ASSIGN_OPS or (prev == "function" or (i >= 2 and prev == "*" and toks[i - 2].val == "function")) or (prev == "(" and i >= 2 and toks[i - 2].val in ("for", "await") and nxt_v in ("of", "in"))):
+                return True
+        prop = t.val if (t.kind == "id" and t.val in ("map", "constructor", "prototype") and i > 0 and toks[i - 1].val in (".", "?.")) else (_plain_str_lit(t) if (i > 0 and toks[i - 1].val == "[" and _plain_str_lit(t) in ("map", "constructor", "prototype")) else None)
+        if prop is not None:
+            after = i + 2 if (toks[i - 1].val == "[" and i + 1 < n and toks[i + 1].val == "]") else i + 1
+            j = i - 1
+            while j >= 0 and (toks[j].val in (".", "?.", "[", "]", "(", ")") or (toks[j].kind in ("id", "str", "num") and toks[j].val != "delete")): j -= 1
+            if j >= 0 and toks[j].kind == "id" and toks[j].val == "delete" and _is_bare(toks, j): return True
+            if prop == "prototype":
+                k = after
+                while k < n:
+                    if toks[k].val in (".", "?.") and k + 1 < n and toks[k + 1].kind == "id": k += 2
+                    elif toks[k].val == "[" and k in m: k = m[k] + 1
+                    elif toks[k].val == ")": k += 1
+                    else: break
+                if k < n and toks[k].val in _INC_ASSIGN_OPS: return True
+                st, en = i, i + 1
+                while st > 0 and toks[st - 1].val not in (";", "{", "}") and not (toks[st - 1].line < toks[st].line and not _is_rhs_prev_cont(toks, st - 1, is_ts) and not _is_rhs_next_cont(toks, st, n, is_ts)): st -= 1
+                while en < n and toks[en].val not in (";", "{", "}") and not (toks[en].line > toks[en - 1].line and not _is_rhs_prev_cont(toks, en - 1, is_ts) and not _is_rhs_next_cont(toks, en, n, is_ts)): en += 1
+                if any((toks[x].kind == "id" and toks[x].val in _OBJ_MUT_TOKS) or _plain_str_lit(toks[x]) in _OBJ_MUT_TOKS for x in range(st, en)): return True
+            elif after < n and toks[after].val in _INC_ASSIGN_OPS: return True
+        i += 1
+    return False
+def _scan_io_and_ctor_map(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool, bad: frozenset[str], cb_params: tuple[str, ...]) -> tuple[int, set[tuple[str, ...]], Counter[tuple[tuple[str, ...], tuple[str, ...], tuple[tuple[str, ...], ...]]]]:
+    if "expect" in bad or "expect" in cb_params: return 0, set(), Counter()
+    if any((tk.kind == "id" and tk.val in _CTOR_MAP_MUT_TOKS) or _plain_str_lit(tk) in _CTOR_MAP_MUT_TOKS for tk in toks[bs:be]): return 0, set(), Counter()
+    cb_set, dead, mut = set(cb_params), _dead_spans(toks, bs, be, m, is_ts), _collect_mutated_ids(toks, bs, be, m, is_ts)
+    lit_ids: set[str] = set(); local_decls: set[str] = set(); io_cnt = 0; io_ctors: set[tuple[str, ...]] = set(); cme: Counter = Counter(); saw_exit = False; i = bs
+    def _stmt_ok_end(idx: int) -> bool:
+        return idx >= be or toks[idx].val == ";" or (toks[idx].line > toks[idx - 1].line and toks[idx].val != "," and not _is_rhs_next_cont(toks, idx, be, is_ts))
+    while i < be and not saw_exit:
+        if hit := next((de for ds, de in dead if ds <= i < de), None): i = hit; continue
+        t = toks[i]
+        if t.val == ";": i += 1; continue
+        bare = t.kind == "id" and _is_bare(toks, i)
+        if bare and t.val in ("if", "for", "while", "switch", "with", "try", "do", "function", "class"):
+            if t.val in ("function", "class") and i + 1 < be and toks[i + 1].kind == "id": local_decls.add(toks[i + 1].val)
+            end_i = _skip_stmt_body(toks, i, be, m, is_ts)
+            if t.val not in ("function", "class") and _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
+            i = max(i + 1, end_i); continue
+        if bare and t.val in ("return", "throw"):
+            saw_exit = True; i = max(i + 1, _stmt_rhs_end(toks, i + 1, be, m, is_ts)); continue
+        if t.val == "{" and i in m and m[i] < be:
+            if _stmt_has_exit(toks, i + 1, m[i], m, is_ts): saw_exit = True
+            i = m[i] + 1; continue
+        if bare and t.val in ("const", "let", "var"):
+            dpos = i + 1
+            while dpos < be:
+                q = dpos
+                if toks[dpos].val in ("{", "[") and dpos in m and m[dpos] < be:
+                    pe = m[dpos] + 1; local_decls.update(nm for nm, _ in _pattern_ids(toks, dpos, pe, m, is_ts))
+                    q = _skip_type(toks, pe, be, m, is_ts, ("=", ";", ","))
+                    re_ = _stmt_rhs_end(toks, q + 1, be, m, is_ts) if q < be and toks[q].val == "=" else q
+                elif toks[dpos].kind == "id":
+                    nm = toks[dpos].val; local_decls.add(nm); q = _skip_type(toks, dpos + 1, be, m, is_ts, ("=", ";", ","))
+                    re_ = _stmt_rhs_end(toks, q + 1, be, m, is_ts) if q < be and toks[q].val == "=" else q
+                    if q < be and toks[q].val == "=" and _is_literal_actual(toks[q + 1 : re_], lit_ids): lit_ids.add(nm)
+                    else: lit_ids.discard(nm)
+                else: re_ = _stmt_rhs_end(toks, dpos, be, m, is_ts)
+                if _stmt_has_exit(toks, q + 1 if q < be and toks[q].val == "=" else dpos, re_, m, is_ts): saw_exit = True
+                dpos = re_
+                if dpos < be and toks[dpos].val == ",": dpos += 1; continue
+                break
+            i = max(i + 1, dpos + (dpos < be and toks[dpos].val == ";")); continue
+        stmt_start = i == bs or toks[i - 1].val in (";", "}") or (toks[i].line > toks[i - 1].line and not _is_rhs_prev_cont(toks, i - 1, is_ts))
+        if stmt_start and bare and t.val == "expect" and i + 1 < be and toks[i + 1].val == "(" and (cp := m.get(i + 1)) is not None and cp < be:
+            if cp + 4 < be and toks[cp + 1].val == "." and toks[cp + 2].kind == "id" and toks[cp + 3].val == "(" and (mp := m.get(cp + 3)) is not None and mp < be and _stmt_ok_end(mp + 1):
+                mname, actual, arg = toks[cp + 2].val, toks[i + 2 : cp], toks[cp + 4 : mp]
+                if mname == "toBeInstanceOf" and not _is_literal_actual(actual, lit_ids) and (cch := _is_valid_ctor_chain(arg)) is not None and cch[0] not in (mut | local_decls | cb_set):
+                    io_cnt += 1; io_ctors.add(cch)
+                    i = mp + 1 + (mp + 1 < be and toks[mp + 1].val == ";"); continue
+                if mname in ("toEqual", "toStrictEqual") and (target := _parse_ctor_map_target(actual, is_ts)) is not None and (ctors := _parse_ctor_list(arg)) is not None:
+                    if target[0][0] not in (mut | lit_ids | cb_set) and all(c[0] not in (mut | local_decls | cb_set) for c in ctors):
+                        cme[(target[0], target[1], ctors)] += 1
+                    i = mp + 1 + (mp + 1 < be and toks[mp + 1].val == ";"); continue
+        re_ = _stmt_rhs_end(toks, i, be, m, is_ts)
+        if _stmt_has_exit(toks, i, re_, m, is_ts): saw_exit = True
+        i = max(i + 1, re_ + (re_ < be and toks[re_].val == ";"))
+    return io_cnt, io_ctors, cme
+def _tobeinstanceof_ctor_map_credit(
+    otoks: list[Tok], obs: int, obe: int, om: dict[int, int], ntoks: list[Tok], nbs: int, nbe: int, nm: dict[int, int],
+    is_ts: bool, old_bad: frozenset[str], new_bad: frozenset[str], *, old_cb_params: tuple[str, ...] = (), cb_params: tuple[str, ...] = (),
+) -> int:
+    if _assert_globals_mutated(otoks, om, is_ts) or _assert_globals_mutated(ntoks, nm, is_ts): return 0
+    old_io, old_ctors, old_cme = _scan_io_and_ctor_map(otoks, obs, obe, om, is_ts, old_bad, old_cb_params)
+    if old_io < 2: return 0
+    new_io, _, new_cme = _scan_io_and_ctor_map(ntoks, nbs, nbe, nm, is_ts, new_bad, cb_params)
+    rem_io, rem_cme = old_io - new_io, new_cme - old_cme
+    if rem_io < 2 or not rem_cme: return 0
+    ctor_roots = {c[0] for (_, _, ctors) in rem_cme for c in ctors}
+    if _ctor_map_file_unsafe(ntoks, nm, is_ts, ctor_roots): return 0
+    credit = 0
+    for key in rem_cme:
+        if key in old_cme: continue
+        ctors = key[2]
+        if any(c in old_ctors for c in ctors) and rem_io >= len(ctors): credit += len(ctors) - 1; rem_io -= len(ctors)
+    return credit
 _REGEX_PROBES = ("", " ", "a", "b", "0", "x", "1", "Z", "\n")
 _JS_RX_FLAGS = frozenset("gimsuyd")
 _THROW_MATCHERS = frozenset({"toThrow", "toThrowError"})
@@ -1880,22 +2027,26 @@ def _scan_ts_tampering_moves(
                 if tbd_credit > 0 and na + tc_credit + tbd_credit >= oa:
                     out.append(Finding(RuleId.ASSERTION_DELETED, cond_sk_sev, path, nhln, f"toBeDefined checks consolidated into key-list equality (verify values defined): {oa} -> {na}", nq))
                 else:
-                    gained_vt = gained_match = 0
-                    if nra > ora:
-                        old_vt, old_vm = _verified_throws_credits(otoks, obs, obe, om, is_ts, sf_cache[0][0][1], old_th[oq][2][1])
-                        new_vt, new_vm = _verified_throws_credits(ntoks, nbs, nbe, nm, is_ts, sf_cache[0][1][1], new_th[nq][2][1])
-                        gained_vt = max(0, min(nra - ora, new_vt - old_vt))
-                        gained_match = min(gained_vt, max(0, new_vm - old_vm))
-                    if gained_vt and na + gained_vt + gained_match >= oa:
-                        out.append(Finding(RuleId.ASSERTION_DELETED, Severity.WARNING, path, nhln, f"assertions replaced with throws check: {oa} -> {na} (throws: {ora} -> {nra})", nq))
+                    io_credit = _tobeinstanceof_ctor_map_credit(otoks, obs, obe, om, ntoks, nbs, nbe, nm, is_ts, sf_cache[0][0][1], sf_cache[0][1][1], old_cb_params=old_th[oq][2][1], cb_params=new_th[nq][2][1])
+                    if io_credit > 0 and na + tc_credit + io_credit >= oa:
+                        out.append(Finding(RuleId.ASSERTION_DELETED, cond_sk_sev, path, nhln, f"toBeInstanceOf checks consolidated into constructor-list equality: {oa} -> {na}", nq))
                     else:
-                        old_mo = _verified_match_object_credits(otoks, obs, obe, om, is_ts, sf_cache[0][0][1], old_th[oq][2][1])
-                        new_mo = _verified_match_object_credits(ntoks, nbs, nbe, nm, is_ts, sf_cache[0][1][1], new_th[nq][2][1])
-                        gained_mo = max(0, new_mo - old_mo)
-                        if gained_mo > 0 and na + tc_credit + gained_vt + gained_match + gained_mo >= oa:
-                            out.append(Finding(RuleId.ASSERTION_DELETED, cond_sk_sev, path, nhln, f"assertions consolidated into toMatchObject: {oa} -> {na} (+{gained_mo} matched keys)", nq))
+                        gained_vt = gained_match = 0
+                        if nra > ora:
+                            old_vt, old_vm = _verified_throws_credits(otoks, obs, obe, om, is_ts, sf_cache[0][0][1], old_th[oq][2][1])
+                            new_vt, new_vm = _verified_throws_credits(ntoks, nbs, nbe, nm, is_ts, sf_cache[0][1][1], new_th[nq][2][1])
+                            gained_vt = max(0, min(nra - ora, new_vt - old_vt))
+                            gained_match = min(gained_vt, max(0, new_vm - old_vm))
+                        if gained_vt and na + gained_vt + gained_match >= oa:
+                            out.append(Finding(RuleId.ASSERTION_DELETED, Severity.WARNING, path, nhln, f"assertions replaced with throws check: {oa} -> {na} (throws: {ora} -> {nra})", nq))
                         else:
-                            out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"assertions reduced: {oa} -> {na}", nq))
+                            old_mo = _verified_match_object_credits(otoks, obs, obe, om, is_ts, sf_cache[0][0][1], old_th[oq][2][1])
+                            new_mo = _verified_match_object_credits(ntoks, nbs, nbe, nm, is_ts, sf_cache[0][1][1], new_th[nq][2][1])
+                            gained_mo = max(0, new_mo - old_mo)
+                            if gained_mo > 0 and na + tc_credit + gained_vt + gained_match + gained_mo >= oa:
+                                out.append(Finding(RuleId.ASSERTION_DELETED, cond_sk_sev, path, nhln, f"assertions consolidated into toMatchObject: {oa} -> {na} (+{gained_mo} matched keys)", nq))
+                            else:
+                                out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"assertions reduced: {oa} -> {na}", nq))
         if nra < ora: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, nhln, f"throws/rejects checks dropped: {ora} -> {nra}", nq))
         if nsk > osk or nusk > ousk:
             if nusk > ousk:
