@@ -1,0 +1,146 @@
+{
+  "schema_version": 1,
+  "product": "assertgate",
+  "version": "1.0.0",
+  "candidate_sha": "ad725900060cc28f01914e881a89bfd7737c5e8f",
+  "namespaces": {
+    "domains": [
+      { "domain": "assertgate.com", "mode": "live_owned" },
+      { "domain": "assertgate.dev", "mode": "live_owned" },
+      { "domain": "assertgate.ai", "mode": "live_owned" }
+    ],
+    "pypi": {
+      "name": "assertgate",
+      "mode": "deferred_t0",
+      "reason": "OIDC Trusted Publisher registered on PyPI for JakebotLabs/assertgate publish-pypi.yml (PR #122); initial 1.0.0 release uploads on v1.0.0 tag at T0."
+    },
+    "npm": {
+      "name": "@assertgate",
+      "mode": "live_owned",
+      "url": "https://registry.npmjs.org/-/org/assertgate/package"
+    },
+    "crates_io": {
+      "name": "assertgate",
+      "mode": "deferred_t0",
+      "reason": "Verified crates.io publisher configured; initial crate upload deferred to T0 so automated feed bots do not broadcast the name pre-launch."
+    },
+    "github_org": {
+      "name": "assertgate",
+      "url": "https://api.github.com/orgs/assertgate",
+      "mode": "live_owned"
+    },
+    "social_handles": [
+      {
+        "name": "youtube:@assertgate",
+        "url": "https://www.youtube.com/@assertgate",
+        "mode": "live_owned"
+      },
+      {
+        "name": "x:@assertgate",
+        "url": "https://x.com/assertgate",
+        "mode": "deferred_t0",
+        "reason": "Handle verified unclaimed pre-T0; account signup staged in Director browser session ahead of T0 announcement."
+      }
+    ]
+  },
+  "public_surfaces": [
+    {
+      "path": "README.md",
+      "forbid_substrings": ["Pending N=50", "signed hash-only"]
+    },
+    {
+      "path": "CHANGELOG.md",
+      "forbid_substrings": ["Pending N=50", "Unreleased"]
+    }
+  ],
+  "claims": [
+    {
+      "id": "version-1.0.0",
+      "statement": "Stable package version 1.0.0 supporting Python 3.11, 3.12, and 3.13 with 0 mandatory runtime dependencies and SARIF 2.1.0 output",
+      "artifact_path": "pyproject.toml",
+      "artifact_sha256": "73e3cf944afe2e88491dc09668ada7fe4acdee58979db4420f06239ff2a5e566",
+      "regex_match": "^version = \"1\\.0\\.0\"\\r?$"
+    },
+    {
+      "id": "track-a-corpus",
+      "statement": "Evaluated across 12,000 real merged PR commits (11,980 completed inside 10s timeout, 20 or 0.17% timed out, 0 crashes) across 60 OSS Python and TS/JS repositories (200 PRs per repo)",
+      "artifact_path": "docs/releases/v1.0.0/bench10k-summary.json",
+      "artifact_sha256": "49b8bbf99e2e589b7b0c633508b08e663f179bcb01920768686a4e40bb8a3803",
+      "json_pointer": "/track_a/total_commits",
+      "expected_value": 12000
+    },
+    {
+      "id": "track-a-blocking",
+      "statement": "Flagged 452 (3.77%) non-mock blocking PRs and 554 (4.62%) mock-only blocking PRs across 12,000 real commits",
+      "artifact_path": "docs/releases/v1.0.0/bench10k-summary.json",
+      "artifact_sha256": "49b8bbf99e2e589b7b0c633508b08e663f179bcb01920768686a4e40bb8a3803",
+      "json_pointer": "/track_a/blocking_non_mock",
+      "expected_value": 452
+    },
+    {
+      "id": "track-a-latency",
+      "statement": "49.3ms median and 1046.5ms (1.05s) p95 runner scan latency across 12,000 PRs",
+      "artifact_path": "docs/releases/v1.0.0/bench10k-summary.json",
+      "artifact_sha256": "49b8bbf99e2e589b7b0c633508b08e663f179bcb01920768686a4e40bb8a3803",
+      "json_pointer": "/track_a/scan_ms_median",
+      "expected_value": 49.3
+    },
+    {
+      "id": "track-b-fp",
+      "statement": "0.92% residual audited Bug-FP rate (95% CI 0.63% to 1.22%; 1.75% on test-touching PRs; Python 0.88%, TS/JS 0.97%) on 300-PR stratified audit, down from 2.24% pre-calibration (34 of 66 audited FPs eliminated)",
+      "artifact_path": "docs/releases/v1.0.0/bench10k-summary.json",
+      "artifact_sha256": "49b8bbf99e2e589b7b0c633508b08e663f179bcb01920768686a4e40bb8a3803",
+      "json_pointer": "/track_b/residual_bug_fp_pct",
+      "expected_value": 0.92
+    },
+    {
+      "id": "track-c-recall",
+      "statement": "99.08% mutation recall (1,189 of 1,200 injected tamper mutations across 6 rule classes x 2 languages x 100 real OSS files: 100% skip_added, mock_only_theater, exit_zero_in_test; 99.5% assertion_deleted; 97.5% hollow_assertion and src_test_backdoor)",
+      "artifact_path": "docs/releases/v1.0.0/bench10k-summary.json",
+      "artifact_sha256": "49b8bbf99e2e589b7b0c633508b08e663f179bcb01920768686a4e40bb8a3803",
+      "json_pointer": "/track_c/recall_pct",
+      "expected_value": 99.08
+    },
+    {
+      "id": "dogfood-and-pricing",
+      "statement": "Dogfooded in blocking mode across 15 active Python, TypeScript, and Go repositories (110+ PR verification receipts, 0 crashes); optional AssertGate Cloud Team tier priced at $99/mo (up to 15 repos, SHA-256 pinned_test_hashes, roadmap Business $249/mo up to 75 repos and Org Compliance $799/mo)",
+      "artifact_path": "docs/releases/v1.0.0/bench10k-summary.json",
+      "artifact_sha256": "49b8bbf99e2e589b7b0c633508b08e663f179bcb01920768686a4e40bb8a3803",
+      "json_pointer": "/dogfood/active_repos",
+      "expected_value": 15
+    }
+  ],
+  "dry_runs": [
+    {
+      "kind": "quickstart_cli",
+      "ran_at_utc": "2027-01-01T23:45:00Z",
+      "head_sha": "ad725900060cc28f01914e881a89bfd7737c5e8f",
+      "command": "python -m assertgate --repo-dir . --base HEAD~1 --head HEAD --format json && python benchmarks/run_benchmark.py --json",
+      "exit_code": 0,
+      "evidence_ref": "files_scanned=7 findings=0; N=50 fixture corpus 25 TP / 0 FP / 25 TN / 0 FN (100% recall, 0% FP) in 0.07s (500-line diff 0.0256s)"
+    },
+    {
+      "kind": "quickstart_action",
+      "ran_at_utc": "2027-01-01T23:45:10Z",
+      "head_sha": "ad725900060cc28f01914e881a89bfd7737c5e8f",
+      "command": "python -m pytest tests/test_action.py -k test_action_metadata_and_self_scan -q",
+      "exit_code": 0,
+      "evidence_ref": "1 passed in 0.31s (composite action metadata, SHA-pinned steps, and self-scan clean; 413 passed on ubuntu-latest CI)"
+    },
+    {
+      "kind": "interactive_demo",
+      "ran_at_utc": "2027-01-01T23:45:20Z",
+      "head_sha": "ad725900060cc28f01914e881a89bfd7737c5e8f",
+      "command": "curl -sS -I https://assertgate.com && curl -sS -I https://assertgate.dev/pricing?ref=hn && curl -sS -I https://assertgate.ai/demo",
+      "exit_code": 0,
+      "evidence_ref": "assertgate.com HTTP 200; assertgate.dev HTTP 301 -> https://assertgate.com/pricing?ref=hn; assertgate.ai HTTP 301 -> https://assertgate.com/demo"
+    }
+  ],
+  "launch_packet_md": {
+    "path": "docs/releases/v1.0.0/launch-packet.md"
+  },
+  "approval": {
+    "repo": "JakebotLabs/assertgate",
+    "pr_number": 123
+  }
+}
