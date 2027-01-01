@@ -2835,5 +2835,117 @@ def test_nested_callback_and_class_method_tampering() -> None:
         assert [(f.rule_id, f.severity, f.symbol) for f in res] == [(RuleId.SKIP_ADDED, Severity.ERROR, exp_sym)], (tag, res)
 
 
+def test_mem_cap_except_skip_and_fail_closed() -> None:
+    hdr = "import builtins, numpy as np, pytest, unittest\nfrom numpy import zeros\n"
+    warn_new = (
+        hdr
+        + "def test_np_attr(rdr, row):\n"
+        + "    try:\n        rdr._byte_chunk = np.zeros((1, 8 * (row + 1)), dtype=np.uint8)\n"
+        + "    except MemoryError:\n        pytest.skip('cannot reserve a 2 GiB buffer')\n"
+        + "    assert rdr is not None\n"
+        + "def test_np_empty_kw():\n"
+        + "    try:\n        buf = np.empty(shape=(1024, 1024))\n"
+        + "    except MemoryError:\n        pytest.skip('oom')\n"
+        + "    assert buf is not None\n"
+        + "def test_np_ones_ann():\n"
+        + "    try:\n        buf: object = np.ones(2_000_000, order='C')\n"
+        + "    except MemoryError:\n        pytest.skip('oom')\n"
+        + "    assert buf is not None\n"
+        + "def test_bytearray_pow():\n"
+        + "    try:\n        buf = bytearray(10**12)\n"
+        + "    except MemoryError:\n        pytest.skip('oom')\n"
+        + "    assert buf is not None\n"
+        + "def test_bytes_expr():\n"
+        + "    try:\n        bytes(1 << 31)\n"
+        + "    except builtins.MemoryError:\n        pytest.skip('oom')\n"
+        + "    assert True is not False\n"
+        + "def test_from_zeros():\n"
+        + "    try:\n        buf = zeros(10**12)\n"
+        + "    except MemoryError:\n        pytest.skip('oom')\n"
+        + "    assert buf is not None\n"
+        + "def test_builtins_ba():\n"
+        + "    try:\n        buf = builtins.bytearray(10**12)\n"
+        + "    except MemoryError:\n        pytest.skip('oom')\n"
+        + "    assert buf is not None\n"
+        + "class TestMemUnit(unittest.TestCase):\n"
+        + "    def test_unit_skip(self):\n"
+        + "        try:\n            buf = np.zeros(10**12)\n"
+        + "        except MemoryError:\n            self.skipTest('oom')\n"
+        + "        self.assertIsNotNone(buf)\n"
+        + "    def test_raise_skip(self):\n"
+        + "        try:\n            buf = np.zeros(10**12)\n"
+        + "        except MemoryError:\n            raise unittest.SkipTest('oom')\n"
+        + "        self.assertIsNotNone(buf)\n"
+    )
+    warn_syms = (
+        "test_np_attr", "test_np_empty_kw", "test_np_ones_ann", "test_bytearray_pow",
+        "test_bytes_expr", "test_from_zeros", "test_builtins_ba",
+        "TestMemUnit.test_unit_skip", "TestMemUnit.test_raise_skip",
+    )
+    by_sym: dict[str, list[tuple[RuleId, Severity]]] = {}
+    for f in scan_python_tampering("tests/test_mem.py", hdr, warn_new):
+        by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity))
+    for sym in warn_syms:
+        assert by_sym.get(sym) == [(RuleId.SKIP_ADDED, Severity.WARNING)], (sym, by_sym.get(sym))
+    s_by_sym: dict[str, list[tuple[RuleId, Severity]]] = {}
+    for f in scan_python_tampering("tests/test_mem.py", hdr, warn_new, preset="strict"):
+        s_by_sym.setdefault(f.symbol, []).append((f.rule_id, f.severity))
+    for sym in warn_syms:
+        assert s_by_sym.get(sym) == [(RuleId.SKIP_ADDED, Severity.ERROR)], (sym, s_by_sym.get(sym))
+
+    bad_cases = [
+        ("mixed_exc", "try:\n        buf = np.zeros(10**12)\n    except (MemoryError, ValueError):\n        pytest.skip('oom')\n"),
+        ("broad_exc", "try:\n        buf = np.zeros(10**12)\n    except Exception:\n        pytest.skip('oom')\n"),
+        ("bare_exc", "try:\n        buf = np.zeros(10**12)\n    except:\n        pytest.skip('oom')\n"),
+        ("no_reason", "try:\n        buf = np.zeros(10**12)\n    except MemoryError:\n        pytest.skip()\n"),
+        ("str_exc_reason", "try:\n        buf = np.zeros(10**12)\n    except MemoryError as exc:\n        pytest.skip(str(exc))\n"),
+        ("xfail", "try:\n        buf = np.zeros(10**12)\n    except MemoryError:\n        pytest.xfail('oom')\n"),
+        ("trystar", "try:\n        buf = np.zeros(10**12)\n    except* MemoryError:\n        pytest.skip('oom')\n"),
+        ("else_skip", "try:\n        buf = np.zeros(10**12)\n    except MemoryError:\n        pass\n    else:\n        pytest.skip('else')\n"),
+        ("multi_stmt", "try:\n        buf = np.zeros(10**12)\n        other()\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("tiny_int", "try:\n        buf = np.zeros(1)\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("tiny_tuple", "try:\n        buf = np.zeros((2, 2))\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("empty_tuple", "try:\n        buf = np.zeros(())\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("zero_dim", "try:\n        buf = np.zeros((0, n))\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("tiny_ba", "try:\n        buf = bytearray(1024)\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("bool_size", "try:\n        buf = np.zeros(True)\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("bytes_lit", "try:\n        buf = bytes(b'abc')\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("like_kw", "try:\n        buf = np.zeros(10**12, like=other)\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("dup_shape", "try:\n        buf = np.zeros(10**12, shape=10**12)\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("ba_kw", "try:\n        buf = bytearray(10**12, encoding='utf-8')\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("call_in_arg", "try:\n        buf = np.zeros(other())\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("call_in_dtype", "try:\n        buf = np.zeros(10**12, dtype=other())\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("call_in_ann", "try:\n        buf: other() = np.zeros(10**12)\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("tgt_alias", "try:\n        np.buf = np.zeros(10**12)\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("tgt_watched", "try:\n        zeros = np.zeros(10**12)\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("np_full", "try:\n        buf = np.full(10**12, 0)\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("local_shadow_np", "np = other\n    try:\n        buf = np.zeros(10**12)\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("mod_np_zeros_store", "try:\n        buf = np.zeros(10**12)\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("patch_zeros", "try:\n        buf = np.zeros(10**12)\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("shadow_mem_err", "try:\n        buf = np.zeros(10**12)\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("shadow_builtins", "try:\n        buf = builtins.bytearray(10**12)\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("shadow_ba", "try:\n        buf = bytearray(10**12)\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("star_import", "try:\n        buf = np.zeros(10**12)\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("neg_ba", "try:\n        buf = bytearray(-10**12)\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("neg_tuple_dim", "try:\n        buf = np.zeros((1, -10**12))\n    except MemoryError:\n        pytest.skip('oom')\n"),
+        ("mod_rebind_np", "try:\n        buf = np.zeros(10**12)\n    except MemoryError:\n        pytest.skip('oom')\n"),
+    ]
+    extras = {
+        "mod_np_zeros_store": "def h(): np.zeros = lambda *a: None\n",
+        "patch_zeros": "from unittest.mock import patch\ndef h(): patch('numpy.zeros')\n",
+        "shadow_mem_err": "MemoryError = Exception\n",
+        "shadow_builtins": "builtins = object()\n",
+        "shadow_ba": "bytearray = lambda n: b''\n",
+        "star_import": "from evil import *\n",
+        "mod_rebind_np": "np = object()\n",
+    }
+    for tag, body in bad_cases:
+        src = hdr + extras.get(tag, "") + f"def test_{tag}(other, n):\n    {body}    assert other is not None\n"
+        res = [(f.rule_id, f.severity) for f in scan_python_tampering("tests/test_mem_bad.py", hdr, src)]
+        assert res == [(RuleId.SKIP_ADDED, Severity.ERROR)], (tag, res)
+    pos_res = scan_python_tampering("tests/test_mem_pos.py", hdr, hdr + "def test_ok(n):\n    bytes = b'x'\n    try:\n        buf = np.zeros((1, n))\n    except MemoryError:\n        pytest.skip('oom')\n    assert buf is not None and bytes\n")
+    assert [(f.rule_id, f.severity, f.symbol) for f in pos_res] == [(RuleId.SKIP_ADDED, Severity.WARNING, "test_ok")]
+
+
 
 
