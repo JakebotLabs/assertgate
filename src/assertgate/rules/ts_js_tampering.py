@@ -3,8 +3,9 @@ from __future__ import annotations
 from collections import Counter
 import math, re
 from assertgate.models import Finding, RuleId, Severity
+from assertgate.rules.python_ast import _apply_allow_deleted
 from assertgate.rules.ts_js_ast import _ASSERT_EQ, _ASSERT_IDS, _CALL_MODS, _DECL_PREV, _EQ_MATCHERS, _H_TYPE, _MOCK_MATCHERS, _NODE_ASSERT_MODS, _SAFE_FRESH_CTORS, _SINON_CALLS, _SUITE_MODS, _SUITE_ROOTS, _TEST_MODS, _TEST_ROOTS, _arg_bounds, _assert_globals_mutated, _collect_outer_helpers, _eval_helper_asserts, _extract_cb, _file_mutated_names, _is_allowed, _is_bare, _is_chained_expect, _is_hollow_eq, _is_hollow_expect, _is_mock_expr, _is_truthy, _lit_val, _non_suite_end, _param_bind_idxs, _parse_num, _skip_stmt_body, _skip_tpl, _skip_ts_ret_back, _step, _supertest_roots, _to_pass_cb, _unwrap, _walk_decls
-from assertgate.rules.ts_js_lexer import Comment, Tok, is_ts_path, match_delims, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str
+from assertgate.rules.ts_js_lexer import Comment, Tok, is_ts_path, match_delims, scan_ts_allow_deleted, scan_ts_allows, skip_generic, split_args, tokenize_ts, unquote_str
 _SKIP_TEST_A, _SKIP_SUITE_A, _SKIP_MODS, _OPT_KEYS = frozenset({"xit", "xtest", "fit", "ftest"}), frozenset({"xdescribe", "xsuite", "fdescribe", "fsuite"}), frozenset({"skip", "only", "fixme", "todo"}), frozenset({"skip", "only", "todo"})
 _STRONG_M = frozenset({"toBe", "toEqual", "toStrictEqual", "toMatchObject", "toHaveLength", "toHaveProperty", "toHaveText", "toHaveValue", "toBeNull", "toBeUndefined", "toBeNaN", "toBeEmpty", "toMatchSnapshot", "toMatchInlineSnapshot"})
 _NULL_M, _THROWS_M = {"toBeNull": "L:null:None", "toBeUndefined": "L:undef:None"}, frozenset({"toThrow", "toThrowError", "toThrowErrorMatchingSnapshot", "toThrowErrorMatchingInlineSnapshot"})
@@ -2151,7 +2152,7 @@ def _scan_ts_tampering_moves(
     if _new_parsed is None: ntoks, ncms = tokenize_ts(new_src); nm = match_delims(ntoks)
     else: ntoks, ncms, nm = _new_parsed
     is_ts = is_ts_path(path)
-    old_un, old_r, old_or = scan_ts_allows(path, ocms); new_un, new_r, new_or = scan_ts_allows(path, ncms)
+    old_un, old_r, old_or = scan_ts_allows(path, ocms); new_un, new_r, new_or = scan_ts_allows(path, ncms); new_ad = scan_ts_allow_deleted(ncms)
     (old_t, old_cs, old_meta, old_th, old_encl), (new_t, _, new_meta, new_th, new_encl) = _collect_tests(otoks, om, is_ts, old_r, old_or), _collect_tests(ntoks, nm, is_ts, new_r, new_or)
     fc_pair: list[tuple[dict[str, object], dict[str, object]] | None] = [None]
     def _get_fc(csig: _CondSig, eff_skip: int, eff_u_sk: int, hdr_ok: bool, encl_sh: frozenset[str]) -> _CondSig | None:
@@ -2173,7 +2174,7 @@ def _scan_ts_tampering_moves(
                 for _ in range(n): st.update(hm[2]); wk.update(hm[4]); eq.update(hm[7]); no.update(hm[10]); [om_.setdefault(k, []).extend(v) for k, v in hm[9].items()]; [mc_.setdefault(k, []).extend(v) for k, v in hm[11].items()]; [nm_.setdefault(k, []).extend(v) for k, v in hm[12].items()]
         return (base_m[0] + er + em, base_m[1] + eth, st, sl, wk, base_m[5], tt, eq, ra, om_, no, mc_, nm_, base_m[13])
     unmatched: dict[tuple[tuple[str, str], ...], list[str]] = {}; [unmatched.setdefault(v[3], []).append(nq) for nq, v in new_t.items() if nq not in old_t]
-    out, del_moves, add_moves, matched, renames, used_for = [], [], [], {q for q in old_t if q in new_t}, {}, set()
+    out, del_moves, del_items, add_moves, matched, renames, used_for = [], [], [], [], {q for q in old_t if q in new_t}, {}, set()
     sf_cache: list[tuple[tuple[frozenset[str], frozenset[str], frozenset[str]], tuple[frozenset[str], frozenset[str], frozenset[str]]] | None] = [None]
     def _match_for_of(oq: str, opref: tuple[str, ...]) -> tuple[str, dict[str, list[Tok]]] | None:
         if (om_ := old_meta.get(oq)) is None or (otitle := om_[0][2]) is None: return None
@@ -2195,7 +2196,7 @@ def _scan_ts_tampering_moves(
                     f = Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, ohln, f"deleted test '{oq}' (asserts={oa} throws={ora})", oq)
                     dm = (oa, ora, os_, osk, ot, ousk, 0, ocsig)
                     osfc = _get_fc(ocsig, osk, ousk, ohdr_ok, old_encl[oq]) if preset == "standard" else None
-                    out.append(f); del_moves.append((path, f, osig, (*dm, (oa + ora, ora, os_.total()), (), None, osfc) if osfc is not None else dm))
+                    del_items.append((oq, f, (path, f, osig, (*dm, (oa + ora, ora, os_.total()), (), None, osfc) if osfc is not None else dm)))
                 continue
         matched.add(nq); (nbs, nbe), nsk_t, nok, _, nhln, _, _, _, _, _, nusk_t, _, _ = new_t[nq]; (renames.__setitem__(oq, nq) if nq != oq else None)
         if nok: continue
@@ -2287,6 +2288,9 @@ def _scan_ts_tampering_moves(
     for f in new_un:
         txt = new_lines[f.line - 1].strip() if 0 < f.line <= len(new_lines) else ""
         old_bad.__setitem__(txt, old_bad[txt] - 1) if old_bad[txt] > 0 else out.append(f)
+    sup_del = _apply_allow_deleted([(oq, fn) for oq, fn, _ in del_items], new_ad, path=path, is_ts=True)
+    for _, fn, mv in del_items:
+        if id(fn) not in sup_del: out.append(fn); del_moves.append(mv)
     return out, del_moves, add_moves
 def scan_ts_tampering(path: str, old_src: str, new_src: str, *, preset: str = "standard") -> list[Finding]:
     """Flag deleted tests/assertions, skips, weakened checks, exit(0), and new bad allows."""

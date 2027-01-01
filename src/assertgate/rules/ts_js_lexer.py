@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from typing import NamedTuple
 from assertgate.models import Finding, RuleId, Severity
-from assertgate.rules.python_ast import _ALLOW_RE, _valid_reason
+from assertgate.rules.python_ast import _ALLOW_DEL_HINT_RE, _ALLOW_RE, _parse_allow_deleted, _valid_reason
 _MULTI_OPS = (
     ">>>=", ">>>", "<<=", ">>=", "**=", "??=", "&&=", "||=", "===", "!==", "=>", "==", "!=", "<=", ">=", "&&", "||",
     "??", "?.", "...", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "**",
@@ -262,12 +262,20 @@ def norm_mod_stem(spec: str) -> str:
     last = _SRC_EXT_RE.sub("", _TEST_EXT_RE.sub("", parts[-1]))
     if last.lower() == "index" and len(parts) >= 2: prev = [p for p in parts[:-1] if p not in _SKIP_DIR_SEGS]; last = prev[-1] if prev else ""
     return _NOISE_STEM_RE.sub("", last).lower()
+def scan_ts_allow_deleted(comments: list[Comment]) -> list[tuple[str | None, str | None]]:
+    out: list[tuple[str | None, str | None]] = []
+    for cm in comments:
+        for raw_ln in (cm.text.splitlines() or [cm.text]):
+            cleaned = raw_ln.lstrip(" \t*")
+            if _ALLOW_DEL_HINT_RE.search(cleaned) and (mk := _parse_allow_deleted(cleaned)[0]) is not None: out.append(mk)
+    return out
 def scan_ts_allows(path: str, comments: list[Comment]) -> tuple[list[Finding], set[int], set[int]]:
     out, reasoned, only_reasoned = [], set(), set()
     for cm in comments:
         for offset, raw_ln in enumerate(cm.text.splitlines() or [cm.text]):
-            if not (am := _ALLOW_RE.search(raw_ln.lstrip(" \t*"))): continue
-            hit_ln = cm.line + offset
+            cleaned = raw_ln.lstrip(" \t*"); hit_ln = cm.line + offset
+            if _ALLOW_DEL_HINT_RE.search(cleaned) and (err := _parse_allow_deleted(cleaned)[1]) is not None: out.append(Finding(RuleId.UNREASONED_ALLOW, Severity.ERROR, path, hit_ln, err))
+            if not (am := _ALLOW_RE.search(cleaned)): continue
             if _valid_reason(am.group(1)): reasoned.add(hit_ln); (only_reasoned.update((cm.end_line, hit_ln)) if cm.line_only else None)
             else: out.append(Finding(RuleId.UNREASONED_ALLOW, Severity.ERROR, path, hit_ln, "allow marker missing reason"))
     return out, reasoned, only_reasoned

@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast, copy, operator, re
 from collections import Counter
 from assertgate.models import Finding, RuleId, Severity
-from assertgate.rules.python_ast import _PURE_TAUTOLOGY, _RAISES_SUFFIXES, _chain, _fn_allows, _is_std_assert_res, _is_std_chain_blocked, _mod_std_aliases, _parse, _resolve_py_alias, _scan_allows, _std_assert_operands, _std_shadowed
+from assertgate.rules.python_ast import _PURE_TAUTOLOGY, _RAISES_SUFFIXES, _apply_allow_deleted, _chain, _fn_allows, _is_std_assert_res, _is_std_chain_blocked, _mod_std_aliases, _parse, _resolve_py_alias, _scan_allow_deleted_py, _scan_allows, _std_assert_operands, _std_shadowed
 
 _SKIP_DECORATORS = frozenset({"pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail", "unittest.skip", "unittest.skipIf", "unittest.skipUnless", "unittest.expectedFailure"})
 _COND_SKIP_DECORATORS = frozenset({"pytest.mark.skipif", "pytest.mark.xfail", "unittest.skipIf", "unittest.skipUnless"})
@@ -2692,6 +2692,7 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
     old_tree, new_tree = _parse(old_src, path), _parse(new_src, path); old_a: dict[str, str] = {}; new_a: dict[str, str] = {}
     for s in old_tree.body: _apply_alias(old_a, s)
     for s in new_tree.body: _apply_alias(new_a, s)
+    old_ad_bad, _ = _scan_allow_deleted_py(old_tree, old_src, path); new_ad_bad, new_ad = _scan_allow_deleted_py(new_tree, new_src, path)
     old_r, reasoned = _scan_allows(old_tree, old_src, path)[1], _scan_allows(new_tree, new_src, path)[1]; (old_t, old_tc), (new_t, new_tc) = _iter_tests_tc(old_tree), _iter_tests_tc(new_tree)
     old_mr0, new_mr0 = _mod_rebound(old_tree, False), _mod_rebound(new_tree, False)
     old_mr1, new_mr1 = _mod_rebound(old_tree, True), _mod_rebound(new_tree, True)
@@ -2744,7 +2745,7 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
     old_std_a, new_std_a = _mod_std_aliases(old_tree), _mod_std_aliases(new_tree)
     unmatched_new: dict[tuple[str, str, str, str], list[str]] = {}
     [unmatched_new.setdefault(_fn_sig(nfn), []).append(nq) for nq, (nfn, _) in new_t.items() if nq not in old_t]
-    out: list[Finding] = []; del_moves: list[tuple] = []; add_moves: list[tuple] = []; matched_new = {q for q in old_t if q in new_t}; used_split_new: set[str] = set(); split_pairs: dict[int, tuple[int, str]] = {}; renames: dict[str, str] = {}
+    out: list[Finding] = []; del_moves: list[tuple] = []; del_items: list[tuple[str, Finding, tuple]] = []; add_moves: list[tuple] = []; matched_new = {q for q in old_t if q in new_t}; used_split_new: set[str] = set(); split_pairs: dict[int, tuple[int, str]] = {}; renames: dict[str, str] = {}
     fc_box: list[tuple[frozenset[str], frozenset[str]] | None] = [None]
     def _fc_sig(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str], r_set: set[int]) -> tuple[str, ...] | None:
         if mod_skip or old_cmut[0] or new_cmut[0]: return None
@@ -2762,7 +2763,7 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
                 f = Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, ofn.lineno, f"deleted test '{oq}' (asserts={oa} raises={ora})", oq)
                 dm = (oa, ora, os_, osk, ot, ousk, o_pm, _skip_dec_sig(ofn, ocls, old_a), (o_tot[0] + hc, o_tot[1], o_tot[2] + hs), o_csigs)
                 fc_s = _fc_sig(ofn, ocls, old_a, old_r) if (osk > 0 and ousk == 0 and unmatched_new) else None
-                out.append(f); del_moves.append((path, f, osig, (*dm, same_pm_sig, fc_s) if (same_pm_sig is not None or fc_s is not None) else dm))
+                del_items.append((oq, f, (path, f, osig, (*dm, same_pm_sig, fc_s) if (same_pm_sig is not None or fc_s is not None) else dm)))
             continue
         matched_new.add(nq); nfn, ncls = new_t[nq]
         if nq != oq: renames[f"<module>.{oq}"] = f"<module>.{nq}"
@@ -2831,6 +2832,9 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
             elif na >= oa: out.append(Finding(RuleId.ASSERTION_DELETED, Severity.WARNING, path, nfn.lineno, "strong assertion removed or replaced", nq))
         if added_taut and not weak_hit: out.append(Finding(RuleId.ASSERTION_WEAKENED, Severity.ERROR, path, nfn.lineno, "tautological assertion added", nq))
         out.extend(_scan_nested_tampering(path, nq, ofn, nfn, old_a, new_a, old_r, reasoned, old_vis, new_vis, old_cmut, new_cmut, cond_sk_sev, sa_cache=sa_cache, sc_cache=sc_cache, bb_cache=bb_cache, cb_cache=cb_cache, old_std_blk_fn=old_std_blk_fn, new_std_blk_fn=new_std_blk_fn, old_std_a=old_std_a, new_std_a=new_std_a, old_rmut_fn=old_rmut_fn, new_rmut_fn=new_rmut_fn, old_mr1=old_mr1, new_mr1=new_mr1, old_os_cap_fn=old_os_cap_fn, new_os_cap_fn=new_os_cap_fn, old_dyn_fn=old_dyn_fn, new_dyn_fn=new_dyn_fn, old_pmut_fn=old_pmut_fn, new_pmut_fn=new_pmut_fn, old_tree=old_tree, new_tree=new_tree, old_mr0=old_mr0, new_mr0=new_mr0))
+    sup_del = _apply_allow_deleted([(oq, fn) for oq, fn, _ in del_items], new_ad, path=path)
+    for _, fn, mv in del_items:
+        if id(fn) not in sup_del: out.append(fn); del_moves.append(mv)
     for nq, (nfn, ncls) in new_t.items():
         if nq in matched_new or _fn_allows(nfn, reasoned): continue
         nm = _fn_metrics(nfn, ncls, new_a, reasoned, mod_seqs=_seqs(new_tree, new_a, new_seqs, new_cls_cache, ncls, new_mr0), cond_mut=new_cmut, sa_cache=sa_cache, sc_cache=sc_cache, bb_cache=bb_cache, cb_cache=cb_cache, raises_mut_fn=new_rmut_fn, is_tc=id(ncls) in new_tc, opt_dep_rb=new_mr1, os_cap_mut_fn=new_os_cap_fn)
@@ -2846,6 +2850,11 @@ def _scan_python_tampering_moves(path: str, old_src: str, new_src: str, *, autou
     for key, nhs in _exit_zero_hits(new_tree, sc_cache=sc_cache).items():
         ohs = list(old_e.get(key, ())); rem = [nh for nh in nhs if (i := next((j for j, oh in enumerate(ohs) if oh[1] == nh[1] and oh[2] == nh[2]), None)) is None or ohs.pop(i) is None]
         [out.append(Finding(RuleId.EXIT_ZERO_IN_TEST, Severity.ERROR, path, nh[0], "exit(0) added or moved in test file", key[0])) for nh in rem if (i := next((j for j, oh in enumerate(ohs) if not _moved(oh, nh)), None)) is None or ohs.pop(i) is None]
+    if new_ad_bad:
+        old_lines, new_lines = old_src.splitlines(), new_src.splitlines(); old_bad = Counter(old_lines[f.line - 1].strip() for f in old_ad_bad if 0 < f.line <= len(old_lines))
+        for f in new_ad_bad:
+            txt = new_lines[f.line - 1].strip() if 0 < f.line <= len(new_lines) else ""
+            old_bad.__setitem__(txt, old_bad[txt] - 1) if old_bad[txt] > 0 else out.append(f)
     return out, del_moves, add_moves
 _ASYM_NAMES = frozenset({"ANY", "approx"})
 _ASYM_RE = re.compile(r"(?:id|attr)='(ANY|approx)'")

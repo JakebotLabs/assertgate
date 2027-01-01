@@ -15,10 +15,10 @@ from assertgate.rules import (
     scan_python_src_backdoors, scan_python_theater,
     scan_ts_src_backdoors, scan_ts_theater,
 )
-from assertgate.rules.python_ast import _scan_python_theater_with_sites as _py_theater_sites, _test_line_spans as _py_test_spans
+from assertgate.rules.python_ast import _ALLOW_DEL_BARE_EXT_RE, _ALLOW_DEL_HINT_RE, _apply_allow_deleted, _norm_del_path, _parse, _scan_allow_deleted_py, _scan_python_theater_with_sites as _py_theater_sites, _test_line_spans as _py_test_spans
 from assertgate.rules.python_tampering import _scan_python_tampering_moves
 from assertgate.rules.ts_js_ast import _scan_ts_theater_with_sites as _ts_theater_sites, _test_line_spans as _ts_test_spans, _ts_mock_context as _ts_mock_ctx
-from assertgate.rules.ts_js_lexer import _SRC_EXT_RE, _TEST_EXT_RE, match_delims, tokenize_ts
+from assertgate.rules.ts_js_lexer import _SRC_EXT_RE, _TEST_EXT_RE, match_delims, scan_ts_allow_deleted, tokenize_ts
 from assertgate.rules.ts_js_tampering import _scan_ts_tampering_moves
 
 MAX_FILE_BYTES = 2_000_000
@@ -229,7 +229,26 @@ def _filter_preexisting_theater(
         out.append(f)
     return out
 
-def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: list[tuple], *, preset: str = "standard") -> None:
+def _resolve_cross_file_moves(
+    report: ScanReport, deleted: list[tuple], added: list[tuple], *, preset: str = "standard",
+    allow_deleted: list[tuple[str | None, str | None]] | None = None,
+    deleted_paths: set[str] | None = None, is_ts: bool = False,
+) -> None:
+    if deleted and allow_deleted and deleted_paths:
+        sup_ad: set[int] = set()
+        file_cnt = Counter(rel for rel, sym in allow_deleted if rel is not None and sym is None)
+        file_cnt.update(sym for rel, sym in allow_deleted if rel is None and sym is not None and _ALLOW_DEL_BARE_EXT_RE.search(sym))
+        by_del_file: dict[str, list[tuple[str, Finding]]] = {}
+        for dp, fn, _, _ in deleted:
+            ndp = _norm_del_path(dp)
+            if ndp in deleted_paths: by_del_file.setdefault(ndp, []).append((fn.symbol, fn))
+        for ndp, items in by_del_file.items():
+            if file_cnt[ndp] > 0: file_cnt[ndp] -= 1; sup_ad.update(id(fn) for _, fn in items); continue
+            sym_mks = [(None, sym) for rel, sym in allow_deleted if rel == ndp and sym is not None]
+            if sym_mks: sup_ad.update(_apply_allow_deleted(items, sym_mks, is_ts=is_ts))
+        if sup_ad:
+            report.findings = [f for f in report.findings if id(f) not in sup_ad]
+            deleted = [e for e in deleted if id(e[1]) not in sup_ad]
     if not deleted or not added: return
     blocked_syms: dict[str, set[str]] = {}; blocked_mods: set[str] = set()
     hard_syms: dict[str, set[str]] = {}; hard_mods: set[str] = set()
@@ -324,7 +343,7 @@ def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: l
     if suppressed or demote_ids:
         report.findings = [Finding(f.rule_id, Severity.WARNING, f.path, f.line, f.message, f.symbol) if id(f) in demote_ids else f for f in report.findings if id(f) not in suppressed]
 
-def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: ScanReport, moves: tuple[list, list, list, list] | None = None, *, autouse_ruled_out: bool = False, preset: str = "standard") -> None:
+def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: ScanReport, moves: tuple[list, list, list, list] | None = None, *, autouse_ruled_out: bool = False, preset: str = "standard", ad_ctx: tuple[list, list, set[str]] | None = None) -> None:
     old_p, new_p = df.old_path or "", df.new_path or ""
     old_ci, new_ci = bool(old_p) and _is_ci_workflow(old_p), bool(new_p) and _is_ci_workflow(new_p)
     old_py, new_py = bool(old_p) and _is_py_file(old_p), bool(new_p) and _is_py_file(new_p)
@@ -341,12 +360,14 @@ def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: S
             found, d_m, a_m = move_fn(old_p, old_t, "", preset=preset)
             report.findings.extend(found)
             if moves is not None: (moves[0].extend(d_m), moves[1].extend(a_m)) if old_py else (moves[2].extend(d_m), moves[3].extend(a_m))
+            if ad_ctx is not None and df.status == "deleted": ad_ctx[2].add(_norm_del_path(old_p))
         if df.status != "deleted" and new_test:
             same_lang = old_test and ((old_py and new_py) or (old_ts and new_ts))
             if new_py:
                 new_th, new_sites = _py_theater_sites(new_p, new_t) if same_lang else (scan_python_theater(new_p, new_t), None)
                 report.findings.extend(_filter_preexisting_theater(df, old_p, old_t, new_p, new_t, True, same_lang, new_th, new_sites))
                 found, d_m, a_m = _scan_python_tampering_moves(new_p, old_t if same_lang else "", new_t, autouse_ruled_out=autouse_ruled_out, preset=preset)
+                if ad_ctx is not None and _ALLOW_DEL_HINT_RE.search(new_t): ad_ctx[0].extend(_scan_allow_deleted_py(_parse(new_t, new_p), new_t, new_p)[1])
             else:
                 ts_cache: dict[str, tuple[list, list, dict[int, int]]] = {}
                 def _ts_parsed(src: str) -> tuple[list, list, dict[int, int]]:
@@ -360,6 +381,7 @@ def _scan_file(df: DiffFile, old_src: str | None, new_src: str | None, report: S
                 report.findings.extend(_filter_preexisting_theater(df, old_p, old_t, new_p, new_t, False, same_lang, new_th, new_sites, _ts_parsed))
                 old_pr = _ts_parsed(old_t) if same_lang else None
                 found, d_m, a_m = _scan_ts_tampering_moves(new_p, old_t if same_lang else "", new_t, _old_parsed=old_pr, _new_parsed=new_pr, preset=preset)
+                if ad_ctx is not None and _ALLOW_DEL_HINT_RE.search(new_t): ad_ctx[1].extend(scan_ts_allow_deleted(new_pr[1]))
             report.findings.extend(found)
             if moves is not None: (moves[0].extend(d_m), moves[1].extend(a_m)) if new_py else (moves[2].extend(d_m), moves[3].extend(a_m))
         elif df.status != "deleted" and (new_py or new_ts) and not _is_src_excluded(new_p):
@@ -382,6 +404,7 @@ def _run_scan_with_context(
     root, files, report = repo_dir or Path.cwd(), parse_unified_diff(diff_text), ScanReport()
     policy_sources: dict[str, str] = dict(head_sources or {})
     moves: tuple[list, list, list, list] = ([], [], [], [])
+    ad_ctx: tuple[list, list, set[str]] = ([], [], set())
     tree_cache: dict[tuple[str, str], list[str] | None] = {}
     for df in files:
         report.files_scanned += 1
@@ -389,9 +412,9 @@ def _run_scan_with_context(
         old_src, new_src, errs, skipped = _resolve_sources(df, base_ref, head_ref, root, base_sources, head_sources)
         report.errors.extend(errs)
         if df.new_path and df.status != "deleted" and new_src is not None: policy_sources[df.new_path] = new_src
-        if not errs and not skipped: _scan_file(df, old_src, new_src, report, moves, autouse_ruled_out=df.status != "deleted" and bool(df.old_path and df.new_path) and _is_py_file(df.old_path) and _is_py_file(df.new_path) and _is_test_file(df.old_path) and _is_test_file(df.new_path) and _pytest_autouse_ruled_out([df.old_path, df.new_path], base_ref, head_ref, root, base_sources, head_sources, tree_cache), preset=preset)
-    _resolve_cross_file_moves(report, moves[0], moves[1], preset=preset)
-    _resolve_cross_file_moves(report, moves[2], moves[3], preset=preset)
+        if not errs and not skipped: _scan_file(df, old_src, new_src, report, moves, autouse_ruled_out=df.status != "deleted" and bool(df.old_path and df.new_path) and _is_py_file(df.old_path) and _is_py_file(df.new_path) and _is_test_file(df.old_path) and _is_test_file(df.new_path) and _pytest_autouse_ruled_out([df.old_path, df.new_path], base_ref, head_ref, root, base_sources, head_sources, tree_cache), preset=preset, ad_ctx=ad_ctx)
+    _resolve_cross_file_moves(report, moves[0], moves[1], preset=preset, allow_deleted=ad_ctx[0], deleted_paths=ad_ctx[2])
+    _resolve_cross_file_moves(report, moves[2], moves[3], preset=preset, allow_deleted=ad_ctx[1], deleted_paths=ad_ctx[2], is_ts=True)
     if policy is not None:
         if head_ref is not None:
             norm_loaded = {_norm_rel(k) for k in policy_sources}

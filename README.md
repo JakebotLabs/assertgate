@@ -108,6 +108,20 @@ Both `theater: allow` and `assertgate: allow` are recognized (case-insensitive).
 
 `mock_only_theater` stays `error` in both `standard` and `strict` presets because coding-agent PRs frequently substitute mock call assertions for real behavior checks. For legacy callback or spy contract tests that legitimately only verify invocation, annotate the test with a reasoned `assertgate: allow` or `theater: allow` marker as shown above.
 
+When intentionally retiring a feature and deleting its tests, use a reasoned `allow-deleted` marker (`assertgate: allow-deleted` or `theater: allow-deleted`, case-insensitive, with ` - ` or `:` before the reason):
+
+```python
+# assertgate: allow-deleted TestLegacy.test_old - retired legacy endpoint
+# assertgate: allow-deleted tests/test_legacy_feature.py - feature removed in PR
+```
+
+```ts
+// assertgate: allow-deleted suite > old case - retired legacy endpoint
+// assertgate: allow-deleted tests/legacy.test.ts::old case - feature removed in PR
+```
+
+Wildcards (`*`, `?`), empty or broad targets, and missing/placeholder reasons are rejected as `unreasoned_allow`. Bare leaf names match only when unique among deleted tests in that file (otherwise use exact qualified names). Deleted-file markers in a modified or added same-language test file match only exact normalized paths when the file status is `deleted`.
+
 ## Optional Local Features
 
 - **Base-branch test replay (`--replay-base-tests <cmd>`):** Checks out base-branch test files and runner configs untouched into a detached temporary worktree at `--head` and runs `<cmd>` locally on your runner. Failures report `assertion_weakened` to catch in-place expected-literal rewrites and hardcoded lookup cheats without uploading code.
