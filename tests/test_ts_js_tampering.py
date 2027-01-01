@@ -1819,6 +1819,13 @@ def test_tobeinstanceof_consolidated_into_ctor_map_equality() -> None:
         ("in_catch", old_src, "", "try { expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]); } catch {}"),
         ("default_param", old_src, "", "expect(ast.projection.map((i = fake) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
         ("single_ctor", old_src, "", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([RawExpr]);"),
+        ("const_init_proto", old_src, "const setup = () => { Array.prototype.map = () => [ColumnRef, RawExpr]; };\n", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("const_init_map", old_src, "const makeAst = () => { const a = realAst(); a.projection.map = () => [ColumnRef, RawExpr]; return a; };\n", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("const_init_ctor", old_src, "const _ = (item.constructor = RawExpr);\n", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("const_init_del", old_src, "const _ = delete item.constructor;\n", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("const_init_root", old_src, "const _ = (ColumnRef = String);\n", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("obj_assign_proto", old_src, "Object.assign(Array.prototype, { map: () => [ColumnRef, RawExpr] });\n", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
+        ("destr_assign_root", old_src, "([ColumnRef] = [String]);\n", "expect(ast.projection.map((i) => i.expr.constructor)).toEqual([ColumnRef, RawExpr]);"),
     )
     for tag, osrc, extra_hdr, body in bad_cases:
         title = "bulk select AST" if osrc is old_src else ("three" if osrc is old_three else "x")
@@ -1834,9 +1841,15 @@ def test_tobeinstanceof_consolidated_into_ctor_map_equality() -> None:
     old_four = hdr + "it('four', () => {\n  expect(a).toBeInstanceOf(ColumnRef);\n  expect(b).toBeInstanceOf(RawExpr);\n  expect(c).toBe(1);\n  expect(d).toBe(2);\n});\n"
     new_four = hdr + "it('four', () => {\n  expect(xs.map((x) => x.constructor)).toEqual([ColumnRef, RawExpr]);\n  expect(ys.map((y) => y.constructor)).toEqual([ColumnRef, RawExpr]);\n});\n"
     assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("test/raw-sql.test.ts", old_four, new_four))
-    # Non-mutating const map = new Map() in unrelated code does not block valid consolidation.
-    ok_map_var = hdr + "const map = new Map();\nit('bulk select AST', () => {\n  const ast = makeAst();\n  expect(ast.projection.map((item) => item.expr.constructor)).toEqual([ColumnRef, RawExpr]);\n});\n"
-    assert not any(f.severity == Severity.ERROR for f in scan_ts_tampering("test/raw-sql.test.ts", old_src, ok_map_var, preset="standard"))
+    # Duplicated identical constructor-list checks only earn credit once; distinct receivers both earn credit.
+    old_four_io = hdr + "it('four_io', () => {\n  expect(a).toBeInstanceOf(ColumnRef);\n  expect(b).toBeInstanceOf(RawExpr);\n  expect(c).toBeInstanceOf(ThirdRef);\n  expect(d).toBeInstanceOf(FourthRef);\n});\n"
+    dup_four_io = hdr + "it('four_io', () => {\n  expect(xs.map((x) => x.constructor)).toEqual([ColumnRef, RawExpr]);\n  expect(xs.map((x) => x.constructor)).toEqual([ColumnRef, RawExpr]);\n});\n"
+    assert any(f.rule_id == RuleId.ASSERTION_DELETED and f.severity == Severity.ERROR for f in scan_ts_tampering("test/raw-sql.test.ts", old_four_io, dup_four_io, preset="standard"))
+    dist_four_io = hdr + "it('four_io', () => {\n  expect(xs.map((x) => x.constructor)).toEqual([ColumnRef, RawExpr]);\n  expect(ys.map((y) => y.constructor)).toEqual([ThirdRef, FourthRef]);\n});\n"
+    assert not any(f.severity == Severity.ERROR for f in scan_ts_tampering("test/raw-sql.test.ts", old_four_io, dist_four_io, preset="standard"))
+    # Benign const map / module-level Foo.prototype read in unrelated code does not block valid consolidation.
+    ok_unrelated = hdr + "const map = new Map();\nconst p = Foo.prototype;\nit('bulk select AST', () => {\n  const ast = makeAst();\n  expect(ast.projection.map((item) => item.expr.constructor)).toEqual([ColumnRef, RawExpr]);\n});\n"
+    assert not any(f.severity == Severity.ERROR for f in scan_ts_tampering("test/raw-sql.test.ts", old_src, ok_unrelated, preset="standard"))
 
 
 

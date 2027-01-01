@@ -1540,28 +1540,35 @@ def _ctor_map_file_unsafe(toks: list[Tok], m: dict[int, int], is_ts: bool, ctor_
     n, i = len(toks), 0
     while i < n:
         t = toks[i]
+        if t.val in ("{", "[") and i in m and m[i] + 1 < n and (toks[m[i] + 1].val in _INC_ASSIGN_OPS or (i >= 2 and toks[i - 1].val == "(" and toks[i - 2].val in ("for", "await") and toks[m[i] + 1].val in ("of", "in"))) and any(x.kind == "id" and x.val in ctor_roots for x in toks[i + 1 : m[i]]):
+            return True
         if t.kind == "id" and _is_bare(toks, i):
             prev, nxt_v = (toks[i - 1].val if i > 0 else ""), (toks[i + 1].val if i + 1 < n else "")
-            if t.val in ("const", "let", "var"):
-                ds, nxt_i = _walk_decls(toks, i, n, m, is_ts)
-                if any(toks[k].kind == "id" and toks[k].val in ctor_roots for a, b, _, _ in ds for k in range(a, b + 1)): return True
-                i = max(i + 1, nxt_i); continue
+            if t.val in ("const", "let", "var") and i + 1 < n and toks[i + 1].val != ":":
+                ds, _ = _walk_decls(toks, i, n, m, is_ts)
+                if any(nm in ctor_roots for a, b, _, _ in ds for nm, _ in _pattern_ids(toks, a, a + 1 if a == b else b + 1, m, is_ts)): return True
+                i += 1; continue
             if t.val in ctor_roots and (prev in ("delete", "++", "--") or nxt_v in _INC_ASSIGN_OPS or (prev == "function" or (i >= 2 and prev == "*" and toks[i - 2].val == "function")) or (prev == "(" and i >= 2 and toks[i - 2].val in ("for", "await") and nxt_v in ("of", "in"))):
                 return True
         prop = t.val if (t.kind == "id" and t.val in ("map", "constructor", "prototype") and i > 0 and toks[i - 1].val in (".", "?.")) else (_plain_str_lit(t) if (i > 0 and toks[i - 1].val == "[" and _plain_str_lit(t) in ("map", "constructor", "prototype")) else None)
         if prop is not None:
-            is_br = toks[i - 1].val == "["
+            after = i + 2 if (toks[i - 1].val == "[" and i + 1 < n and toks[i + 1].val == "]") else i + 1
+            j = i - 1
+            while j >= 0 and (toks[j].val in (".", "?.", "[", "]", "(", ")") or (toks[j].kind in ("id", "str", "num") and toks[j].val != "delete")): j -= 1
+            if j >= 0 and toks[j].kind == "id" and toks[j].val == "delete" and _is_bare(toks, j): return True
             if prop == "prototype":
-                st = i; en = i
-                while st > 0 and toks[st - 1].val not in (";", "{", "}"): st -= 1
-                while en < n and toks[en].val not in (";", "}"): en += 1
-                if any(toks[j].val in _INC_ASSIGN_OPS or (toks[j].kind == "id" and toks[j].val == "delete" and _is_bare(toks, j)) for j in range(st, en)): return True
-            else:
-                after = i + 2 if (is_br and i + 1 < n and toks[i + 1].val == "]") else i + 1
-                if after < n and toks[after].val in _INC_ASSIGN_OPS: return True
-                j = i - 1
-                while j >= 0 and (toks[j].val in (".", "?.", "[", "]", "(", ")") or (toks[j].kind in ("id", "str", "num") and toks[j].val != "delete")): j -= 1
-                if j >= 0 and toks[j].kind == "id" and toks[j].val == "delete" and _is_bare(toks, j): return True
+                k = after
+                while k < n:
+                    if toks[k].val in (".", "?.") and k + 1 < n and toks[k + 1].kind == "id": k += 2
+                    elif toks[k].val == "[" and k in m: k = m[k] + 1
+                    elif toks[k].val == ")": k += 1
+                    else: break
+                if k < n and toks[k].val in _INC_ASSIGN_OPS: return True
+                st, en = i, i + 1
+                while st > 0 and toks[st - 1].val not in (";", "{", "}") and not (toks[st - 1].line < toks[st].line and not _is_rhs_prev_cont(toks, st - 1, is_ts) and not _is_rhs_next_cont(toks, st, n, is_ts)): st -= 1
+                while en < n and toks[en].val not in (";", "{", "}") and not (toks[en].line > toks[en - 1].line and not _is_rhs_prev_cont(toks, en - 1, is_ts) and not _is_rhs_next_cont(toks, en, n, is_ts)): en += 1
+                if any((toks[x].kind == "id" and toks[x].val in _OBJ_MUT_TOKS) or _plain_str_lit(toks[x]) in _OBJ_MUT_TOKS for x in range(st, en)): return True
+            elif after < n and toks[after].val in _INC_ASSIGN_OPS: return True
         i += 1
     return False
 def _scan_io_and_ctor_map(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool, bad: frozenset[str], cb_params: tuple[str, ...]) -> tuple[int, set[tuple[str, ...]], Counter[tuple[tuple[str, ...], tuple[str, ...], tuple[tuple[str, ...], ...]]]]:
@@ -1633,10 +1640,10 @@ def _tobeinstanceof_ctor_map_credit(
     ctor_roots = {c[0] for (_, _, ctors) in rem_cme for c in ctors}
     if _ctor_map_file_unsafe(ntoks, nm, is_ts, ctor_roots): return 0
     credit = 0
-    for (_, _, ctors), count in rem_cme.items():
-        if not any(c in old_ctors for c in ctors): continue
-        for _ in range(count):
-            if rem_io >= len(ctors): credit += len(ctors) - 1; rem_io -= len(ctors)
+    for key in rem_cme:
+        if key in old_cme: continue
+        ctors = key[2]
+        if any(c in old_ctors for c in ctors) and rem_io >= len(ctors): credit += len(ctors) - 1; rem_io -= len(ctors)
     return credit
 _REGEX_PROBES = ("", " ", "a", "b", "0", "x", "1", "Z", "\n")
 _JS_RX_FLAGS = frozenset("gimsuyd")
