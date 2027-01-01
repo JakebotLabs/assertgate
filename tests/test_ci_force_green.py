@@ -399,3 +399,81 @@ def test_optional_tag_fetch_or_true_and_fail_closed_guards() -> None:
         "git fetch '+refs/tags/a:refs/tags/a' origin || true\nif git rev-parse --verify refs/tags/a >/dev/null; then\n  echo x\nfi",
     ):
         assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, "", wf(sc))] == [(RuleId.CI_FORCE_GREEN, "detect")], sc
+
+
+def test_git_missing_object_prefetch_or_true_and_bypasses() -> None:
+    def wf(script: str) -> str:
+        body = "\n".join(f"          {ln}" for ln in script.splitlines())
+        return f"jobs:\n  prefetch:\n    steps:\n      - name: Download base files\n        run: |\n{body}\n"
+
+    valid = (
+        'MISSING=$(git rev-list --objects --no-walk --missing=print "$BASE_SHA" | sed -n \'s/^?//p\') || true\n'
+        'if [ -z "$MISSING" ]; then\n'
+        '  echo "Found no files of base commit $BASE_SHA left to download."\n'
+        'elif echo "$MISSING" | git -c fetch.negotiationAlgorithm=noop fetch --quiet --no-tags --no-write-fetch-head --stdin origin; then\n'
+        '  echo "Downloaded the $(echo "$MISSING" | wc -l) missing file(s) of base commit $BASE_SHA in one request."\n'
+        'else\n'
+        '  echo "::warning::Could not download files in one request."\n'
+        'fi'
+    )
+    assert scan_ci_force_green(WF, "", wf(valid)) == []
+    # Valid variants: test -z, ${VAR}, /usr/bin/git, escaped sed regex, no else, no -c flag, 2>/dev/null.
+    variant = (
+        'OBJS=$(/usr/bin/git rev-list --objects --missing=print ${BASE_SHA} 2>/dev/null | sed -n \'s/^\\?//p\') || true\n'
+        'if test -z "${OBJS}"\n'
+        'then\n'
+        '  echo "none"\n'
+        'elif echo "${OBJS}" | /usr/bin/git fetch --stdin upstream 2>/dev/null; then\n'
+        '  echo "fetched $(echo ${OBJS} | wc -l)"\n'
+        'fi'
+    )
+    assert scan_ci_force_green(WF, "", wf(variant)) == []
+    # Invalid / adversarial variations must all stay ERROR.
+    bad_cases = [
+        # Missing if/elif guard.
+        'MISSING=$(git rev-list --objects --no-walk --missing=print "$BASE_SHA" | sed -n \'s/^?//p\') || true\necho done',
+        # Guard checks a different variable than assigned.
+        valid.replace('if [ -z "$MISSING" ]', 'if [ -z "$OTHER" ]'),
+        valid.replace('elif echo "$MISSING"', 'elif echo "$OTHER"'),
+        # Non-rev-list or missing --objects / --missing=print.
+        valid.replace("rev-list --objects --no-walk --missing=print", "rev-list --no-walk --missing=print"),
+        valid.replace("rev-list --objects --no-walk --missing=print", "rev-list --objects --no-walk"),
+        valid.replace('git rev-list --objects', 'git -c alias.rev-list=!pytest rev-list --objects'),
+        valid.replace('"$BASE_SHA"', '"$(pytest)"'),
+        valid.replace('"$BASE_SHA"', '"a..b"'),
+        # Wrong sed filter or extra command in pipeline.
+        valid.replace("s/^?//p", "s/x/y/p"),
+        valid.replace("sed -n 's/^?//p'", "cat"),
+        # Dangerous variable name.
+        valid.replace("MISSING", "PATH"),
+        valid.replace("MISSING", "GIT_DIR"),
+        valid.replace("MISSING", "GITHUB_ENV"),
+        # Unsafe command or command substitution or redirect in echo branch.
+        valid.replace('echo "Found no files of base commit $BASE_SHA left to download."', "pytest"),
+        valid.replace('echo "Found no files of base commit $BASE_SHA left to download."', 'echo "ok $(pytest)"'),
+        valid.replace('echo "Found no files of base commit $BASE_SHA left to download."', 'echo "ok" > "$GITHUB_ENV"'),
+        valid.replace('echo "Found no files of base commit $BASE_SHA left to download."', 'echo "ok">>"$GITHUB_ENV"'),
+        valid.replace('echo "::warning::Could not download files in one request."', 'echo "`pytest`"'),
+        valid.replace('$(echo "$MISSING" | wc -l)', '$(echo "$MISSING" | wc -l) $(pytest)'),
+        # Bad elif fetch: arbitrary -c option, missing --stdin, URL remote.
+        valid.replace("fetch.negotiationAlgorithm=noop", "alias.fetch=!pytest"),
+        valid.replace(" --stdin", ""),
+        valid.replace(" origin;", " ext::pytest;"),
+        # Missing closing fi or extra command chained onto true or preceding assignment.
+        valid.replace("\nfi", "\npytest\nfi"),
+        "pytest && " + valid,
+        valid.replace(") || true\n", ") || true && pytest\n"),
+        valid.replace(") || true\n", ") || exit 0\n"),
+        valid.replace(") || true\n", ") || :\n"),
+        # Trailing unguarded || true after a valid prefetch block still flags.
+        valid + "\npytest || true",
+        # Nested inside outer || clause fails closed.
+        'pytest || bash -c "' + valid.replace('"', '\\"') + '"',
+        # Multiline assignment / sed fails closed.
+        valid.replace(" | sed -n", " \\\n  | sed -n"),
+    ]
+    for case in bad_cases:
+        hits = scan_ci_force_green(WF, "", wf(case))
+        assert hits and all(h.rule_id == RuleId.CI_FORCE_GREEN for h in hits), case
+    # Replacing an existing valid prefetch with pytest || true is flagged.
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, wf(valid), wf("pytest || true"))] == [(RuleId.CI_FORCE_GREEN, "prefetch")]
