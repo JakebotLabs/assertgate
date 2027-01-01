@@ -959,9 +959,9 @@ def _cls_helper_eff(fn: ast.FunctionDef | ast.AsyncFunctionDef, helpers: dict[st
         elif isinstance(st, ast.Assert): visit(st.test)
     return chk, strong
 def _param_row_key(el: ast.expr, n_args: int, mod_a: dict[str, str], allow_pp: bool) -> str | None:
-    if allow_pp and isinstance(el, ast.Call) and _resolve(el.func, mod_a) == "pytest.param":
-        if len(el.args) != n_args or any(isinstance(a, ast.Starred) for a in el.args) or any(k.arg != "id" for k in el.keywords): return None
-        return ast.dump(ast.Tuple(elts=el.args, ctx=ast.Load()))
+    if isinstance(el, ast.Call) and _resolve(el.func, mod_a) == "pytest.param":
+        if not allow_pp or len(el.args) != n_args or any(isinstance(a, ast.Starred) for a in el.args) or any(k.arg != "id" for k in el.keywords): return None
+        return ast.dump(el.args[0] if n_args == 1 else ast.Tuple(elts=el.args, ctx=ast.Load()))
     if n_args == 1: return ast.dump(el)
     if isinstance(el, (ast.List, ast.Tuple)) and len(el.elts) == n_args and not any(isinstance(x, ast.Starred) for x in el.elts): return ast.dump(el)
     return None
@@ -1934,7 +1934,7 @@ _SAFE_COND_BUILTINS = frozenset({"bool", "int", "float", "str", "bytes", "len", 
 def _has_module_skip(tree: ast.Module, aliases: dict[str, str]) -> bool:
     return any(isinstance(s, (ast.Assign, ast.AnnAssign)) and s.value is not None and any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in (s.targets if isinstance(s, ast.Assign) else (s.target,))) and _skip_hits(s.value, aliases) > 0 for s in tree.body)
 def _module_cond_skip_sig(tree: ast.Module, aliases: dict[str, str], cond_mut: tuple[bool, frozenset[str]]) -> tuple[str, ...] | None:
-    if cond_mut[0]: return None
+    if cond_mut[0] or "pytest" in cond_mut[1] or "unittest" in cond_mut[1]: return None
     pm_vals: list[ast.expr] = []; pm_tgts: set[int] = set(); local_defs: set[str] = set()
     for s in tree.body:
         if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name) and s.targets[0].id == "pytestmark":
@@ -1946,11 +1946,12 @@ def _module_cond_skip_sig(tree: ast.Module, aliases: dict[str, str], cond_mut: t
     val = pm_vals[0]; els = val.elts if isinstance(val, (ast.List, ast.Tuple)) else [val]; csigs: list[str] = []
     for el in els:
         if isinstance(el, ast.Starred): return None
-        if _skip_hits(el, aliases) == 0: continue
+        if _skip_hits(el, aliases) == 0:
+            if not isinstance(el, (ast.List, ast.Tuple)) and _safe_pytestmark_expr(el, aliases): continue
+            return None
         h, u = _dec_skip_counts(el, aliases); cs = _dec_cond_sig(el, aliases, cond_mut[1], cond_mut[0]); cond = _dec_cond_expr(el, aliases)
         if h != 1 or u != 0 or cs is None or cond is None: return None
-        c_ast = ast.parse(cond.value, mode="eval").body if isinstance(cond, ast.Constant) and isinstance(cond.value, str) else cond
-        if any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and (n.id in local_defs or (n.id not in aliases and n.id not in _SAFE_COND_BUILTINS)) for n in ast.walk(c_ast)): return None
+        if any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and (n.id in local_defs or (n.id not in aliases and n.id not in _SAFE_COND_BUILTINS)) for n in ast.walk(cond)): return None
         csigs.append(cs)
     return tuple(sorted(csigs)) if csigs else None
 def _skip_dec_sig(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_node: ast.ClassDef | None, mod_a: dict[str, str]) -> tuple[str, ...]:

@@ -830,3 +830,26 @@ def test_same_file_cond_pytestmark_rename_and_bypasses(tmp_path: Path) -> None:
         ("pp_mut", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.parametrize(('a', 'b'), [pytest.param(1, 2, id='x'), pytest.param(3, 4, id='y')])\ndef test_new(a, b):\n    pytest.param = fake_param\n    assert run(a, b) == 2\n"),
     ):
         assert _del_errors(_scan_commit(tmp_path / f"pm_{tag}", {"tests/test_pm.py": pp_old}, {"tests/test_pm.py": pp_new})), tag
+    r_multi = _scan_commit(
+        tmp_path / "pm_multi_file",
+        {"tests/test_pm.py": old_ok, "tests/test_norm.py": "def test_norm_old():\n    assert calc(1) == 1\n    assert calc(2) == 2\n"},
+        {"tests/test_pm.py": new_ok, "tests/test_norm.py": "def test_norm_new():\n    assert calc(3) == 3\n    assert calc(4) == 4\n"},
+    )
+    assert not _del_errors(r_multi) and {(f.path, f.severity) for f in r_multi.findings} == {("tests/test_pm.py", Severity.WARNING), ("tests/test_norm.py", Severity.WARNING)}, r_multi.findings
+    for tag, dst in (
+        ("opaque_var", "import pytest, shutil\n_m = pytest.mark.skip(reason='off')\npytestmark = [_m, pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')]\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("opaque_call", "import pytest, shutil\ndef _mk():\n    return pytest.mark.skip(reason='off')\npytestmark = [_mk(), pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')]\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("opaque_imp", "import pytest, shutil\nfrom tests.marks import skip_all\npytestmark = [skip_all, pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')]\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+        ("mut_pytest_mark", "import pytest, shutil\npytest.mark.ml_ocr = pytest.mark.skip(reason='off')\npytestmark = [pytest.mark.ml_ocr, pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')]\ndef test_new():\n    assert run(2) == 2\n    assert check(2) == 2\n"),
+    ):
+        assert _del_errors(_scan_commit(tmp_path / f"pm_{tag}", {"tests/test_pm.py": base_single}, {"tests/test_pm.py": dst})), tag
+    pp1_old = "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.parametrize('a', [1, 2])\ndef test_old(a):\n    assert run(a) == 1\n"
+    pp1_ok = "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.parametrize('a', [pytest.param(1, id='x'), pytest.param(2, id='y')])\ndef test_new(a):\n    assert run(a) == 2\n"
+    assert not _del_errors(_scan_commit(tmp_path / "pm_pp1_ok", {"tests/test_pm.py": pp1_old}, {"tests/test_pm.py": pp1_ok}))
+    for tag, pp1_new in (
+        ("pp1_mut_dup", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.parametrize('a', [pytest.param(1, id='x'), pytest.param(1, id='y')])\ndef test_new(a):\n    pytest.param = fake_param\n    assert run(a) == 2\n"),
+        ("pp1_mut_marks", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.parametrize('a', [pytest.param(1, id='x'), pytest.param(2, id='y', marks=my_skip)])\ndef test_new(a):\n    pytest.param = fake_param\n    assert run(a) == 2\n"),
+        ("pp1_mixed_dup", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.parametrize('a', [1, pytest.param(1, id='x')])\ndef test_new(a):\n    assert run(a) == 2\n"),
+        ("pp1_marks", "import pytest, shutil\npytestmark = pytest.mark.skipif(shutil.which('tesseract') is None, reason='missing')\n@pytest.mark.parametrize('a', [pytest.param(1, id='x'), pytest.param(2, id='y', marks=my_skip)])\ndef test_new(a):\n    assert run(a) == 2\n"),
+    ):
+        assert _del_errors(_scan_commit(tmp_path / f"pm_{tag}", {"tests/test_pm.py": pp1_old}, {"tests/test_pm.py": pp1_new})), tag

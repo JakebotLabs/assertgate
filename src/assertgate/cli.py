@@ -301,7 +301,7 @@ def _resolve_cross_file_moves(report: ScanReport, deleted: list[tuple], added: l
             del_checks, del_raises, del_strong = sum(t[0] for t in dt), sum(t[1] for t in dt), sum(t[2] for t in dt)
             at = [_add_tot(m) for _, _, m in clean_items]
             add_checks, add_raises, add_strong = sum(t[0] for t in at), sum(t[1] for t in at), sum(t[2] for t in at)
-            if (add_checks > 0 or bool(paired_cond)) and add_checks >= del_checks and add_raises >= del_raises and add_strong >= del_strong: demote_ids = {id(fn) for _, fn, _ in rem_del}
+            if (add_checks > 0 or bool(paired_cond)) and add_checks >= del_checks and add_raises >= del_raises and add_strong >= del_strong: demote_ids.update(id(fn) for _, fn, _ in rem_del)
     if suppressed or demote_ids:
         report.findings = [Finding(f.rule_id, Severity.WARNING, f.path, f.line, f.message, f.symbol) if id(f) in demote_ids else f for f in report.findings if id(f) not in suppressed]
 
