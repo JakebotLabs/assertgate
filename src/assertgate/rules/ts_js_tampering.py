@@ -67,7 +67,7 @@ def _js_num_str(v: int | float) -> str:
     if 0 < n <= 21: return digits[:n] + "." + digits[n:]
     if -6 < n <= 0: return "0." + "0" * (-n) + digits
     return (digits if k == 1 else f"{digits[0]}.{digits[1:]}") + f"e{'+' if n - 1 >= 0 else ''}{n - 1}"
-_norm_tok = lambda x: (f"num:{_js_num_str(nv[1])}" if nv[0] == "num" else f"num:{nv[1]}n") if x.kind == "num" and (nv := _parse_num(x.val)) is not None else f"{x.kind}:{x.val}"
+_norm_tok = lambda x: (f"num:{_js_num_str(nv[1])}" if nv[0] == "num" else f"num:{nv[1]}n") if x.kind == "num" and (nv := _parse_num(x.val)) is not None else (f"str:{sv!r}" if x.kind == "str" and (sv := unquote_str(x)) is not None else f"{x.kind}:{x.val}")
 _tok_sig = lambda expr: (f"L:num:{_js_num_str(lv[1])}" if lv[0] == "num" and isinstance(lv[1], (int, float)) else f"L:{lv[0]}:{lv[1]!r}") if (lv := _lit_val(t := _unwrap(expr))) is not None else "E:" + " ".join(_norm_tok(x) for x in t)
 _pair_sig, _expr_ops = (lambda k, a, b: (k, (a, b) if a <= b else (b, a))), (lambda expr: [_tok_sig(expr)] if _unwrap(expr) else [])
 _label = lambda toks, a, b: (unquote_str(toks[a]) if b - a == 1 else None) or " ".join(toks[k].val for k in range(a, b))[:40]
@@ -283,9 +283,14 @@ def _is_simple_await_operand(toks: list[Tok]) -> bool:
     return bool(toks) and not any((d := d + (t.kind == "punc" and t.val in "([{") - (t.kind == "punc" and t.val in ")]}")) == 0 and ((t.kind == "op" and t.val != "?.") or (t.kind == "id" and t.val in _MUT_KW_OPS)) for t in toks) and d == 0
 def _subst_toks(expr: list[Tok], env: dict[str, list[Tok]], depth: int = 0) -> list[Tok]:
     if not env or depth > 4: return expr
-    out: list[Tok] = []
+    out: list[Tok] = []; stk: list[str] = []
     for idx, t in enumerate(expr):
-        if t.kind == "id" and t.val in env and _is_bare(expr, idx) and not (idx + 1 < len(expr) and expr[idx + 1].val == ":" and (idx == 0 or expr[idx - 1].val in ("{", ","))): rep = _subst_toks(env[t.val], {k: v for k, v in env.items() if k != t.val}, depth + 1); out.extend(rep if _is_simple_await_operand(rep) else [Tok("punc", "(", t.line, t.pos), *rep, Tok("punc", ")", t.line, t.pos)])
+        if t.kind == "punc": (stk.append(t.val) if t.val in "([{" else (stk.pop() if t.val in ")]}" and stk else None))
+        in_obj = bool(stk) and stk[-1] == "{"
+        if t.kind == "id" and t.val in env and _is_bare(expr, idx) and not (idx + 1 < len(expr) and expr[idx + 1].val == ":" and (idx == 0 or expr[idx - 1].val in ("{", ","))):
+            rep = _subst_toks(env[t.val], {k: v for k, v in env.items() if k != t.val}, depth + 1)
+            wrapped = rep if _is_simple_await_operand(rep) else [Tok("punc", "(", t.line, t.pos), *rep, Tok("punc", ")", t.line, t.pos)]
+            out.extend([t, Tok("punc", ":", t.line, t.pos), *wrapped] if in_obj and idx > 0 and expr[idx - 1].val in ("{", ",") and idx + 1 < len(expr) and expr[idx + 1].val in (",", "}") else wrapped)
         else: out.append(t)
     return out
 _mk_sig = lambda prop, a, ma: _pair_sig("eq", _tok_sig(a), _NULL_M[prop]) if prop in _NULL_M else (_pair_sig("eq" if prop in _EQ_MATCHERS else prop, _tok_sig(a), _tok_sig(ma[0])) if len(ma) == 1 else (prop, tuple(_tok_sig(x) for x in [a, *ma])))
@@ -612,6 +617,181 @@ def _for_var_body_ok(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts
             if any(x.val in _FOR_VAL_BAN for x in toks[lo + 1 : hi]): return False
         k += 1
     return True
+_EACH_MUT_OBJ_METHODS, _EACH_REFLECT_METHODS, _EACH_GLOBAL_OBJS = frozenset({"defineProperty", "defineProperties", "assign", "setPrototypeOf"}), frozenset({"defineProperty", "deleteProperty", "set", "setPrototypeOf"}), frozenset({"globalThis", "global", "window", "self"})
+def _sig_tok_pair(t: Tok) -> tuple[str, str]:
+    if t.kind == "str" and (s := unquote_str(t)) is not None: return ("str", s)
+    return (t.kind, t.val)
+def _redecl_at_hdr(toks: list[Tok], m: dict[int, int], rm: dict[int, int], is_ts: bool, hdr_idx: int, root: str) -> bool:
+    n, i = len(toks), 0
+    while i < n:
+        t = toks[i]
+        if t.val == "{" and i in m and (fps := _fn_body_params(toks, i, 0, n, m, rm, is_ts)) is not None:
+            if i < hdr_idx < m[i]:
+                if root in fps: return True
+            else:
+                i = m[i] + 1; continue
+        bare = t.kind == "id" and _is_bare(toks, i)
+        if bare and t.val in ("const", "let", "var") and i + 1 < n and toks[i + 1].val != ":":
+            j = i + 1
+            while j < n:
+                is_pat = toks[j].val in ("{", "[") and j in m and m[j] < n
+                if not is_pat and toks[j].kind != "id": break
+                pe = m[j] + 1 if is_pat else j + 1
+                if any(nm == root for nm, _ in _pattern_ids(toks, j, pe, m, is_ts)): return True
+                q = _skip_type(toks, pe, n, m, is_ts, ("=", ";", ",", "}"))
+                re_ = _stmt_rhs_end(toks, q + 1, n, m, is_ts) if q + 1 < n and toks[q].val == "=" else q
+                if re_ < n and toks[re_].val == ",": j = re_ + 1; continue
+                break
+        elif bare and t.val in ("function", "class"):
+            ni = i + 1 + (i + 1 < n and toks[i + 1].val == "*")
+            if ni < n and toks[ni].kind == "id" and toks[ni].val == root: return True
+        i += 1
+    return False
+def _each_gchain(toks: list[Tok], i: int, end: int, root: str, only_g: bool = False) -> tuple[int, bool] | None:
+    def _sp(k: int, names: tuple[str, ...] | frozenset[str]) -> int:
+        if k + 1 < end and toks[k].val in (".", "?.") and toks[k + 1].kind == "id" and toks[k + 1].val in names: return k + 2
+        b = k + (k + 1 < end and toks[k].val == "?." and toks[k + 1].val == "[")
+        return b + 3 if b + 2 < end and toks[b].val == "[" and _plain_str_lit(toks[b + 1]) in names and toks[b + 2].val == "]" else -1
+    k = i + 1
+    while (nk := _sp(k, _EACH_GLOBAL_OBJS)) >= 0: k = nk
+    if only_g: return (k, False)
+    return None if (k := _sp(k, (root,))) < 0 else ((k2, True) if (k2 := _sp(k, ("each",))) >= 0 else (k, False))
+def _each_obj_arg_unsafe(u: list[Tok], root: str) -> bool:
+    if not _wrap_eq(u, "{", "}"): return True
+    for a, b in (_split_top(u[1:-1], frozenset({","})) if u[1:-1] else ()):
+        if not (seg := u[1:-1][a:b]): continue
+        j = int(len(seg) >= 3 and seg[0].kind == "id" and seg[0].val in ("get", "set", "async") and (seg[1].kind in ("id", "str") or seg[1].val in ("[", "*"))); j += (j < len(seg) and seg[j].val == "*")
+        if seg[0].val == "..." or j >= len(seg) or (seg[j].val == "[" and (not (j + 2 < len(seg) and seg[j + 2].val == "]" and (pk := _plain_str_lit(seg[j + 1])) is not None) or pk == root)) or (seg[j].val != "[" and ((seg[j].kind == "id" and seg[j].val == root) or _plain_str_lit(seg[j]) == root)): return True
+    return False
+def _each_obj_mut_unsafe(toks: list[Tok], mi: int, lp: int, m: dict[int, int], is_ts: bool, root: str) -> bool:
+    if not (bds := _arg_bounds(toks, lp, m[lp], m, is_ts)): return False
+    u0, meth = _unwrap(toks[bds[0][0] : bds[0][1]]), toks[mi].val
+    if (len(u0) == 1 and u0[0].kind == "id" and u0[0].val == root) or (len(u0) > 1 and u0[0].kind == "id" and u0[0].val in _EACH_GLOBAL_OBJS and (ge := _each_gchain(u0, 0, len(u0), root)) is not None and ge[0] == len(u0)): return True
+    if not u0 or u0[0].kind != "id" or u0[0].val not in _EACH_GLOBAL_OBJS or _each_gchain(u0, 0, len(u0), root, True)[0] != len(u0): return False
+    if meth == "setPrototypeOf": return True
+    if meth in ("assign", "defineProperties"): return any(_each_obj_arg_unsafe(_unwrap(toks[ba:bb]), root) for ba, bb in bds[1:])
+    return len(bds) >= 2 and len(u1 := _unwrap(toks[bds[1][0] : bds[1][1]])) == 1 and _plain_str_lit(u1[0]) == root
+def _each_root_unsafe(toks: list[Tok], m: dict[int, int], rm: dict[int, int], is_ts: bool, root: str) -> bool:
+    def _scan(s: int, e: int, sh: bool) -> bool:
+        i = s
+        while i < e:
+            t = toks[i]; bare = t.kind == "id" and _is_bare(toks, i)
+            if t.val in ("{", "[") and i in m and m[i] < e and m[i] + 1 < e and toks[m[i] + 1].val in _INC_ASSIGN_OPS and not (i > s and toks[i - 1].kind == "id" and toks[i - 1].val in ("const", "let", "var") and _is_bare(toks, i - 1)):
+                if (not sh and any(nm == root for nm, _ in _pattern_ids(toks, i, m[i] + 1, m, is_ts))) or any(toks[k].kind == "id" and toks[k].val in _EACH_GLOBAL_OBJS and _is_bare(toks, k) and _each_gchain(toks, k, m[i], root) is not None for k in range(i + 1, m[i])): return True
+            if _is_arrow_start(toks, i, s, e, m, is_ts) and (cb := _extract_cb(toks, i, e, m, is_ts, True)) is not None:
+                ce = _concise_end(toks, cb[0], cb[1], m, is_ts) if cb[0] > 0 and toks[cb[0] - 1].val == "=>" else cb[1]
+                if _scan(cb[0], ce, sh or root in cb[3]): return True
+                i = ce if ce != cb[1] else cb[2]; continue
+            if t.val == "{" and i in m and m[i] < e:
+                fps = _fn_body_params(toks, i, s, e, m, rm, is_ts)
+                if _scan(i + 1, m[i], sh or (fps is not None and root in fps)): return True
+                i = m[i] + 1; continue
+            if bare and t.val in ("const", "let", "var") and i + 1 < e and toks[i + 1].val != ":":
+                ds, i = _walk_decls(toks, i, e, m, is_ts)
+                for a, b, vs, ve in ds:
+                    if vs >= 0 and _scan(vs, ve, sh): return True
+                    if s > 0 and any(nm == root for nm, _ in _pattern_ids(toks, a, b + 1, m, is_ts)): sh = True
+                continue
+            if bare and t.val == "for" and (fp := i + 1 + (i + 1 < e and toks[i + 1].kind == "id" and toks[i + 1].val == "await")) < e and toks[fp].val == "(" and fp in m and m[fp] < e and fp + 1 < m[fp] and toks[fp + 1].kind == "id" and toks[fp + 1].val in ("const", "let", "var") and _is_bare(toks, fp + 1):
+                ds, ni = _walk_decls(toks, fp + 1, m[fp], m, is_ts); f_sh = sh or (s > 0 and any(nm == root for a, b, _, _ in ds for nm, _ in _pattern_ids(toks, a, b + 1, m, is_ts))); b0 = m[fp] + 1; ne = (m[b0] + 1) if b0 < e and toks[b0].val == "{" and b0 in m and m[b0] < e else _skip_stmt_body(toks, b0, e, m, is_ts)
+                if any(vs >= 0 and _scan(vs, ve, sh) for _, _, vs, ve in ds) or (ni < m[fp] and _scan(ni, m[fp], f_sh)) or (b0 < e and _scan(b0 + (toks[b0].val == "{"), ne - (toks[b0].val == "{"), f_sh)): return True
+                i = max(i + 1, ne); continue
+            if bare and t.val == "catch" and i + 1 < e and toks[i + 1].val == "(" and i + 1 in m and (b0 := m[i + 1] + 1) < e and toks[b0].val == "{" and b0 in m and m[b0] < e:
+                pe = _skip_type(toks, i + 3, m[i + 1], m, is_ts, (")",)) if i + 2 < m[i + 1] and toks[i + 2].kind == "id" else m[i + 1]
+                if _scan(b0 + 1, m[b0], sh or (s > 0 and any(nm == root for nm, _ in _pattern_ids(toks, i + 2, pe, m, is_ts)))): return True
+                i = m[b0] + 1; continue
+            if bare and t.val == "function":
+                if s > 0 and (ni := i + 1 + (i + 1 < e and toks[i + 1].val == "*")) < e and toks[ni].kind == "id" and toks[ni].val == root: sh = True
+                if (cb := _extract_cb(toks, i, e, m, is_ts)) is not None:
+                    if _scan(cb[0], cb[1], sh or root in cb[3]): return True
+                    i = cb[2]; continue
+            if bare and t.val in ("Object", "Reflect") and i + 4 < e and toks[i + 1].val in (".", "?.") and toks[i + 2].kind == "id" and toks[i + 2].val in (_EACH_MUT_OBJ_METHODS if t.val == "Object" else _EACH_REFLECT_METHODS) and toks[i + 3].val == "(" and i + 3 in m and _each_obj_mut_unsafe(toks, i + 2, i + 3, m, is_ts, root): return True
+            if bare and t.val in _EACH_GLOBAL_OBJS and (ge := _each_gchain(toks, i, e, root)) is not None:
+                prev, (k, has_each) = (toks[i - 1].val if i > s else ""), ge
+                if (prev in ("delete", "++", "--") and (has_each or k >= e or toks[k].val not in (".", "?.", "["))) or (k < e and toks[k].val in _INC_ASSIGN_OPS): return True
+            if not sh and bare and t.val == root:
+                prev, nxt = (toks[i - 1].val if i > s else ""), (toks[i + 1].val if i + 1 < e else "")
+                k2 = (i + 3) if i + 2 < e and nxt in (".", "?.") and toks[i + 2].kind == "id" and toks[i + 2].val == "each" else ((i + 4 + (nxt == "?.")) if i + 3 + (nxt == "?.") < e and toks[i + 1 + (nxt == "?.")].val == "[" and _plain_str_lit(toks[i + 2 + (nxt == "?.")]) == "each" and toks[i + 3 + (nxt == "?.")].val == "]" else -1)
+                if prev in ("delete", "++", "--") or nxt in _INC_ASSIGN_OPS or (k2 >= 0 and (prev == "delete" or (k2 < e and toks[k2].val in _INC_ASSIGN_OPS))): return True
+            i += 1
+        return False
+    return _scan(0, len(toks), False)
+def _has_inner_shadow(toks: list[Tok], bs: int, be: int, m: dict[int, int], rm: dict[int, int], is_ts: bool, var: str) -> bool:
+    k = bs
+    while k < be:
+        t = toks[k]; bare = t.kind == "id" and _is_bare(toks, k)
+        if bare and t.val in ("const", "let", "var") and k + 1 < be and toks[k + 1].val != ":":
+            j = k + 1
+            while j < be:
+                is_pat = toks[j].val in ("{", "[") and j in m and m[j] < be
+                if not is_pat and toks[j].kind != "id": break
+                pe = m[j] + 1 if is_pat else j + 1
+                if any(nm == var for nm, _ in _pattern_ids(toks, j, pe, m, is_ts)): return True
+                q = _skip_type(toks, pe, be, m, is_ts, ("=", ";", ",", "}"))
+                re_ = _stmt_rhs_end(toks, q + 1, be, m, is_ts) if q + 1 < be and toks[q].val == "=" else q
+                if re_ < be and toks[re_].val == ",": j = re_ + 1; continue
+                break
+        elif bare and t.val in ("function", "class"):
+            ni = k + 1 + (k + 1 < be and toks[k + 1].val == "*")
+            if ni < be and toks[ni].kind == "id" and toks[ni].val == var: return True
+        elif bare and t.val == "catch" and k + 1 < be and toks[k + 1].val == "(" and k + 1 in m and m[k + 1] < be:
+            ce = m[k + 1]; pe = _skip_type(toks, k + 2, ce, m, is_ts, (")",)) if k + 2 < ce and toks[k + 2].kind == "id" else ce
+            if any(nm == var for nm, _ in _pattern_ids(toks, k + 2, pe, m, is_ts)): return True
+        if t.val == "{" and (fps := _fn_body_params(toks, k, bs, be, m, rm, is_ts)) is not None and var in fps: return True
+        if _is_arrow_start(toks, k, bs, be, m, is_ts) and (cb := _extract_cb(toks, k, be, m, is_ts, True)) is not None and var in _cb_shadow_params(toks, k, be, cb, m, is_ts): return True
+        k += 1
+    return False
+def _parse_each_spec(toks: list[Tok], hdr_idx: int, m: dict[int, int], is_ts: bool) -> tuple[str, tuple[tuple[tuple[str, object], list[Tok]], ...]] | None:
+    t = toks[hdr_idx]
+    if t.kind != "id" or t.val not in ("it", "test") or not _is_bare(toks, hdr_idx): return None
+    j, each_span, each_cnt = hdr_idx + 1, None, 0
+    while j + 1 < len(toks) and toks[j].val == "." and toks[j + 1].kind == "id":
+        mod = toks[j + 1].val
+        if mod == "describe" or mod not in _TEST_MODS: return None
+        if mod == "each":
+            each_cnt += 1
+            if each_cnt > 1 or j + 2 >= len(toks) or toks[j + 2].val != "(" or (j + 2) not in m: return None
+            each_span = (j + 2, m[j + 2])
+        j += 2
+        if mod in _CALL_MODS and j < len(toks):
+            j = (m[j] + 1) if toks[j].val == "(" and j in m else (_skip_tpl(toks, j, m) if toks[j].kind in ("tpl", "str") and toks[j].val.startswith("`") else j)
+    if each_cnt != 1 or each_span is None: return None
+    eargs = _arg_bounds(toks, each_span[0], each_span[1], m, is_ts)
+    if len(eargs) != 1: return None
+    rhs = _unwrap(toks[eargs[0][0] : eargs[0][1]])
+    if is_ts and len(rhs) >= 3 and rhs[-2].kind == "id" and rhs[-2].val == "as" and rhs[-1].kind == "id" and rhs[-1].val == "const": rhs = _unwrap(rhs[:-2])
+    if not _wrap_eq(rhs, "[", "]") or not (inner := rhs[1:-1]): return None
+    elems: list[tuple[tuple[str, object], list[Tok]]] = []
+    parts = _split_top(inner, frozenset({","}))
+    for idx, (a, b) in enumerate(parts):
+        if a == b and idx == len(parts) - 1: continue
+        if a >= b or inner[a].val == "..." or (lv := _lit_val(el := _unwrap(inner[a:b]))) is None: return None
+        elems.append((lv, el))
+    if not elems: return None
+    j = skip_generic(toks, j) if is_ts and j < len(toks) and toks[j].val == "<" else j
+    if j >= len(toks) or toks[j].val != "(" or j not in m or not (cargs := _arg_bounds(toks, j, m[j], m, is_ts)) or len(cargs) < 2: return None
+    hit = next(((cargs[idx], c) for idx in (1, 2) if idx < len(cargs) and (c := _extract_cb(toks, *cargs[idx], m, is_ts))), None)
+    if hit is None: return None
+    (ca, cb_end), _cb = hit
+    p0 = ca + (ca < cb_end and toks[ca].kind == "id" and toks[ca].val == "async")
+    if p0 < cb_end and toks[p0].kind == "id" and toks[p0].val == "function":
+        p0 += 1
+        if p0 < cb_end and toks[p0].val == "*": return None
+        if p0 < cb_end and toks[p0].kind == "id": p0 += 1
+    if p0 < cb_end and toks[p0].val == "(" and p0 in m:
+        ip = toks[p0 + 1 : m[p0]]
+        if not ip or ip[0].kind != "id" or ip[0].val == "this": return None
+        if len(ip) > 1:
+            if not is_ts or len(ip) < 3 or ip[1].val != ":": return None
+            d = 0
+            for x in ip[2:]:
+                if x.val == "..." or (d == 0 and x.val in ("=", ",")): return None
+                d += (x.val in "([{") - (x.val in ")]}")
+        pname = ip[0].val
+    elif p0 < cb_end and toks[p0].kind == "id" and p0 + 1 < cb_end and toks[p0 + 1].val == "=>":
+        pname = toks[p0].val
+    else: return None
+    return (pname, tuple(elems))
 def _sim_subst(expr: list[Tok], env: dict[str, list[Tok]]) -> list[Tok]:
     if not env: return expr
     out: list[Tok] = []; stk: list[str] = []
@@ -2174,6 +2354,13 @@ def _scan_ts_tampering_moves(
         return (base_m[0] + er + em, base_m[1] + eth, st, sl, wk, base_m[5], tt, eq, ra, om_, no, mc_, nm_, base_m[13])
     unmatched: dict[tuple[tuple[str, str], ...], list[str]] = {}; [unmatched.setdefault(v[3], []).append(nq) for nq, v in new_t.items() if nq not in old_t]
     out, del_moves, add_moves, matched, renames, used_for = [], [], [], {q for q in old_t if q in new_t}, {}, set()
+    used_each: set[tuple[str, int]] = set(); each_matched: set[str] = set(); each_spec_cache: dict[str, tuple[str, tuple[tuple[tuple[str, object], list[Tok]], ...]] | None] = {}
+    each_sh_cache: dict[tuple[str, str], bool] = {}; each_mut_cache: dict[str, bool] = {}; each_rm = {v: k for k, v in nm.items()}
+    each_cands: dict[tuple[str, ...], list[str]] = {}
+    for nq, nv in new_t.items():
+        if nq in old_t or (nm_ := new_meta.get(nq)) is None or nm_[1] is not None: continue
+        if (spec := _parse_each_spec(ntoks, new_th[nq][1], nm, is_ts)) is not None:
+            each_spec_cache[nq] = spec; each_cands.setdefault(nv[5], []).append(nq)
     sf_cache: list[tuple[tuple[frozenset[str], frozenset[str], frozenset[str]], tuple[frozenset[str], frozenset[str], frozenset[str]]] | None] = [None]
     def _match_for_of(oq: str, opref: tuple[str, ...]) -> tuple[str, dict[str, list[Tok]]] | None:
         if (om_ := old_meta.get(oq)) is None or (otitle := om_[0][2]) is None: return None
@@ -2185,11 +2372,34 @@ def _scan_ts_tampering_moves(
                 if _for_var_body_ok(ntoks, nv[0][0], nv[0][1], nm, is_ts, fvar, lit, cb_params):
                     used_for.add((nq, eidx)); return nq, {fvar: el_toks}
         return None
+    def _match_it_each(opref: tuple[str, ...], obs: int, obe: int, old_cb_params: tuple[str, ...]) -> tuple[str, dict[str, list[Tok]]] | None:
+        if old_cb_params or not (cands := each_cands.get(opref)): return None
+        osig_n = tuple(_sig_tok_pair(t) for t in otoks[obs:obe])
+        for nq in cands:
+            if nq in matched and nq not in each_matched: continue
+            hdr_idx = new_th[nq][1]; hdr_root = ntoks[hdr_idx].val
+            if hdr_root in new_encl[nq]: continue
+            if hdr_root not in each_mut_cache: each_mut_cache[hdr_root] = _each_root_unsafe(ntoks, nm, each_rm, is_ts, hdr_root)
+            if each_mut_cache[hdr_root] or _redecl_at_hdr(ntoks, nm, each_rm, is_ts, hdr_idx, hdr_root): continue
+            spec = each_spec_cache[nq]
+            if spec is None: continue
+            pname, elems = spec; nbs, nbe = new_t[nq][0]
+            if (sk := (nq, pname)) not in each_sh_cache:
+                each_sh_cache[sk] = _has_inner_shadow(ntoks, nbs, nbe, nm, each_rm, is_ts, pname)
+            if each_sh_cache[sk]: continue
+            for eidx, (lit, el_toks) in enumerate(elems):
+                if (nq, eidx) in used_each or not _for_var_body_ok(ntoks, nbs, nbe, nm, is_ts, pname, lit, set()): continue
+                if tuple(_sig_tok_pair(t) for t in _sim_subst(ntoks[nbs:nbe], {pname: el_toks})) == osig_n:
+                    used_each.add((nq, eidx)); each_matched.add(nq)
+                    if (ub := unmatched.get(new_t[nq][3])) is not None and nq in ub: ub.remove(nq)
+                    return nq, {pname: el_toks}
+        return None
     for oq, ((obs, obe), osk_t, ohdr_ok, osig, ohln, opref, _, _, _, _, ousk_t, _, ocsig) in old_t.items():
         oa, ora, os_, _, ow, osk, ot, _, o_alt, o_obj, o_non_obj, o_mc, o_nth, obusk = _h_add(otoks, om, obs, obe, old_th, oq, _body_metrics(otoks, obs, obe, om, is_ts, st_roots=old_st, skip_env=old_th[oq][3], cb_params=old_th[oq][2][1], cb_is_async=old_th[oq][2][0]), st_roots=old_st); ousk = obusk + ousk_t; osk += osk_t
         extra_env: dict[str, list[Tok]] | None = None
         if (nq := oq if oq in new_t else (b.pop(0) if (b := unmatched.get(osig)) else None)) is None:
             if (fh := _match_for_of(oq, opref)) is not None: nq, extra_env = fh
+            elif (eh := _match_it_each(opref, obs, obe, old_th[oq][2][1])) is not None: nq, extra_env = eh
             else:
                 if oa + ora > 0:
                     f = Finding(RuleId.ASSERTION_DELETED, Severity.ERROR, path, ohln, f"deleted test '{oq}' (asserts={oa} throws={ora})", oq)
