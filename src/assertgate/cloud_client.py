@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib, http.client, json, math, re, urllib.error, urllib.parse, urllib.request
+import hashlib, json, re, urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from assertgate import __version__
+from assertgate import _http
+from assertgate._http import HTTPClientError
 from assertgate.models import CloudPolicyBundle
 from assertgate.rules.policy_rules import parse_policy_bundle
 
@@ -15,7 +16,7 @@ MAX_POLICY_RESPONSE_BYTES, MAX_RECEIPT_SUMMARY_BYTES = 140_000, 16_384
 MAX_RECEIPT_PAYLOAD_BYTES, MAX_RECEIPT_RESPONSE_BYTES = 20_480, 16_384
 _MAX_SAFE_INT = (1 << 53) - 1
 _HEX64_RE, _SHA_RE = re.compile(r"^[0-9a-f]{64}$"), re.compile(r"^[0-9a-f]{7,64}$")
-_CTRL_RE, _WS_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]"), re.compile(r"[\s\x00-\x1f\x7f]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _RECEIPT_STATUSES, _FAIL_MODES = frozenset({"pass", "fail", "warn"}), frozenset({"open", "closed"})
 _HASH_KEYS = frozenset({"diff_sha256", "receipt_sha256"})
 _COUNT_KEYS = frozenset({
@@ -25,37 +26,12 @@ _COUNT_KEYS = frozenset({
 
 
 @dataclass
-class CloudClientError(RuntimeError):
+class CloudClientError(HTTPClientError):
     """Error raised when communicating with or validating AssertGate Cloud."""
-
-    message: str
-    status: int | None = None
-    retryable: bool = False
-
-    def __str__(self) -> str: return self.message
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl): return None
-
-
-_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 def _normalize_base_url(base_url: str) -> str:
-    raw = base_url.strip() if isinstance(base_url, str) else ""
-    if not raw or _WS_CTRL_RE.search(raw):
-        raise ValueError("base_url must be a non-empty URL without whitespace or control chars")
-    parsed = urllib.parse.urlsplit(raw)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
-        raise ValueError("base_url must be a clean http or https URL without credentials, query, or fragment")
-    return raw.rstrip("/")
-
-
-def _validate_api_key(api_key: str) -> str:
-    if not isinstance(api_key, str) or not api_key or not api_key.isascii() or _WS_CTRL_RE.search(api_key):
-        raise ValueError("api_key must be a non-empty ASCII token without whitespace")
-    return api_key
+    return _http.validate_url(base_url, "base_url").rstrip("/")
 
 
 def _validate_repo(repo: str) -> str:
@@ -66,7 +42,7 @@ def _validate_repo(repo: str) -> str:
 
 
 def _validate_options(timeout: float, fail_mode: str) -> None:
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0 or fail_mode not in _FAIL_MODES:
+    if not _http.is_valid_timeout(timeout) or fail_mode not in _FAIL_MODES:
         raise ValueError("timeout must be positive/finite and fail_mode must be 'open' or 'closed'")
 
 
@@ -107,30 +83,14 @@ def build_receipt_payload(repo: str, pr_number: int, head_sha: str, status: str,
 
 
 def _request_json(method: str, url: str, api_key: str, body: bytes | None, timeout: float, max_bytes: int, ok_statuses: frozenset[int]) -> dict[str, object]:
-    headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json", "User-Agent": f"assertgate/{__version__}", "Connection": "close"}
-    if body is not None: headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    try:
-        with _OPENER.open(req, timeout=timeout) as resp: status, raw = int(resp.getcode()), resp.read(max_bytes + 1)
-    except urllib.error.HTTPError as exc:
-        status = int(exc.code); exc.close()
-        raise CloudClientError(f"AssertGate Cloud returned HTTP {status}", status=status, retryable=status == 429 or 500 <= status <= 599) from exc
-    except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
-        raise CloudClientError(f"AssertGate Cloud request failed: {type(exc).__name__}", retryable=True) from exc
-    if status not in ok_statuses:
-        raise CloudClientError(f"AssertGate Cloud returned unexpected HTTP {status}", status=status, retryable=status == 429 or 500 <= status <= 599)
-    if len(raw) > max_bytes: raise CloudClientError("AssertGate Cloud response exceeded size limit", status=status, retryable=False)
-    try: parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc: raise CloudClientError("AssertGate Cloud returned invalid JSON", status=status, retryable=False) from exc
-    if not isinstance(parsed, dict): raise CloudClientError("AssertGate Cloud response must be a JSON object", status=status, retryable=False)
-    return parsed
+    return _http.request_json(method, url, api_key, body, timeout, max_bytes, ok_statuses, error_type=CloudClientError, endpoint_name="AssertGate Cloud", service_name="AssertGate Cloud")
 
 
 def fetch_holdout_policy(base_url: str, api_key: str, repo: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS, fail_mode: str = "closed") -> CloudPolicyBundle | None:
     """Fetch and validate an out-of-repo holdout policy bundle for repo."""
     _validate_options(timeout, fail_mode)
     url = f"{_normalize_base_url(base_url)}/v1/policy/bundle?{urllib.parse.urlencode({'repo': _validate_repo(repo)})}"
-    token = _validate_api_key(api_key)
+    token = _http.validate_api_key(api_key)
     try:
         payload = _request_json("GET", url, token, None, timeout, MAX_POLICY_RESPONSE_BYTES, frozenset({200}))
         raw_policy = payload.get("policy")
@@ -148,7 +108,7 @@ def fetch_holdout_policy(base_url: str, api_key: str, repo: str, *, timeout: flo
 def post_signed_receipt(base_url: str, api_key: str, receipt_hash_payload: Mapping[str, object], *, timeout: float = DEFAULT_TIMEOUT_SECONDS, fail_mode: str = "closed") -> dict[str, object] | None:
     """Upload a validated hash-and-count-only verification receipt."""
     _validate_options(timeout, fail_mode)
-    url, token, body = f"{_normalize_base_url(base_url)}/v1/receipts", _validate_api_key(api_key), _validate_receipt_payload(receipt_hash_payload)
+    url, token, body = f"{_normalize_base_url(base_url)}/v1/receipts", _http.validate_api_key(api_key), _validate_receipt_payload(receipt_hash_payload)
     try:
         return _request_json("POST", url, token, body, timeout, MAX_RECEIPT_RESPONSE_BYTES, frozenset({200, 201}))
     except CloudClientError as exc:
