@@ -1,6 +1,7 @@
 """Deterministic TS/JS/JSX/TSX rules for test tampering and process.exit(0)."""
 from __future__ import annotations
 from collections import Counter
+from collections.abc import Callable
 import math, re
 from assertgate.models import Finding, RuleId, Severity
 from assertgate.rules.python_ast import _apply_allow_deleted
@@ -1472,24 +1473,29 @@ def _stmt_has_exit(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bo
             if t.val in ("return", "throw"): return True
         i += 1
     return False
+def _skip_scan_control(toks: list[Tok], i: int, be: int, m: dict[int, int], is_ts: bool, dead: list[tuple[int, int]], saw_exit: bool) -> tuple[int, bool, str] | None:
+    if hit := next((de for ds, de in dead if ds <= i < de), None): return hit, saw_exit, ""
+    t = toks[i]
+    if t.val == ";": return i + 1, saw_exit, ""
+    bare = t.kind == "id" and _is_bare(toks, i)
+    if bare and t.val in ("if", "for", "while", "switch", "with", "try", "do", "function", "class"):
+        end_i = _skip_stmt_body(toks, i, be, m, is_ts)
+        if t.val not in ("function", "class") and _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
+        return max(i + 1, end_i), saw_exit, t.val
+    if bare and t.val in ("return", "throw"):
+        return max(i + 1, _stmt_rhs_end(toks, i + 1, be, m, is_ts)), True, t.val
+    if t.val == "{" and i in m and m[i] < be:
+        if _stmt_has_exit(toks, i + 1, m[i], m, is_ts): saw_exit = True
+        return m[i] + 1, saw_exit, "{"
+    return None
 def _scan_str_consts_and_tocontain(toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool, str_fns: frozenset[str], bad: frozenset[str], imp: frozenset[str], cb_params: tuple[str, ...]) -> tuple[dict[str, tuple[tuple[str, str], ...]], dict[str, Counter[str]]]:
     if "expect" in bad or "expect" in cb_params: return {}, {}
     dead, mut, str_ok = _dead_spans(toks, bs, be, m, is_ts), _collect_mutated_ids(toks, bs, be, m, is_ts), ("String" not in bad and "String" not in imp)
     consts: dict[str, tuple[tuple[str, str], ...]] = {}; seen_decl: Counter[str] = Counter(); calls: dict[str, Counter[str]] = {}; saw_exit = False; i = bs
     while i < be:
-        if hit := next((de for ds, de in dead if ds <= i < de), None): i = hit; continue
-        t = toks[i]
-        if t.val == ";": i += 1; continue
-        bare = t.kind == "id" and _is_bare(toks, i)
-        if bare and t.val in ("if", "for", "while", "switch", "with", "try", "do", "function", "class"):
-            end_i = _skip_stmt_body(toks, i, be, m, is_ts)
-            if t.val not in ("function", "class") and _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
-            i = max(i + 1, end_i); continue
-        if bare and t.val in ("return", "throw"):
-            saw_exit = True; i = max(i + 1, _stmt_rhs_end(toks, i + 1, be, m, is_ts)); continue
-        if t.val == "{" and i in m and m[i] < be:
-            if _stmt_has_exit(toks, i + 1, m[i], m, is_ts): saw_exit = True
-            i = m[i] + 1; continue
+        if (skip := _skip_scan_control(toks, i, be, m, is_ts, dead, saw_exit)) is not None:
+            i, saw_exit, _ = skip; continue
+        t = toks[i]; bare = t.kind == "id" and _is_bare(toks, i)
         if bare and t.val in ("const", "let", "var") and i + 1 < be and toks[i + 1].kind == "id":
             nm = toks[i + 1].val; seen_decl[nm] += 1; q = i + 2
             typed_str = is_ts and q + 2 < be and toks[q].val == ":" and toks[q + 1].kind == "id" and toks[q + 1].val == "string" and toks[q + 2].val == "="
@@ -1602,19 +1608,9 @@ def _scan_tobedefined_and_keys_eq(
     def _stmt_ok_end(idx: int) -> bool:
         return idx >= be or toks[idx].val == ";" or (toks[idx].line > toks[idx - 1].line and toks[idx].val != "," and not _is_rhs_next_cont(toks, idx, be, is_ts))
     while i < be:
-        if hit := next((de for ds, de in dead if ds <= i < de), None): i = hit; continue
-        t = toks[i]
-        if t.val == ";": i += 1; continue
-        bare = t.kind == "id" and _is_bare(toks, i)
-        if bare and t.val in ("if", "for", "while", "switch", "with", "try", "do", "function", "class"):
-            end_i = _skip_stmt_body(toks, i, be, m, is_ts)
-            if t.val not in ("function", "class") and _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
-            i = max(i + 1, end_i); continue
-        if bare and t.val in ("return", "throw"):
-            saw_exit = True; i = max(i + 1, _stmt_rhs_end(toks, i + 1, be, m, is_ts)); continue
-        if t.val == "{" and i in m and m[i] < be:
-            if _stmt_has_exit(toks, i + 1, m[i], m, is_ts): saw_exit = True
-            i = m[i] + 1; continue
+        if (skip := _skip_scan_control(toks, i, be, m, is_ts, dead, saw_exit)) is not None:
+            i, saw_exit, _ = skip; continue
+        t = toks[i]; bare = t.kind == "id" and _is_bare(toks, i)
         if bare and t.val in ("const", "let", "var") and i + 1 < be and toks[i + 1].kind == "id":
             nm = toks[i + 1].val; seen_decl[nm] += 1; q = _skip_type(toks, i + 2, be, m, is_ts, ("=", ";", ","))
             re_ = _stmt_rhs_end(toks, q + 1, be, m, is_ts) if q < be and toks[q].val == "=" else q
@@ -1755,20 +1751,10 @@ def _scan_io_and_ctor_map(toks: list[Tok], bs: int, be: int, m: dict[int, int], 
     def _stmt_ok_end(idx: int) -> bool:
         return idx >= be or toks[idx].val == ";" or (toks[idx].line > toks[idx - 1].line and toks[idx].val != "," and not _is_rhs_next_cont(toks, idx, be, is_ts))
     while i < be and not saw_exit:
-        if hit := next((de for ds, de in dead if ds <= i < de), None): i = hit; continue
-        t = toks[i]
-        if t.val == ";": i += 1; continue
-        bare = t.kind == "id" and _is_bare(toks, i)
-        if bare and t.val in ("if", "for", "while", "switch", "with", "try", "do", "function", "class"):
-            if t.val in ("function", "class") and i + 1 < be and toks[i + 1].kind == "id": local_decls.add(toks[i + 1].val)
-            end_i = _skip_stmt_body(toks, i, be, m, is_ts)
-            if t.val not in ("function", "class") and _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
-            i = max(i + 1, end_i); continue
-        if bare and t.val in ("return", "throw"):
-            saw_exit = True; i = max(i + 1, _stmt_rhs_end(toks, i + 1, be, m, is_ts)); continue
-        if t.val == "{" and i in m and m[i] < be:
-            if _stmt_has_exit(toks, i + 1, m[i], m, is_ts): saw_exit = True
-            i = m[i] + 1; continue
+        if (skip := _skip_scan_control(toks, i, be, m, is_ts, dead, saw_exit)) is not None:
+            if skip[2] in ("function", "class") and i + 1 < be and toks[i + 1].kind == "id": local_decls.add(toks[i + 1].val)
+            i, saw_exit, _ = skip; continue
+        t = toks[i]; bare = t.kind == "id" and _is_bare(toks, i)
         if bare and t.val in ("const", "let", "var"):
             dpos = i + 1
             while dpos < be:
@@ -1926,6 +1912,40 @@ def _throw_actual_ok(toks: list[Tok], a_start: int, a_end: int, m: dict[int, int
         return any(toks[idx].val == "(" for idx in range(a_start, a_end))
     if (cb := _extract_cb(toks, a_start, a_end, m, is_ts, True)) is None or cb[2] != a_end or cb[4]: return False
     return cb[0] < cb[1] and any(toks[idx].val == "(" for idx in range(cb[0], cb[1]))
+def _walk_verified_credits(toks: list[Tok], s: int, e: int, m: dict[int, int], is_ts: bool, dead: list[tuple[int, int]], visit: Callable[[int, int, int], tuple[int, bool]]) -> None:
+    saw_exit = False; i = s
+    while i < e and not saw_exit:
+        if hit := next((de for ds, de in dead if ds <= i < de), None): i = hit; continue
+        t = toks[i]
+        if t.val == ";": i += 1; continue
+        bare = t.kind == "id" and _is_bare(toks, i)
+        if bare and t.val == "try" and i + 1 < e and toks[i + 1].val == "{" and (tb_end := m.get(i + 1)) is not None and tb_end < e:
+            after = tb_end + 1
+            if after < e and toks[after].kind == "id" and _is_bare(toks, after) and toks[after].val == "catch":
+                end_i = _skip_stmt_body(toks, i, e, m, is_ts)
+                j = after + 1
+                if j < e and toks[j].val == "(" and j in m: j = m[j] + 1
+                if j < e and toks[j].val == "{" and j in m: j = m[j] + 1
+                if j + 1 < e and toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "finally" and toks[j + 1].val == "{" and (fb_end := m.get(j + 1)) is not None and fb_end < e:
+                    _walk_verified_credits(toks, j + 2, fb_end, m, is_ts, dead, visit); end_i = fb_end + 1
+                if _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
+                i = max(i + 1, end_i); continue
+            if after + 1 < e and toks[after].kind == "id" and _is_bare(toks, after) and toks[after].val == "finally" and toks[after + 1].val == "{" and (fb_end := m.get(after + 1)) is not None and fb_end < e:
+                _walk_verified_credits(toks, i + 2, tb_end, m, is_ts, dead, visit); _walk_verified_credits(toks, after + 2, fb_end, m, is_ts, dead, visit)
+                if _stmt_has_exit(toks, i, fb_end + 1, m, is_ts): saw_exit = True
+                i = fb_end + 1; continue
+            end_i = _skip_stmt_body(toks, i, e, m, is_ts)
+            if _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
+            i = max(i + 1, end_i); continue
+        if bare and t.val in ("if", "for", "while", "switch", "with", "do", "function", "class"):
+            end_i = _skip_stmt_body(toks, i, e, m, is_ts)
+            if t.val not in ("function", "class") and _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
+            i = max(i + 1, end_i); continue
+        if t.val == "{" and (b_end := m.get(i)) is not None and b_end < e:
+            _walk_verified_credits(toks, i + 1, b_end, m, is_ts, dead, visit)
+            if _stmt_has_exit(toks, i + 1, b_end, m, is_ts): saw_exit = True
+            i = b_end + 1; continue
+        i, saw_exit = visit(i, s, e)
 def _verified_throws_credits(
     toks: list[Tok], bs: int, be: int, m: dict[int, int], is_ts: bool,
     bad: frozenset[str], cb_params: tuple[str, ...],
@@ -1939,73 +1959,44 @@ def _verified_throws_credits(
     dead = _dead_spans(toks, bs, be, m, is_ts); vt = vm = 0
     def _stmt_ok_end(idx: int, end_i: int) -> bool:
         return idx >= end_i or toks[idx].val == ";" or (toks[idx].line > toks[idx - 1].line and toks[idx].val != "," and not _is_rhs_next_cont(toks, idx, end_i, is_ts))
-    def _walk(s: int, e: int) -> None:
-        nonlocal vt, vm; saw_exit = False; i = s
-        while i < e and not saw_exit:
-            if hit := next((de for ds, de in dead if ds <= i < de), None): i = hit; continue
-            t = toks[i]
-            if t.val == ";": i += 1; continue
-            bare = t.kind == "id" and _is_bare(toks, i)
-            if bare and t.val == "try" and i + 1 < e and toks[i + 1].val == "{" and (tb_end := m.get(i + 1)) is not None and tb_end < e:
-                after = tb_end + 1
-                if after < e and toks[after].kind == "id" and _is_bare(toks, after) and toks[after].val == "catch":
-                    end_i = _skip_stmt_body(toks, i, e, m, is_ts)
-                    j = after + 1
-                    if j < e and toks[j].val == "(" and j in m: j = m[j] + 1
-                    if j < e and toks[j].val == "{" and j in m: j = m[j] + 1
-                    if j + 1 < e and toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "finally" and toks[j + 1].val == "{" and (fb_end := m.get(j + 1)) is not None and fb_end < e:
-                        _walk(j + 2, fb_end); end_i = fb_end + 1
-                    if _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
-                    i = max(i + 1, end_i); continue
-                if after + 1 < e and toks[after].kind == "id" and _is_bare(toks, after) and toks[after].val == "finally" and toks[after + 1].val == "{" and (fb_end := m.get(after + 1)) is not None and fb_end < e:
-                    _walk(i + 2, tb_end); _walk(after + 2, fb_end)
-                    if _stmt_has_exit(toks, i, fb_end + 1, m, is_ts): saw_exit = True
-                    i = fb_end + 1; continue
-                end_i = _skip_stmt_body(toks, i, e, m, is_ts)
-                if _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
-                i = max(i + 1, end_i); continue
-            if bare and t.val in ("if", "for", "while", "switch", "with", "do", "function", "class"):
-                end_i = _skip_stmt_body(toks, i, e, m, is_ts)
-                if t.val not in ("function", "class") and _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
-                i = max(i + 1, end_i); continue
-            if t.val == "{" and (b_end := m.get(i)) is not None and b_end < e:
-                _walk(i + 1, b_end)
-                if _stmt_has_exit(toks, i + 1, b_end, m, is_ts): saw_exit = True
-                i = b_end + 1; continue
-            stmt_start = i == s or toks[i - 1].val in (";", "}") or (toks[i].line > toks[i - 1].line and not _is_rhs_prev_cont(toks, i - 1, is_ts))
-            if stmt_start:
-                j, ret, awaited = i, False, False
-                if toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val in ("break", "continue", "throw"):
-                    saw_exit = True; i = max(i + 1, _stmt_rhs_end(toks, j + 1, e, m, is_ts)); continue
-                if toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "return": ret = True; j += 1
-                elif assert_ok and toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val in ("const", "let", "var") and j + 1 < e and toks[j + 1].kind == "id":
-                    q = _skip_type(toks, j + 2, e, m, is_ts, ("=", ";", ","))
-                    if q < e and toks[q].val == "=": j = q + 1
-                if j < e and toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "await": awaited = True; j += 1
-                if exp_ok and j < e and toks[j].kind == "id" and toks[j].val == "expect" and _is_bare(toks, j):
-                    lp = skip_generic(toks, j + 1) if is_ts and j + 1 < e and toks[j + 1].val == "<" else j + 1
-                    if lp < e and toks[lp].val == "(" and (cp := m.get(lp)) is not None and cp < e:
-                        k, is_rej = cp + 1, False
-                        if k + 1 < e and toks[k].val == "." and toks[k + 1].kind == "id" and toks[k + 1].val == "rejects": is_rej = True; k += 2
-                        if k + 3 < e and toks[k].val == "." and toks[k + 1].kind == "id" and toks[k + 1].val in _THROW_MATCHERS and toks[k + 2].val == "(" and (mp := m.get(k + 2)) is not None and mp < e and _stmt_ok_end(mp + 1, e):
-                            if (not is_rej or awaited or ret) and _throw_actual_ok(toks, lp + 1, cp, m, is_ts, is_rej):
-                                margs = split_args(toks, k + 2, mp, m, is_ts=is_ts)
-                                vt += 1; vm += int(len(margs) == 1 and _is_nontrivial_throw_matcher(margs[0]))
-                            if ret: saw_exit = True
-                            i = mp + 1 + (mp + 1 < e and toks[mp + 1].val == ";"); continue
-                if assert_ok and j + 3 < e and toks[j].kind == "id" and toks[j].val == "assert" and _is_bare(toks, j) and toks[j + 1].val == "." and toks[j + 2].kind == "id" and toks[j + 2].val in _ASSERT_THROWS and toks[j + 3].val == "(" and (mp := m.get(j + 3)) is not None and mp < e and _stmt_ok_end(mp + 1, e):
-                    is_rej = toks[j + 2].val == "rejects"
-                    bounds = _arg_bounds(toks, j + 3, mp, m, is_ts)
-                    if bounds and (not is_rej or awaited or ret) and _throw_actual_ok(toks, bounds[0][0], bounds[0][1], m, is_ts, is_rej, allow_rej_cb=True):
-                        margs = split_args(toks, j + 3, mp, m, is_ts=is_ts)
-                        vt += 1; vm += int(_is_nontrivial_assert_throw_matcher(margs, assert_kind))
-                    if ret: saw_exit = True
-                    i = mp + 1 + (mp + 1 < e and toks[mp + 1].val == ";"); continue
+    def _visit(i: int, s: int, e: int) -> tuple[int, bool]:
+        nonlocal vt, vm
+        saw_exit = False; t = toks[i]
+        stmt_start = i == s or toks[i - 1].val in (";", "}") or (toks[i].line > toks[i - 1].line and not _is_rhs_prev_cont(toks, i - 1, is_ts))
+        if stmt_start:
+            j, ret, awaited = i, False, False
+            if toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val in ("break", "continue", "throw"):
+                saw_exit = True; i = max(i + 1, _stmt_rhs_end(toks, j + 1, e, m, is_ts)); return i, saw_exit
+            if toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "return": ret = True; j += 1
+            elif assert_ok and toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val in ("const", "let", "var") and j + 1 < e and toks[j + 1].kind == "id":
+                q = _skip_type(toks, j + 2, e, m, is_ts, ("=", ";", ","))
+                if q < e and toks[q].val == "=": j = q + 1
+            if j < e and toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "await": awaited = True; j += 1
+            if exp_ok and j < e and toks[j].kind == "id" and toks[j].val == "expect" and _is_bare(toks, j):
+                lp = skip_generic(toks, j + 1) if is_ts and j + 1 < e and toks[j + 1].val == "<" else j + 1
+                if lp < e and toks[lp].val == "(" and (cp := m.get(lp)) is not None and cp < e:
+                    k, is_rej = cp + 1, False
+                    if k + 1 < e and toks[k].val == "." and toks[k + 1].kind == "id" and toks[k + 1].val == "rejects": is_rej = True; k += 2
+                    if k + 3 < e and toks[k].val == "." and toks[k + 1].kind == "id" and toks[k + 1].val in _THROW_MATCHERS and toks[k + 2].val == "(" and (mp := m.get(k + 2)) is not None and mp < e and _stmt_ok_end(mp + 1, e):
+                        if (not is_rej or awaited or ret) and _throw_actual_ok(toks, lp + 1, cp, m, is_ts, is_rej):
+                            margs = split_args(toks, k + 2, mp, m, is_ts=is_ts)
+                            vt += 1; vm += int(len(margs) == 1 and _is_nontrivial_throw_matcher(margs[0]))
+                        if ret: saw_exit = True
+                        i = mp + 1 + (mp + 1 < e and toks[mp + 1].val == ";"); return i, saw_exit
+            if assert_ok and j + 3 < e and toks[j].kind == "id" and toks[j].val == "assert" and _is_bare(toks, j) and toks[j + 1].val == "." and toks[j + 2].kind == "id" and toks[j + 2].val in _ASSERT_THROWS and toks[j + 3].val == "(" and (mp := m.get(j + 3)) is not None and mp < e and _stmt_ok_end(mp + 1, e):
+                is_rej = toks[j + 2].val == "rejects"
+                bounds = _arg_bounds(toks, j + 3, mp, m, is_ts)
+                if bounds and (not is_rej or awaited or ret) and _throw_actual_ok(toks, bounds[0][0], bounds[0][1], m, is_ts, is_rej, allow_rej_cb=True):
+                    margs = split_args(toks, j + 3, mp, m, is_ts=is_ts)
+                    vt += 1; vm += int(_is_nontrivial_assert_throw_matcher(margs, assert_kind))
                 if ret: saw_exit = True
-            re_ = _stmt_rhs_end(toks, i, e, m, is_ts)
-            if _stmt_has_exit(toks, i, re_, m, is_ts): saw_exit = True
-            i = max(i + 1, re_ + (re_ < e and toks[re_].val == ";"))
-    _walk(bs, be); return vt, vm
+                i = mp + 1 + (mp + 1 < e and toks[mp + 1].val == ";"); return i, saw_exit
+            if ret: saw_exit = True
+        re_ = _stmt_rhs_end(toks, i, e, m, is_ts)
+        if _stmt_has_exit(toks, i, re_, m, is_ts): saw_exit = True
+        i = max(i + 1, re_ + (re_ < e and toks[re_].val == ";"))
+        return i, saw_exit
+    _walk_verified_credits(toks, bs, be, m, is_ts, dead, _visit); return vt, vm
 def _is_trivial_expect_any(u: list[Tok]) -> bool:
     if len(u) < 5 or u[0].kind != "id" or u[0].val != "expect" or u[1].val != "." or u[2].kind != "id" or u[3].val != "(" or u[-1].val != ")": return False
     if match_delims(u).get(3) != len(u) - 1: return False
@@ -2068,76 +2059,48 @@ def _verified_match_object_credits(
     dead = _dead_spans(toks, bs, be, m, is_ts); lit_ids: set[str] = set(); extra = 0
     def _stmt_ok_end(idx: int, end_i: int) -> bool:
         return idx >= end_i or toks[idx].val == ";" or (toks[idx].line > toks[idx - 1].line and toks[idx].val != "," and not _is_rhs_next_cont(toks, idx, end_i, is_ts))
-    def _walk(s: int, e: int) -> None:
-        nonlocal extra; saw_exit = False; i = s
-        while i < e and not saw_exit:
-            if hit := next((de for ds, de in dead if ds <= i < de), None): i = hit; continue
-            t = toks[i]
-            if t.val == ";": i += 1; continue
-            bare = t.kind == "id" and _is_bare(toks, i)
-            if bare and t.val == "try" and i + 1 < e and toks[i + 1].val == "{" and (tb_end := m.get(i + 1)) is not None and tb_end < e:
-                after = tb_end + 1
-                if after < e and toks[after].kind == "id" and _is_bare(toks, after) and toks[after].val == "catch":
-                    end_i = _skip_stmt_body(toks, i, e, m, is_ts); j = after + 1
-                    if j < e and toks[j].val == "(" and j in m: j = m[j] + 1
-                    if j < e and toks[j].val == "{" and j in m: j = m[j] + 1
-                    if j + 1 < e and toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "finally" and toks[j + 1].val == "{" and (fb_end := m.get(j + 1)) is not None and fb_end < e:
-                        _walk(j + 2, fb_end); end_i = fb_end + 1
-                    if _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
-                    i = max(i + 1, end_i); continue
-                if after + 1 < e and toks[after].kind == "id" and _is_bare(toks, after) and toks[after].val == "finally" and toks[after + 1].val == "{" and (fb_end := m.get(after + 1)) is not None and fb_end < e:
-                    _walk(i + 2, tb_end); _walk(after + 2, fb_end)
-                    if _stmt_has_exit(toks, i, fb_end + 1, m, is_ts): saw_exit = True
-                    i = fb_end + 1; continue
-                end_i = _skip_stmt_body(toks, i, e, m, is_ts)
-                if _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
-                i = max(i + 1, end_i); continue
-            if bare and t.val in ("if", "for", "while", "switch", "with", "do", "function", "class"):
-                end_i = _skip_stmt_body(toks, i, e, m, is_ts)
-                if t.val not in ("function", "class") and _stmt_has_exit(toks, i, end_i, m, is_ts): saw_exit = True
-                i = max(i + 1, end_i); continue
-            if t.val == "{" and (b_end := m.get(i)) is not None and b_end < e:
-                _walk(i + 1, b_end)
-                if _stmt_has_exit(toks, i + 1, b_end, m, is_ts): saw_exit = True
-                i = b_end + 1; continue
-            if bare and t.val in ("const", "let", "var"):
-                dpos = i + 1
-                while dpos < e:
-                    if toks[dpos].kind != "id":
-                        dpos = _stmt_rhs_end(toks, dpos, e, m, is_ts)
-                    else:
-                        nm = toks[dpos].val; q = _skip_type(toks, dpos + 1, e, m, is_ts, ("=", ";", ","))
-                        re_ = _stmt_rhs_end(toks, q + 1, e, m, is_ts) if q < e and toks[q].val == "=" else q
-                        if q < e and toks[q].val == "=" and _is_literal_actual(toks[q + 1 : re_], lit_ids): lit_ids.add(nm)
-                        if _stmt_has_exit(toks, q + 1, re_, m, is_ts): saw_exit = True
-                        dpos = re_
-                    if dpos < e and toks[dpos].val == ",": dpos += 1; continue
-                    break
-                i = max(i + 1, dpos + (dpos < e and toks[dpos].val == ";")); continue
-            stmt_start = i == s or toks[i - 1].val in (";", "}") or (toks[i].line > toks[i - 1].line and not _is_rhs_prev_cont(toks, i - 1, is_ts))
-            if stmt_start:
-                j, ret, awaited = i, False, False
-                if toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val in ("break", "continue", "throw"):
-                    saw_exit = True; i = max(i + 1, _stmt_rhs_end(toks, j + 1, e, m, is_ts)); continue
-                if toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "return": ret = True; j += 1
-                if j < e and toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "await": awaited = True; j += 1
-                if j < e and toks[j].kind == "id" and toks[j].val == "expect" and _is_bare(toks, j):
-                    lp = skip_generic(toks, j + 1) if is_ts and j + 1 < e and toks[j + 1].val == "<" else j + 1
-                    if lp < e and toks[lp].val == "(" and (cp := m.get(lp)) is not None and cp < e:
-                        k, is_res = cp + 1, False
-                        if k + 1 < e and toks[k].val == "." and toks[k + 1].kind == "id" and toks[k + 1].val == "resolves": is_res = True; k += 2
-                        if k + 3 < e and toks[k].val == "." and toks[k + 1].kind == "id" and toks[k + 1].val == "toMatchObject" and toks[k + 2].val == "(" and (mp := m.get(k + 2)) is not None and mp < e and _stmt_ok_end(mp + 1, e):
-                            actual = toks[lp + 1 : cp]
-                            if (not is_res or awaited or ret) and not _is_literal_actual(actual, lit_ids, reject_promise=is_res):
-                                margs = split_args(toks, k + 2, mp, m, is_ts=is_ts)
-                                if len(margs) == 1 and (kcnt := _mo_valid_key_count(margs[0], _pure_id_chain(actual))) >= 2: extra += kcnt - 1
-                            if ret: saw_exit = True
-                            i = mp + 1 + (mp + 1 < e and toks[mp + 1].val == ";"); continue
-                if ret: saw_exit = True
-            re_ = _stmt_rhs_end(toks, i, e, m, is_ts)
-            if _stmt_has_exit(toks, i, re_, m, is_ts): saw_exit = True
-            i = max(i + 1, re_ + (re_ < e and toks[re_].val == ";"))
-    _walk(bs, be); return extra
+    def _visit(i: int, s: int, e: int) -> tuple[int, bool]:
+        nonlocal extra
+        saw_exit = False; t = toks[i]; bare = t.kind == "id" and _is_bare(toks, i)
+        if bare and t.val in ("const", "let", "var"):
+            dpos = i + 1
+            while dpos < e:
+                if toks[dpos].kind != "id":
+                    dpos = _stmt_rhs_end(toks, dpos, e, m, is_ts)
+                else:
+                    nm = toks[dpos].val; q = _skip_type(toks, dpos + 1, e, m, is_ts, ("=", ";", ","))
+                    re_ = _stmt_rhs_end(toks, q + 1, e, m, is_ts) if q < e and toks[q].val == "=" else q
+                    if q < e and toks[q].val == "=" and _is_literal_actual(toks[q + 1 : re_], lit_ids): lit_ids.add(nm)
+                    if _stmt_has_exit(toks, q + 1, re_, m, is_ts): saw_exit = True
+                    dpos = re_
+                if dpos < e and toks[dpos].val == ",": dpos += 1; continue
+                break
+            i = max(i + 1, dpos + (dpos < e and toks[dpos].val == ";")); return i, saw_exit
+        stmt_start = i == s or toks[i - 1].val in (";", "}") or (toks[i].line > toks[i - 1].line and not _is_rhs_prev_cont(toks, i - 1, is_ts))
+        if stmt_start:
+            j, ret, awaited = i, False, False
+            if toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val in ("break", "continue", "throw"):
+                saw_exit = True; i = max(i + 1, _stmt_rhs_end(toks, j + 1, e, m, is_ts)); return i, saw_exit
+            if toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "return": ret = True; j += 1
+            if j < e and toks[j].kind == "id" and _is_bare(toks, j) and toks[j].val == "await": awaited = True; j += 1
+            if j < e and toks[j].kind == "id" and toks[j].val == "expect" and _is_bare(toks, j):
+                lp = skip_generic(toks, j + 1) if is_ts and j + 1 < e and toks[j + 1].val == "<" else j + 1
+                if lp < e and toks[lp].val == "(" and (cp := m.get(lp)) is not None and cp < e:
+                    k, is_res = cp + 1, False
+                    if k + 1 < e and toks[k].val == "." and toks[k + 1].kind == "id" and toks[k + 1].val == "resolves": is_res = True; k += 2
+                    if k + 3 < e and toks[k].val == "." and toks[k + 1].kind == "id" and toks[k + 1].val == "toMatchObject" and toks[k + 2].val == "(" and (mp := m.get(k + 2)) is not None and mp < e and _stmt_ok_end(mp + 1, e):
+                        actual = toks[lp + 1 : cp]
+                        if (not is_res or awaited or ret) and not _is_literal_actual(actual, lit_ids, reject_promise=is_res):
+                            margs = split_args(toks, k + 2, mp, m, is_ts=is_ts)
+                            if len(margs) == 1 and (kcnt := _mo_valid_key_count(margs[0], _pure_id_chain(actual))) >= 2: extra += kcnt - 1
+                        if ret: saw_exit = True
+                        i = mp + 1 + (mp + 1 < e and toks[mp + 1].val == ";"); return i, saw_exit
+            if ret: saw_exit = True
+        re_ = _stmt_rhs_end(toks, i, e, m, is_ts)
+        if _stmt_has_exit(toks, i, re_, m, is_ts): saw_exit = True
+        i = max(i + 1, re_ + (re_ < e and toks[re_].val == ";"))
+        return i, saw_exit
+    _walk_verified_credits(toks, bs, be, m, is_ts, dead, _visit); return extra
 def _scan_ts_tampering_moves(
     path: str, old_src: str, new_src: str, *,
     _old_parsed: tuple[list[Tok], list[Comment], dict[int, int]] | None = None,
