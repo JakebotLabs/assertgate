@@ -5,7 +5,7 @@
 Live 30-day developer signal scan (`last30days` + GitHub breakout-repo miner, window `30` days):
 - **Breakout practitioner pain:** Teams running autonomous coding agents (Claude Code, Codex, Cursor, Gemini) are hitting silent test tampering in pull requests: agents pass CI by rewriting assertions to `assert result is not None`, adding `@pytest.mark.skip` / `.skip`, replacing real behavior checks with `mock.assert_called_once()`, or slipping `if (process.env.NODE_ENV === "test")` into production code.
 - **Recent breakout category signals:** Single-language anti-cheat hooks and AI PR review tools (`HamiltonBongani35/qodo-gen`, `JaviCKP/greenlight`, `NAMAN-VERMA-02/wirecheck`, `ducquocai/quoc-studio`) confirm immediate demand for zero-dependency CI gates, while none combine polyglot Python + TypeScript/JavaScript + GitHub Actions YAML analysis, `12,000`-PR empirical false-positive calibration, and out-of-repo cryptographic `pinned_test_hashes`.
-- **Winning hook format on HN and X:** Lead sentence states the exact failure mode prevented and the `12,000`-PR / `1,200`-mutation numbers with zero marketing adjectives; X pairs a silent dark-mode chalkboard before/after diff loop (`30` seconds) that reads cleanly while muted.
+- **Winning hook format on HN and X:** Lead sentence states the exact failure mode prevented and the `12,000`-PR / `1,200`-mutation numbers with zero marketing adjectives; X pairs a silent Steel and Blueprint real GitHub PR-diff and check-annotation capture (`30` seconds) that reads cleanly while muted.
 
 ## 1. Positioning One-Liner
 
@@ -43,9 +43,9 @@ The CLI and Action are free, MIT-licensed, and make `0` network calls by default
 
 Happy to share details on the TS/JS delimiter-matched structural analyzer or the false-positive edge cases we hit across the `60`-repo corpus.
 
-## 3. X Thread and Silent Video Storyboard
+## 3. X Thread and Real PR-Diff Capture Video
 
-**Post 1 (with silent dark-mode chalkboard video loop, muted-readable):**
+**Post 1 (with `30`-second Steel and Blueprint real GitHub PR-diff and live sandbox `.mp4` capture, muted-readable):**
 AI coding agents love green CI. When a fix is hard, they weaken the test instead.
 
 We built AssertGate v1.0.0 (MIT): a `49.3ms` deterministic PR gate for Python, TS/JS, and GitHub Actions YAML.
@@ -57,11 +57,11 @@ Tested on `12,000` real OSS PRs (`60` repos) + `1,200` tamper mutations:
 
 Live browser diff sandbox: https://assertgate.com
 
-**Storyboard beats for attached chalkboard `.mp4` (`30` seconds, silent-first):**
-- `0s-5s`: Agent PR turns red -> agent edits `assert total == 100` to `assert total is not None` -> CI turns fake green.
-- `5s-15s`: AssertGate diffs base vs head AST in `49.3ms` -> flags `assertion_weakened`, `mock_only_theater`, `skip_added`, and `src_test_backdoor`.
-- `15s-21s`: Scoreboard draws `12,000` real PRs (`60` repos), `99.08%` tamper recall, `0.92%` Bug-FP.
-- `21s-30s`: `pip install assertgate` / `uses: JakebotLabs/assertgate@v1` / `https://assertgate.com`.
+**Scene breakdown for attached real-software `.mp4` capture (`30` seconds, silent-first, zero cartoon animation):**
+- Scene `1`: Real GitHub Pull Request diff where an agent weakens an exact numeric payout assertion to `is not None` so standard `pytest` turns fake green.
+- Scene `2`: Kinetic zoom onto the failing GitHub Check annotation (`AG-TAMP-001`, `49.3ms` scan, `0` LLM tokens) and out-of-repo SHA-256 `pinned_test_hashes` vault mismatch blocking merge.
+- Scene `3`: Live browser capture of `https://assertgate.com` Steel and Blueprint interactive diff scanner catching mock-only theater and `src/` test backdoors while passing clean refactors.
+- Scene `4`: `uses: JakebotLabs/assertgate@v1` + `pip install assertgate` + `12,000`-PR / `99.08%` recall / `0.92%` Bug-FP empirical summary card.
 
 **Post 2 (open-source repo + architecture):**
 Why an LLM reviewer alone is not enough for agent PRs:
@@ -95,7 +95,7 @@ A PR gate that cries wolf on legitimate test refactors gets uninstalled on day `
 
 ### Reproducible smoke receipts on release candidate `ad725900060c`
 - `quickstart_cli`: `python -m assertgate --repo-dir . --base HEAD~1 --head HEAD --format json && python benchmarks/run_benchmark.py --json` -> exit `0` (`N=50` synthetic fixture corpus: `25` TP, `0` FP, `25` TN, `0` FN, `100%` recall in `0.07s`, `500`-line diff in `0.0256s`).
-- `quickstart_action`: `python -m pytest tests/test_action.py -k test_action_metadata_and_self_scan -q` -> exit `0` (`1` passed in `0.31s`; `413` passed on `ubuntu-latest`).
+- `quickstart_action`: `python -m pytest tests/test_action.py -k test_action_metadata_and_self_scan -q` -> exit `0` (`1` passed in `0.31s`; `411` passed on `ubuntu-latest`).
 - `interactive_demo`: `https://assertgate.com` (`HTTP 200`), with `assertgate.dev` and `assertgate.ai` returning `HTTP 301` to `https://assertgate.com`.
 
 GitHub (MIT): `https://github.com/JakebotLabs/assertgate`
@@ -125,11 +125,11 @@ Install `uses: JakebotLabs/assertgate@v1` in under `60` seconds. Scans Python (`
 
 ## 7. T3 Execution Checklist
 
-- Merge Phase 4A OIDC PyPI workflow PR on `JakebotLabs/assertgate` so `.github/workflows/publish-pypi.yml` and `.github/workflows/release-gate.yml` are active on `main`.
+- Merge Phase 4A OIDC PyPI workflow PR (`JakebotLabs/assertgate#122`) first so `.github/workflows/publish-pypi.yml`, `.github/workflows/release-gate.yml`, and `scripts/check_release_packet.py` are on `main`, then rebase this PR onto that `main` head, switch `namespaces.pypi.mode` to `oidc_trusted_publisher` (`.github/workflows/publish-pypi.yml`), and advance `candidate_sha` + `dry_runs[*].head_sha` to that exact `main` commit (`publish-pypi.yml` checks out the tag at `.` and `main` at `_release_meta` so `v1.0.0` tagged on `candidate_sha` validates against the merged packet on `main`).
 - Obtain mapped-reviewer Primitive-1 claim-truth `APPROVED` on this Launch Packet PR (`JakebotLabs/assertgate#123`), projecting the T3 Launch Approval Card onto Director Desk.
-- Upon Director `director-authorized` T3 GO:
-  1. Run interactive workstation Cloudflare deploy (`provision_cloudflare.py day1 --api-base https://api.assertgate.com`) applying D1 migration `0002` and deploying `assertgate-api` + `assertgate` Pages.
+- Upon Director `director-authorized` T3 GO and merge of `JakebotLabs/assertgate#123`:
+  1. Run interactive workstation Cloudflare deploy (`provision_cloudflare.py day1 --api-base https://api.assertgate.com`) applying D1 migration `0002` and deploying `assertgate-api` + Steel and Blueprint `assertgate` Pages.
   2. Run Stripe Live `$99/mo` provisioning (`provision_stripe.py`) and record `$0` 100%-off coupon checkout + one-time key claim + revoke receipt.
-  3. Complete `@assertgate` X signup in the open browser session.
-  4. Run `python -m team_process release-tag --packet docs/releases/v1.0.0/release-packet.json --floating-major` to push `v1.0.0` + `v1`, create the GitHub Release, and trigger OIDC PyPI `1.0.0` publish.
+  3. Verify `@assertgate` X Steel and Blueprint profile (`https://x.com/assertgate`, already live and populated) ahead of publishing Post `1` with the `30`-second real PR-diff `.mp4` capture.
+  4. Run `python -m team_process release-tag --packet docs/releases/v1.0.0/release-packet.json --notes-file docs/releases/v1.0.0/release-notes.md --floating-major` to push `v1.0.0` + `v1` on `candidate_sha`, create the public GitHub Release using `release-notes.md` (keeping internal ops out of public release notes), and trigger OIDC PyPI `1.0.0` publish.
   5. Stamp `T0` in Director Desk `release-funnels.json` and track daily funnel checkpoints at `T0+7d`, `T0+14d` (`>=1` stranger sub gate), `T0+21d`, and `T0+28d` / `T0+30d` (`>=5` stranger subs gate).

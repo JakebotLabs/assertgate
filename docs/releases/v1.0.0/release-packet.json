@@ -38,8 +38,7 @@
       {
         "name": "x:@assertgate",
         "url": "https://x.com/assertgate",
-        "mode": "deferred_t0",
-        "reason": "Handle verified unclaimed pre-T0; account signup staged in Director browser session ahead of T0 announcement."
+        "mode": "live_owned"
       }
     ]
   },
@@ -51,6 +50,10 @@
     {
       "path": "CHANGELOG.md",
       "forbid_substrings": ["Pending N=50", "Unreleased"]
+    },
+    {
+      "path": "docs/releases/v1.0.0/release-notes.md",
+      "forbid_substrings": ["Pending N=50", "Director Desk", "provision_cloudflare", "provision_stripe", "release-funnels.json"]
     }
   ],
   "claims": [
@@ -125,7 +128,7 @@
       "head_sha": "ad725900060cc28f01914e881a89bfd7737c5e8f",
       "command": "python -m pytest tests/test_action.py -k test_action_metadata_and_self_scan -q",
       "exit_code": 0,
-      "evidence_ref": "1 passed in 0.31s (composite action metadata, SHA-pinned steps, and self-scan clean; 413 passed on ubuntu-latest CI)"
+      "evidence_ref": "1 passed in 0.31s (composite action metadata, SHA-pinned steps, and self-scan clean; 411 passed on ubuntu-latest CI)"
     },
     {
       "kind": "interactive_demo",
