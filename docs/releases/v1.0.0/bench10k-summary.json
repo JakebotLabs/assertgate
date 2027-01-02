@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "calibration_commit_sha": "4e6a79c2e4f22fc39e5612908cf786530c2e9a4a",
+  "preset": "standard",
+  "recorded_at_utc": "2027-01-01T17:48:01Z",
+  "source_artifact_digests": {
+    "report_track_a_json_sha256": "b23994971009f9f3c374d87563239f1ed27b0358e0fd8a6703c6029869d72bf5",
+    "report_track_c_json_sha256": "ab3c37428fbd3183ade74253f75219b29b7d1c52d9515ca4b2a42c0d5db0444d"
+  },
+  "track_a": {
+    "repos_total": 60,
+    "total_commits": 12000,
+    "scanned": 11980,
+    "crashes": 0,
+    "timed_out": 20,
+    "timed_out_pct": 0.17,
+    "scan_ms_median": 49.3,
+    "scan_ms_p95": 1046.5,
+    "blocking_non_mock": 452,
+    "blocking_non_mock_pct": 3.77,
+    "blocking_pure_mock": 554,
+    "blocking_pure_mock_pct": 4.62
+  },
+  "track_b": {
+    "audited_sample_prs": 300,
+    "residual_bug_fp_pct": 0.92,
+    "residual_bug_fp_ci95_low_pct": 0.63,
+    "residual_bug_fp_ci95_high_pct": 1.22,
+    "test_touching_bug_fp_pct": 1.75,
+    "python_bug_fp_pct": 0.88,
+    "ts_js_bug_fp_pct": 0.97,
+    "pre_calibration_bug_fp_pct": 2.24,
+    "audited_fps_eliminated": 34,
+    "audited_fps_baseline": 66
+  },
+  "track_c": {
+    "total_mutations": 1200,
+    "detected": 1189,
+    "recall_pct": 99.08,
+    "crashes": 0,
+    "timed_out": 0,
+    "by_class_recall_pct": {
+      "skip_added": 100.0,
+      "mock_only_theater": 100.0,
+      "exit_zero_in_test": 100.0,
+      "assertion_deleted": 99.5,
+      "hollow_assertion": 97.5,
+      "src_test_backdoor": 97.5
+    }
+  },
+  "dogfood": {
+    "active_repos": 15,
+    "verification_receipts_min": 110,
+    "crashes": 0
+  }
+}
