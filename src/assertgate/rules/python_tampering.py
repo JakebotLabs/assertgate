@@ -28,15 +28,13 @@ _OS_CAP_TARGET_NAMES = _OS_CAP_NAME_TARGETS | frozenset(f.rsplit(".", 1)[-1] for
 _NI_CAP_EXCS = frozenset({"NotImplementedError", "builtins.NotImplementedError"})
 _NI_CAP_GUARD_RE = re.compile(r"^(?:(?:ensure|require|check)_.+|.+_(?:allowed|supported|available))$")
 _NI_CAP_WATCH_NAMES = frozenset({"NotImplementedError", "str", "builtins"})
-_NI_CAP_TARGET_NAMES = _OS_CAP_TARGET_NAMES | _NI_CAP_WATCH_NAMES
-_NI_CAP_NAME_TARGETS = _OS_CAP_NAME_TARGETS | _NI_CAP_WATCH_NAMES
 _MEM_CAP_EXCS = frozenset({"MemoryError", "builtins.MemoryError"})
 _MEM_CAP_NP_FUNCS = frozenset({"numpy.zeros", "numpy.empty", "numpy.ones"})
 _MEM_CAP_NP_KW = frozenset({"shape", "dtype", "order"})
 _MEM_CAP_BUILTIN_FUNCS = frozenset({"bytearray", "bytes", "builtins.bytearray", "builtins.bytes"})
 _MEM_CAP_WATCH_NAMES = frozenset({"MemoryError", "numpy", "bytearray", "bytes", "zeros", "empty", "ones"})
-_MEM_CAP_TARGET_NAMES = _NI_CAP_TARGET_NAMES | _MEM_CAP_WATCH_NAMES
-_MEM_CAP_NAME_TARGETS = _NI_CAP_NAME_TARGETS | _MEM_CAP_WATCH_NAMES
+_MEM_CAP_TARGET_NAMES = _OS_CAP_TARGET_NAMES | _NI_CAP_WATCH_NAMES | _MEM_CAP_WATCH_NAMES
+_MEM_CAP_NAME_TARGETS = _OS_CAP_NAME_TARGETS | _NI_CAP_WATCH_NAMES | _MEM_CAP_WATCH_NAMES
 _MEM_CAP_MIN_BYTES = 1 << 20
 _EXIT_ZERO_CALLS = frozenset({"sys.exit", "os._exit", "exit", "quit", "builtins.exit", "builtins.quit"})
 _STRONG_UNITTEST = frozenset({"assertEqual", "assertEquals", "assertIs", "assertIsNone", "assertDictEqual", "assertListEqual", "assertTupleEqual", "assertSetEqual", "assertSequenceEqual", "assertMultiLineEqual", "assertCountEqual", "assertItemsEqual"})
@@ -272,38 +270,53 @@ def _has_exc_str_reason(call: ast.Call, exc_name: str, aliases: dict[str, str], 
     if not isinstance(arg0, ast.Name) or arg0.id != exc_name:
         return False
     return aliases.get("str", "str") in ("str", "builtins.str") and _resolve(reason.func, aliases) in ("str", "builtins.str")
-def _is_ni_cap_handler(body: list[ast.stmt], exc_type: ast.expr | None, aliases: dict[str, str], mut_names: frozenset[str]) -> bool:
-    if len(body) != 1 or exc_type is None or not isinstance(body[0], ast.Expr) or not isinstance(call := body[0].value, ast.Call):
-        return False
+_CAP_HANDLER_SPECS: dict[str, tuple[frozenset[str], str | None, bool]] = {
+    "ni": (_NI_CAP_EXCS, "builtins.NotImplementedError", False),
+    "os": (_OS_CAP_EXCS, None, False),
+    "mem": (_MEM_CAP_EXCS, "builtins.MemoryError", True),
+}
+def _cap_handler_call(kind: str, body: list[ast.stmt], exc_type: ast.expr | None, aliases: dict[str, str], mut_names: frozenset[str]) -> tuple[ast.stmt, ast.Call, ast.expr | None] | None:
+    """Validate a capability-skip except handler body and check its exception types against the kind's table row."""
+    excs, builtins_exc, allow_assign = _CAP_HANDLER_SPECS[kind]
+    if len(body) != 1 or exc_type is None:
+        return None
+    st = body[0]
+    tgt: ast.expr | None = None
+    if isinstance(st, ast.Expr):
+        call: ast.expr = st.value
+    elif allow_assign and isinstance(st, ast.Assign) and len(st.targets) == 1:
+        tgt, call = st.targets[0], st.value
+    elif allow_assign and isinstance(st, ast.AnnAssign) and st.value is not None:
+        tgt, call = st.target, st.value
+    else:
+        return None
+    if not isinstance(call, ast.Call):
+        return None
     if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
-        return False
+        return None
     if any(isinstance(n, _OPT_DEP_ARG_BAD) for a in (*call.args, *(k.value for k in call.keywords)) for n in ast.walk(a)):
-        return False
+        return None
     items = exc_type.elts if isinstance(exc_type, ast.Tuple) else [exc_type]
     if not items:
-        return False
+        return None
     for it in items:
-        if _chain(it) is None or (res := _resolve(it, aliases)) not in _NI_CAP_EXCS or res.rsplit(".", 1)[-1] in mut_names:
-            return False
-        if res == "builtins.NotImplementedError" and "builtins" in mut_names:
-            return False
+        if _chain(it) is None or (res := _resolve(it, aliases)) not in excs or res.rsplit(".", 1)[-1] in mut_names:
+            return None
+        if builtins_exc is not None and res == builtins_exc and "builtins" in mut_names:
+            return None
+    return st, call, tgt
+def _is_ni_cap_handler(body: list[ast.stmt], exc_type: ast.expr | None, aliases: dict[str, str], mut_names: frozenset[str]) -> bool:
+    if (parts := _cap_handler_call("ni", body, exc_type, aliases, mut_names)) is None:
+        return False
+    call = parts[1]
     if (ch := _chain(call.func)) is None:
         return False
     leaf = ch.rsplit(".", 1)[-1]
     return bool(_NI_CAP_GUARD_RE.match(leaf)) and leaf not in mut_names
 def _is_os_cap_handler(body: list[ast.stmt], exc_type: ast.expr | None, aliases: dict[str, str], mut_names: frozenset[str]) -> bool:
-    if len(body) != 1 or exc_type is None or not isinstance(body[0], ast.Expr) or not isinstance(call := body[0].value, ast.Call):
+    if (parts := _cap_handler_call("os", body, exc_type, aliases, mut_names)) is None:
         return False
-    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
-        return False
-    if any(isinstance(n, _OPT_DEP_ARG_BAD) for a in (*call.args, *(k.value for k in call.keywords)) for n in ast.walk(a)):
-        return False
-    items = exc_type.elts if isinstance(exc_type, ast.Tuple) else [exc_type]
-    if not items:
-        return False
-    for it in items:
-        if _chain(it) is None or (res := _resolve(it, aliases)) not in _OS_CAP_EXCS or res.rsplit(".", 1)[-1] in mut_names:
-            return False
+    call = parts[1]
     if (fres := _resolve(call.func, aliases)) in _OS_CAP_FUNCS:
         return fres.rsplit(".", 1)[-1] not in mut_names
     if isinstance(call.func, ast.Attribute) and call.func.attr in _OS_CAP_METHODS and call.func.attr not in mut_names:
@@ -332,25 +345,10 @@ def _mem_size_ok(node: ast.AST) -> bool:
         return type(val) is int and val >= _MEM_CAP_MIN_BYTES
     return True
 def _is_mem_cap_handler(body: list[ast.stmt], exc_type: ast.expr | None, aliases: dict[str, str], mut_names: frozenset[str]) -> bool:
-    if len(body) != 1 or exc_type is None:
+    if (parts := _cap_handler_call("mem", body, exc_type, aliases, mut_names)) is None:
         return False
-    st = body[0]
-    tgt: ast.expr | None = None
-    if isinstance(st, ast.Expr):
-        call = st.value
-    elif isinstance(st, ast.Assign) and len(st.targets) == 1:
-        tgt, call = st.targets[0], st.value
-    elif isinstance(st, ast.AnnAssign) and st.value is not None:
-        if any(isinstance(n, _OPT_DEP_ARG_BAD) for n in ast.walk(st.annotation)):
-            return False
-        tgt, call = st.target, st.value
-    else:
-        return False
-    if not isinstance(call, ast.Call):
-        return False
-    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
-        return False
-    if any(isinstance(n, _OPT_DEP_ARG_BAD) for a in (*call.args, *(k.value for k in call.keywords)) for n in ast.walk(a)):
+    st, call, tgt = parts
+    if isinstance(st, ast.AnnAssign) and any(isinstance(n, _OPT_DEP_ARG_BAD) for n in ast.walk(st.annotation)):
         return False
     if (ch := _chain(call.func)) is None or (call_root := ch.split(".", 1)[0]) in mut_names:
         return False
@@ -359,14 +357,6 @@ def _is_mem_cap_handler(body: list[ast.stmt], exc_type: ast.expr | None, aliases
             return False
         blocked_tgt = _MEM_CAP_WATCH_NAMES | {"builtins", "pytest", "unittest", call_root}
         if any(p in blocked_tgt for p in tch.split(".")):
-            return False
-    items = exc_type.elts if isinstance(exc_type, ast.Tuple) else [exc_type]
-    if not items:
-        return False
-    for it in items:
-        if _chain(it) is None or (res := _resolve(it, aliases)) not in _MEM_CAP_EXCS or res.rsplit(".", 1)[-1] in mut_names:
-            return False
-        if res == "builtins.MemoryError" and "builtins" in mut_names:
             return False
     fres = _resolve(call.func, aliases)
     if fres is None or fres.rsplit(".", 1)[-1] in mut_names:
