@@ -45,7 +45,8 @@ def _match_same_kind_rewrite(ms: _Sig, hit_w: set[str], avail_add: Counter[_Sig]
         if cnt > 0 and cand[0] == ms[0] and len(cand[1]) >= len(ms[1]) and len(set(cand[1])) == len(cand[1]) and hit_w <= set(cand[1]):
             if all(v <= old_asym[k] for k, v in _asym_cnt(cand).items()): return cand
     return None
-_Sig, _ExitKey = tuple[str, tuple[str, ...]], tuple[str, tuple[str, ...], str]
+_Sig = tuple[str, tuple[str, ...]]
+_ExitKey = tuple[str, tuple[str, ...], str]
 _CondSig = tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
 _ForCtx = tuple[str, tuple[tuple[tuple[str, object], list[Tok]], ...]]
 _ObjMap = dict[str, "str | _ObjMap"]; _ObjMeta = tuple[str, str, str, _ObjMap]
@@ -1233,7 +1234,7 @@ def _fc_check_roots(roots: set[str], old_fc: dict[str, object], new_fc: dict[str
         if nm in _FC_LIT_IDS: continue
         if nm in encl_sh: return False, False
         if nm == "process":
-            if nm in (all_t | old_fc["mut"] | new_fc["mut"]): return False, False  # type: ignore[operator]
+            if nm in (all_t | old_fc["mut"] | new_fc["mut"]): return False, False
             has_rt = True; continue
         if nm in seen or nm in bad_u: return False, False
         orhs, nrhs = old_fc["consts"].get(nm), new_fc["consts"].get(nm)  # type: ignore[attr-defined]
@@ -1241,7 +1242,7 @@ def _fc_check_roots(roots: set[str], old_fc: dict[str, object], new_fc: dict[str
         seen.add(nm)
         if len(orhs) >= 6 and orhs[0].kind == "id" and orhs[1].val == "." and orhs[2].kind == "id" and orhs[2].val in ("get", "has") and orhs[3].val == "(" and orhs[-1].val == ")" and match_delims(orhs).get(3) == len(orhs) - 1:
             mnm = orhs[0].val; om, nm_ = old_fc["lit_maps"].get(mnm), new_fc["lit_maps"].get(mnm)  # type: ignore[attr-defined]
-            if mnm in encl_sh or mnm in bad_u or om is None or om != nm_ or om[0] in (all_t | old_fc["mut"] | new_fc["mut"]): return False, False  # type: ignore[operator]
+            if mnm in encl_sh or mnm in bad_u or om is None or om != nm_ or om[0] in (all_t | old_fc["mut"] | new_fc["mut"]): return False, False
             arg_end = len(orhs) - 2 if len(orhs) > 5 and orhs[-2].val == "," else len(orhs) - 1
             ok, aroots = _fc_pure_expr(orhs[4:arg_end])
             if not ok: return False, False

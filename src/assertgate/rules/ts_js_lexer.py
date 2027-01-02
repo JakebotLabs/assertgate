@@ -17,7 +17,8 @@ _TEST_EXT_RE, _SRC_EXT_RE, _TS_EXT_RE = re.compile(r"\.(?:test|spec)\.[cm]?[jt]s
 _JSX_NAME_RE, _JSX_TXT_RE, _SKIP_DIR_SEGS, _NOISE_STEM_RE = re.compile(r"[A-Za-z_$][\w$-]*(?::[A-Za-z_$][\w$-]*|(?:\.[A-Za-z_$][\w$-]*)*)"), re.compile(r"[^<{}>]+"), frozenset({"__tests__", "tests", "test", "src"}), re.compile(r"[-_]")
 _OPEN_CLOSE, _CLOSERS, _TYPE_SEP_OPS, _GEN_FOLLOW_PUNC, _GEN_FOLLOW_OPS, _GEN_FOLLOW_KW, _TYPE_CTX_KW = {"(": ")", "[": "]", "{": "}"}, frozenset(")]}"), frozenset({"&", "|", "?", "=>"}), frozenset(",)]};:."), frozenset({"?.", "&&", "||", "??", "===", "!==", "==", "!=", "|", "&", "=", "?", "/", "=>"}), frozenset({"as", "satisfies", "extends", "implements", "instanceof", "in"}), frozenset({"as", "satisfies", "extends", "implements", ":"})
 _PREFIX_KW, _PREFIX_PUNC, _POSTFIX_OPS, _GEN_IN_OPS, _GEN_ADJ_KW = (_REGEX_KW - {"break", "continue", "debugger"}) | {"as", "satisfies", "keyof"}, frozenset("([{,;:"), frozenset(("++", "--")), _TYPE_SEP_OPS | {"<", ">", ">>", ">>>", "-"}, frozenset({"extends", "is", "in", "keyof", "typeof", "readonly", "infer", "unique", "asserts", "new", "abstract", "const", "out"})
-Tok, Comment = NamedTuple("Tok", [("kind", str), ("val", str), ("line", int), ("pos", int)]), NamedTuple("Comment", [("line", int), ("end_line", int), ("text", str), ("line_only", bool), ("pos", int)])
+Tok = NamedTuple("Tok", [("kind", str), ("val", str), ("line", int), ("pos", int)])
+Comment = NamedTuple("Comment", [("line", int), ("end_line", int), ("text", str), ("line_only", bool), ("pos", int)])
 def _paren_kw(toks: list[Tok]) -> str:
     if not toks or toks[-1].kind != "id": return ""
     if len(toks) >= 2 and toks[-1].val == "await" and toks[-2].kind == "id" and toks[-2].val == "for": return "for" if len(toks) < 3 or toks[-3].val not in (".", "?.") else ""
