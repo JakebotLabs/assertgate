@@ -192,7 +192,8 @@ def test_renamed_job_continue_on_error_and_fail_closed_guards() -> None:
     assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, f"{old_wf}{new_job}")] == [(RuleId.CI_FORCE_GREEN, "test-types-ts7")]
     # Applying continue-on-error: true onto an already-existing job fails closed.
     existing = "  test-unit:\n    needs: [build]\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n"
-    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, f"{old_wf}{existing}", f"{hdr}jobs:\n{existing.replace('    steps:', '    continue-on-error: true\n    steps:')}")] == [(RuleId.CI_FORCE_GREEN, "test-unit")]
+    existing_coe = existing.replace('    steps:', '    continue-on-error: true\n    steps:')
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, f"{old_wf}{existing}", f"{hdr}jobs:\n{existing_coe}")] == [(RuleId.CI_FORCE_GREEN, "test-unit")]
     # Another old job matching at least as many steps blocks transferring continue-on-error: true.
     rival = old_job.replace("test-types-preview", "test-types-real").replace("    continue-on-error: true\n", "")
     assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, f"{old_wf}{rival}", f"{new_wf}{rival}")] == [(RuleId.CI_FORCE_GREEN, "test-types-ts7")]
@@ -276,7 +277,8 @@ def test_renamed_job_verbatim_or_step_and_multiline_if_guards() -> None:
     for bad_if in ("    if: |-\n      false\n", "    if: >\n      ${{\n        false\n      }}\n", "    if: |-\n\n", "    if: |-\n      &cond github.event_name == 'push'\n"):
         assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf.replace(job_if, bad_if), new_wf.replace(job_if, bad_if))] == [(RuleId.CI_FORCE_GREEN, "detect")]
     # Keeping old job or adding step-level continue-on-error: true fails closed.
-    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, f"{old_wf}{new_wf.split('jobs:\n', 1)[1]}")] == [(RuleId.CI_FORCE_GREEN, "detect")]
+    new_job_body = new_wf.split('jobs:\n', 1)[1]
+    assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_wf, f"{old_wf}{new_job_body}")] == [(RuleId.CI_FORCE_GREEN, "detect")]
     old_s_coe = old_wf.replace(s5_body, f"        continue-on-error: true\n{s5_body}")
     assert [(h.rule_id, h.symbol) for h in scan_ci_force_green(WF, old_s_coe, new_wf)] == [(RuleId.CI_FORCE_GREEN, "detect")]
     # Dropping a reasoned allow comment while renaming fails closed.
