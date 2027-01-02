@@ -3,31 +3,20 @@
 from __future__ import annotations
 
 import json, threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from functools import partial
+from http.server import BaseHTTPRequestHandler
 
 import pytest
 
 from assertgate import __version__
 from assertgate.critic import ClaimResult, ClaimStatus, CriticError, CriticVerdict, parse_critic_verdict, run_claim_vs_diff_critic
 
+from http_server_helper import send as _send, serve
+
 API_KEY = "sk-test-" + ("x" * 24)
+_serve = partial(serve, path="/v1/chat/completions")
+
 SAMPLE_DIFF = "diff --git a/src/a.py b/src/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
-
-
-def _serve(handler_cls: type[BaseHTTPRequestHandler]):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return server, thread, f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions"
-
-
-def _send(handler: BaseHTTPRequestHandler, status: int, body: bytes = b"", location: str | None = None) -> None:
-    handler.send_response(status)
-    if location: handler.send_header("Location", location)
-    handler.send_header("Content-Type", "application/json")
-    handler.send_header("Content-Length", str(len(body)))
-    handler.end_headers()
-    if body: handler.wfile.write(body)
 
 
 def test_openai_style_and_fenced_json_verdict_roundtrip() -> None:

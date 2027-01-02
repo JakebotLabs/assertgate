@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-import http.client, json, math, re, urllib.error, urllib.parse, urllib.request
+import json, re
 from dataclasses import dataclass
 from enum import Enum
 
-from assertgate import __version__
+from assertgate import _http
+from assertgate._http import HTTPClientError
 
 DEFAULT_TIMEOUT_SECONDS, MAX_RESPONSE_BYTES = 30.0, 262_144
 MAX_TITLE_CHARS, MAX_BODY_CHARS, MAX_DIFF_CHARS, MAX_CLAIMS = 500, 12_000, 60_000, 100
-_CTRL_RE, _WS_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]"), re.compile(r"[\s\x00-\x1f\x7f]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
 _SYSTEM_PROMPT = (
     "You are AssertGate's adversarial claim-vs-diff critic. "
@@ -63,31 +64,16 @@ class CriticVerdict:
 
 
 @dataclass
-class CriticError(RuntimeError):
+class CriticError(HTTPClientError):
     """Error raised when invoking or validating a critic response."""
-    message: str
-    status: int | None = None
-    retryable: bool = False
-    def __str__(self) -> str: return self.message
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl): return None
-
-
-_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 def _validate_inputs(pr_title: str, pr_body: str, diff_text: str, endpoint: str, api_key: str, model: str, timeout: float) -> str:
     if not all(isinstance(v, str) for v in (pr_title, pr_body, diff_text)): raise ValueError("pr_title, pr_body, and diff_text must be strings")
-    raw_url = endpoint.strip() if isinstance(endpoint, str) else ""
-    if not raw_url or _WS_CTRL_RE.search(raw_url): raise ValueError("endpoint must be a non-empty URL without whitespace or control chars")
-    parsed = urllib.parse.urlsplit(raw_url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
-        raise ValueError("endpoint must be a clean http or https URL without credentials, query, or fragment")
-    if not isinstance(api_key, str) or not api_key or not api_key.isascii() or _WS_CTRL_RE.search(api_key): raise ValueError("api_key must be a non-empty ASCII token without whitespace")
+    raw_url = _http.validate_url(endpoint, "endpoint")
+    _http.validate_api_key(api_key)
     if not isinstance(model, str) or not model.strip() or len(model.strip()) > 128 or _CTRL_RE.search(model): raise ValueError("model must be 1..128 printable characters")
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0: raise ValueError("timeout must be a positive finite number")
+    if not _http.is_valid_timeout(timeout): raise ValueError("timeout must be a positive finite number")
     return raw_url
 
 
@@ -145,16 +131,5 @@ def run_claim_vs_diff_critic(pr_title: str, pr_body: str, diff_text: str, endpoi
     diff_part, diff_cut = _truncate(diff_text, MAX_DIFF_CHARS)
     user_payload = {"pr_title": title_text, "pr_title_truncated": title_cut, "pr_body": body_text, "pr_body_truncated": body_cut, "diff_truncated": diff_cut, "diff_text": diff_part}
     body = json.dumps({"model": clean_model, "temperature": 0, "response_format": {"type": "json_object"}, "messages": [{"role": "system", "content": _SYSTEM_PROMPT}, {"role": "user", "content": json.dumps(user_payload)}]}, separators=(",", ":")).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": f"assertgate/{__version__}", "Connection": "close"}, method="POST")
-    try:
-        with _OPENER.open(req, timeout=timeout) as resp: status, raw = int(resp.getcode()), resp.read(MAX_RESPONSE_BYTES + 1)
-    except urllib.error.HTTPError as exc:
-        status = int(exc.code); exc.close()
-        raise CriticError(f"critic endpoint returned HTTP {status}", status=status, retryable=status == 429 or 500 <= status <= 599) from exc
-    except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
-        raise CriticError(f"critic request failed: {type(exc).__name__}", retryable=True) from exc
-    if status != 200: raise CriticError(f"critic endpoint returned unexpected HTTP {status}", status=status, retryable=status == 429 or 500 <= status <= 599)
-    if len(raw) > MAX_RESPONSE_BYTES: raise CriticError("critic response exceeded size limit", status=status, retryable=False)
-    try: parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc: raise CriticError("critic endpoint returned invalid JSON", status=status, retryable=False) from exc
+    parsed = _http.request_json("POST", url, api_key, body, timeout, MAX_RESPONSE_BYTES, frozenset({200}), error_type=CriticError, endpoint_name="critic endpoint", service_name="critic")
     return parse_critic_verdict(parsed, clean_model)

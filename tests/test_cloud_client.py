@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib, json, threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import pytest
 
@@ -11,23 +11,9 @@ from assertgate import __version__
 from assertgate.cloud_client import CloudClientError, build_receipt_payload, fetch_holdout_policy, hash_repo, post_signed_receipt
 from assertgate.models import CloudPolicyBundle
 
+from http_server_helper import send as _send, serve as _serve
+
 API_KEY, DIFF_HEX = "ag_live_deadbeef_" + ("a" * 48), "0123456789abcdef" * 4
-
-
-def _serve(handler_cls: type[BaseHTTPRequestHandler]):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return server, thread, f"http://127.0.0.1:{server.server_address[1]}"
-
-
-def _send(handler: BaseHTTPRequestHandler, status: int, body: bytes = b"", location: str | None = None) -> None:
-    handler.send_response(status)
-    if location: handler.send_header("Location", location)
-    handler.send_header("Content-Type", "application/json")
-    handler.send_header("Content-Length", str(len(body)))
-    handler.end_headers()
-    if body: handler.wfile.write(body)
 
 
 def test_fetch_policy_and_receipt_roundtrip() -> None:
