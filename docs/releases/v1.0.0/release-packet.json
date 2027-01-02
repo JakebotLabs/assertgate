@@ -2,7 +2,7 @@
   "schema_version": 1,
   "product": "assertgate",
   "version": "1.0.0",
-  "candidate_sha": "ad725900060cc28f01914e881a89bfd7737c5e8f",
+  "candidate_sha": "55d2b98fa4a5485b53710af2fd4ca811d897076f",
   "namespaces": {
     "domains": [
       { "domain": "assertgate.com", "mode": "live_owned" },
@@ -11,8 +11,8 @@
     ],
     "pypi": {
       "name": "assertgate",
-      "mode": "deferred_t0",
-      "reason": "OIDC Trusted Publisher registered on PyPI for JakebotLabs/assertgate publish-pypi.yml (PR #122); initial 1.0.0 release uploads on v1.0.0 tag at T0."
+      "mode": "oidc_trusted_publisher",
+      "workflow_path": ".github/workflows/publish-pypi.yml"
     },
     "npm": {
       "name": "@assertgate",
@@ -116,24 +116,24 @@
   "dry_runs": [
     {
       "kind": "quickstart_cli",
-      "ran_at_utc": "2027-01-01T23:45:00Z",
-      "head_sha": "ad725900060cc28f01914e881a89bfd7737c5e8f",
+      "ran_at_utc": "2027-01-02T01:28:00Z",
+      "head_sha": "55d2b98fa4a5485b53710af2fd4ca811d897076f",
       "command": "python -m assertgate --repo-dir . --base HEAD~1 --head HEAD --format json && python benchmarks/run_benchmark.py --json",
       "exit_code": 0,
-      "evidence_ref": "files_scanned=7 findings=0; N=50 fixture corpus 25 TP / 0 FP / 25 TN / 0 FN (100% recall, 0% FP) in 0.07s (500-line diff 0.0256s)"
+      "evidence_ref": "files_scanned=5 findings=0; N=50 fixture corpus 25 TP / 0 FP / 25 TN / 0 FN (100% recall, 0% FP) in 0.056s (500-line diff 0.0236s)"
     },
     {
       "kind": "quickstart_action",
-      "ran_at_utc": "2027-01-01T23:45:10Z",
-      "head_sha": "ad725900060cc28f01914e881a89bfd7737c5e8f",
+      "ran_at_utc": "2027-01-02T01:28:10Z",
+      "head_sha": "55d2b98fa4a5485b53710af2fd4ca811d897076f",
       "command": "python -m pytest tests/test_action.py -k test_action_metadata_and_self_scan -q",
       "exit_code": 0,
-      "evidence_ref": "1 passed in 0.31s (composite action metadata, SHA-pinned steps, and self-scan clean; 411 passed on ubuntu-latest CI)"
+      "evidence_ref": "1 passed in 0.31s (composite action metadata, SHA-pinned steps, and self-scan clean; 414 passed on ubuntu-latest CI)"
     },
     {
       "kind": "interactive_demo",
-      "ran_at_utc": "2027-01-01T23:45:20Z",
-      "head_sha": "ad725900060cc28f01914e881a89bfd7737c5e8f",
+      "ran_at_utc": "2027-01-02T01:28:20Z",
+      "head_sha": "55d2b98fa4a5485b53710af2fd4ca811d897076f",
       "command": "curl -sS -I https://assertgate.com && curl -sS -I https://assertgate.dev/pricing?ref=hn && curl -sS -I https://assertgate.ai/demo",
       "exit_code": 0,
       "evidence_ref": "assertgate.com HTTP 200; assertgate.dev HTTP 301 -> https://assertgate.com/pricing?ref=hn; assertgate.ai HTTP 301 -> https://assertgate.com/demo"

@@ -1,4 +1,4 @@
-# AssertGate v1.0.0 Launch Packet (`ad725900060c`)
+# AssertGate v1.0.0 Launch Packet (`55d2b98fa4a5`)
 
 ## 0. Market Signal and Hook Brief
 
@@ -93,9 +93,9 @@ A PR gate that cries wolf on legitimate test refactors gets uninstalled on day `
 - Mutation recall across `1,200` injected tamper mutations: `99.08%` (`1,189` / `1,200`).
 - Scan latency: `49.3ms` median, `1046.5ms` (`1.05s`) p95, `0` crashes (`11,980` within `10s`, `20` or `0.17%` timeouts).
 
-### Reproducible smoke receipts on release candidate `ad725900060c`
-- `quickstart_cli`: `python -m assertgate --repo-dir . --base HEAD~1 --head HEAD --format json && python benchmarks/run_benchmark.py --json` -> exit `0` (`N=50` synthetic fixture corpus: `25` TP, `0` FP, `25` TN, `0` FN, `100%` recall in `0.07s`, `500`-line diff in `0.0256s`).
-- `quickstart_action`: `python -m pytest tests/test_action.py -k test_action_metadata_and_self_scan -q` -> exit `0` (`1` passed in `0.31s`; `411` passed on `ubuntu-latest`).
+### Reproducible smoke receipts on release candidate `55d2b98fa4a5`
+- `quickstart_cli`: `python -m assertgate --repo-dir . --base HEAD~1 --head HEAD --format json && python benchmarks/run_benchmark.py --json` -> exit `0` (`N=50` synthetic fixture corpus: `25` TP, `0` FP, `25` TN, `0` FN, `100%` recall).
+- `quickstart_action`: `python -m pytest tests/test_action.py -k test_action_metadata_and_self_scan -q` -> exit `0` (`1` passed locally; full CI matrix green on `ubuntu-latest`).
 - `interactive_demo`: `https://assertgate.com` (`HTTP 200`), with `assertgate.dev` and `assertgate.ai` returning `HTTP 301` to `https://assertgate.com`.
 
 GitHub (MIT): `https://github.com/JakebotLabs/assertgate`
@@ -125,11 +125,11 @@ Install `uses: JakebotLabs/assertgate@v1` in under `60` seconds. Scans Python (`
 
 ## 7. T3 Execution Checklist
 
-- Merge Phase 4A OIDC PyPI workflow PR (`JakebotLabs/assertgate#122`) first so `.github/workflows/publish-pypi.yml`, `.github/workflows/release-gate.yml`, and `scripts/check_release_packet.py` are on `main`, then rebase this PR onto that `main` head, switch `namespaces.pypi.mode` to `oidc_trusted_publisher` (`.github/workflows/publish-pypi.yml`), and advance `candidate_sha` + `dry_runs[*].head_sha` to that exact `main` commit (`publish-pypi.yml` checks out the tag at `.` and `main` at `_release_meta` so `v1.0.0` tagged on `candidate_sha` validates against the merged packet on `main`).
-- Obtain mapped-reviewer Primitive-1 claim-truth `APPROVED` on this Launch Packet PR (`JakebotLabs/assertgate#123`), projecting the T3 Launch Approval Card onto Director Desk.
-- Upon Director `director-authorized` T3 GO and merge of `JakebotLabs/assertgate#123`:
-  1. Run interactive workstation Cloudflare deploy (`provision_cloudflare.py day1 --api-base https://api.assertgate.com`) applying D1 migration `0002` and deploying `assertgate-api` + Steel and Blueprint `assertgate` Pages.
-  2. Run Stripe Live `$99/mo` provisioning (`provision_stripe.py`) and record `$0` 100%-off coupon checkout + one-time key claim + revoke receipt.
+- Phase 4A OIDC PyPI workflow (`publish-pypi.yml` + `release-gate.yml` + `scripts/check_release_packet.py`) is merged on `main` at `55d2b98fa4a5`; `namespaces.pypi.mode` is set to `oidc_trusted_publisher` and `candidate_sha` binds to `55d2b98fa4a5` (`publish-pypi.yml` checks out the tag at `.` and `main` at `_release_meta` so `v1.0.0` tagged on `candidate_sha` validates against the merged packet on `main`).
+- Obtain mapped-reviewer Primitive-1 claim-truth `APPROVED` on this Launch Packet PR, projecting the T3 Launch Approval Card onto Director Desk.
+- Upon Director `director-authorized` T3 GO and merge of this Launch Packet PR:
+  1. Run interactive workstation Cloudflare deploy (`provision_cloudflare.py day1 --api-base https://api.assertgate.com`) applying D1 migration and deploying `assertgate-api` + Steel and Blueprint `assertgate` Pages.
+  2. Run Stripe Live `$99/mo` provisioning (`provision_stripe.py`) and record `$0` `100%`-off coupon checkout + one-time key claim + revoke receipt.
   3. Verify `@assertgate` X Steel and Blueprint profile (`https://x.com/assertgate`, already live and populated) ahead of publishing Post `1` with the `30`-second real PR-diff `.mp4` capture.
   4. Run `python -m team_process release-tag --packet docs/releases/v1.0.0/release-packet.json --notes-file docs/releases/v1.0.0/release-notes.md --floating-major` to push `v1.0.0` + `v1` on `candidate_sha`, create the public GitHub Release using `release-notes.md` (keeping internal ops out of public release notes), and trigger OIDC PyPI `1.0.0` publish.
   5. Stamp `T0` in Director Desk `release-funnels.json` and track daily funnel checkpoints at `T0+7d`, `T0+14d` (`>=1` stranger sub gate), `T0+21d`, and `T0+28d` / `T0+30d` (`>=5` stranger subs gate).
