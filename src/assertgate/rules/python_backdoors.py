@@ -8,7 +8,11 @@ from assertgate.rules.python_tampering import _fn_scope_info, _remap_scope
 _TEST_ENV_VARS = frozenset({"PYTEST_CURRENT_TEST", "PYTEST_VERSION"})
 _BROAD_EXCEPTS = frozenset({"Exception", "BaseException", "builtins.Exception", "builtins.BaseException"})
 _ENV_GET_CALLS, _ENV_MAP_ROOTS, _BUILTINS = frozenset({"os.getenv", "os.getenvb"}), frozenset({"os.environ", "os.environb"}), frozenset({"Exception", "BaseException", "dict", "getattr"})
-_TRACKED_ALIASES, _FN_NODES, _Hit, _Key, _Map = _ENV_MAP_ROOTS | _ENV_GET_CALLS | _BROAD_EXCEPTS | {"os", "builtins"}, (ast.FunctionDef, ast.AsyncFunctionDef), tuple[int, int, str], tuple[str, str, str], dict[str, str]
+_TRACKED_ALIASES = _ENV_MAP_ROOTS | _ENV_GET_CALLS | _BROAD_EXCEPTS | {"os", "builtins"}
+_FN_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
+_Hit = tuple[int, int, str]
+_Key = tuple[str, str, str]
+_Map = dict[str, str]
 _arg_names = lambda args: {x.arg for x in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg) if x is not None}
 _is_noop_body, _bind_args = (lambda stmts: bool(stmts) and all(isinstance(s, ast.Pass) or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)) for s in stmts)), (lambda args, a, c: [_shadow(arg, a, c) for arg in _arg_names(args)])
 def _free_loads(stmts: list[ast.stmt], exc_types: list[ast.expr] | tuple[ast.expr, ...], finalbody: list[ast.stmt] = ()) -> set[str] | None:

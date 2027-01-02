@@ -32,7 +32,7 @@ Issues = "https://github.com/JakebotLabs/assertgate/issues"
 assertgate = "assertgate.cli:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "ruff>=0.17.8,<0.18", "mypy>=2.5,<3"]
 ts = ["tree-sitter>=0.23", "tree-sitter-typescript>=0.23", "tree-sitter-javascript>=0.23"]
 critic = ["httpx>=0.27"]
 
@@ -42,3 +42,9 @@ where = ["src"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["F"]

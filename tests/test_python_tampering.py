@@ -1,7 +1,7 @@
 """Tests for Python AST test-tampering and exit(0) evasion rules."""
 from __future__ import annotations
 import pytest
-from assertgate.models import RuleId, Severity
+from assertgate.models import Finding, RuleId, Severity
 from assertgate.rules import scan_python_tampering
 
 def _rules(findings) -> set[RuleId]: return {f.rule_id for f in findings}

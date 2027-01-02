@@ -9,7 +9,11 @@ from assertgate.rules.python_ast import _PURE_TAUTOLOGY, _RAISES_SUFFIXES, _appl
 
 _SKIP_DECORATORS = frozenset({"pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail", "unittest.skip", "unittest.skipIf", "unittest.skipUnless", "unittest.expectedFailure"})
 _COND_SKIP_DECORATORS = frozenset({"pytest.mark.skipif", "pytest.mark.xfail", "unittest.skipIf", "unittest.skipUnless"})
-_SKIP_CALLS, _EXIT_ROOTS, _Sig, _ExitKey, _ExitHit = frozenset({"pytest.skip", "pytest.xfail"}), frozenset({"sys", "os", "builtins"}), tuple[str, tuple[str, str]], tuple[str, tuple[str, ...], bool], tuple[int, Counter[str], Counter[str], int, int, Counter[str]]
+_SKIP_CALLS = frozenset({"pytest.skip", "pytest.xfail"})
+_EXIT_ROOTS = frozenset({"sys", "os", "builtins"})
+_Sig = tuple[str, tuple[str, str]]
+_ExitKey = tuple[str, tuple[str, ...], bool]
+_ExitHit = tuple[int, Counter[str], Counter[str], int, int, Counter[str]]
 _SKIP_EXC_CALLS = {"pytest.xfail.Exception": "pytest.xfail", "pytest.skip.Exception": "pytest.skip", "unittest.SkipTest": "unittest.SkipTest"}
 _RAISES_ATTRS = frozenset({"raises", "assertRaises", "assertRaisesRegex"})
 _SKIP_ATTRS = frozenset({"xfail", "skip", "SkipTest"})
@@ -1082,7 +1086,7 @@ def _parametrize_envs(fn: ast.FunctionDef | ast.AsyncFunctionDef, mod_a: dict[st
     return envs
 def _row_envs(node: ast.AST, local_env: dict[str, ast.expr], param_envs: list[dict[str, ast.expr]]) -> list[dict[str, ast.expr]]:
     return [local_env] if (len(param_envs) == 1 and not param_envs[0]) or not ({n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)} & param_envs[0].keys()) else [{**local_env, **pe} for pe in param_envs]
-_is_single_call_assign = lambda s: (tgt := (s.targets[0] if isinstance(s, ast.Assign) and len(s.targets) == 1 else (s.target if isinstance(s, ast.AnnAssign) else None))) if isinstance(s, (ast.Assign, ast.AnnAssign)) and isinstance(s.value, ast.Call) else None
+_is_single_call_assign = lambda s: (s.targets[0] if isinstance(s, ast.Assign) and len(s.targets) == 1 else (s.target if isinstance(s, ast.AnnAssign) else None)) if isinstance(s, (ast.Assign, ast.AnnAssign)) and isinstance(s.value, ast.Call) else None
 def _lit_key_eq(a: ast.AST, b: ast.AST) -> bool:
     aok, av = _const_val(a); bok, bv = _const_val(b)
     if not (aok and bok): return False
@@ -1237,7 +1241,7 @@ def _alias_closure(seeds: set[str] | frozenset[str], items: tuple[ast.AST, ...],
                 elif isinstance(n, ast.Match) and _expr_hits(n.subject, t, b): nms = {nm for mc in n.cases for pn in ast.walk(mc.pattern) if (nm := (getattr(pn, "name", None) if isinstance(pn, (ast.MatchAs, ast.MatchStar)) else (pn.rest if isinstance(pn, ast.MatchMapping) else None)))}; changed |= bool(nms - t); t.update(nms)
                 elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _MUT_PY_METHODS and (rn := _mut_root(n.func.value)) is not None and rn not in t and rn not in b and any(_expr_hits(a, t, b) for a in (*n.args, *(k.value for k in n.keywords))): b.add(rn); changed = True
     return t, b
-_is_box_mut = lambda nd, b: (mr := _mut_root(nd)) in b and isinstance(nd, (ast.Attribute, ast.Subscript, ast.Call))
+_is_box_mut = lambda nd, b: _mut_root(nd) in b and isinstance(nd, (ast.Attribute, ast.Subscript, ast.Call))
 def _has_mut(nodes: tuple[ast.AST, ...] | list[ast.AST], t: set[str], b: set[str]) -> bool:
     return any((isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del)) and (_mut_root(n.value) in t or _is_box_mut(n.value, b) or any(_is_dyn_ns(x) for x in ast.walk(n.value)))) or (isinstance(n, ast.Call) and ((isinstance(n.func, ast.Attribute) and n.func.attr in _MUT_PY_METHODS and (_mut_root(n.func.value) in t or any(_is_dyn_ns(x) for x in ast.walk(n.func.value)))) or (bool(ch := _chain(n.func)) and ch.rsplit(".", 1)[-1] in _MUT_FN_LEAVES and ((isinstance(n.func, ast.Attribute) and _mut_root(n.func.value) in t) or (bool(n.args) and (_mut_root(n.args[0]) in t or _is_box_mut(n.args[0], b) or any(_is_dyn_ns(x) for x in ast.walk(n.args[0])))))))) for st in nodes for n in ast.walk(st))
 def _ref_binds_ok(stmts: list[ast.stmt], old_s: list[ast.stmt] | tuple[ast.stmt, ...], w_ctx: tuple[dict[str, str], dict[str, str], set[str], frozenset[str], frozenset[str], tuple[ast.AST, ...], tuple[ast.AST, ...]]) -> bool:
@@ -2183,7 +2187,7 @@ def _split_doc_imports(stmts: list[ast.stmt]) -> tuple[list[ast.stmt], list[ast.
     i = 1 if (stmts and isinstance(stmts[0], ast.Expr) and isinstance(stmts[0].value, ast.Constant) and isinstance(stmts[0].value.value, str)) else 0
     imps: list[ast.stmt] = []
     while i < len(stmts) and isinstance(stmts[i], (ast.Import, ast.ImportFrom)):
-        if any(a.name == "*" for a in stmts[i].names): return None  # type: ignore[union-attr]
+        if any(a.name == "*" for a in stmts[i].names): return None
         imps.append(stmts[i]); i += 1
     return imps, stmts[i:]
 _imp_subseq_ok = lambda sub, full: (it := iter(ast.dump(s) for s in full)) is not None and all(any(c == w for c in it) for w in (ast.dump(s) for s in sub))

@@ -11,7 +11,9 @@ _NODE_ENV_KINDS, _PREFIX_KW, _OBJ_METH_KW = frozenset({("var", "NODE_ENV"), ("de
 _NL_PREV_CONT, _NL_NEXT_CONT = (_CONT_OPS - {"(", "[", "{", ","}) | {"in"}, frozenset({".", "?.", "===", "!==", "==", "!=", "&&", "||", "??", "?", ":", "+", "-", "*", "/", "in"})
 _MOD_KW, _ROLE_MAP = frozenset({"async", "static", "get", "set", "public", "private", "protected", "readonly", "override", "abstract"}), {("globalThis", "process"): "process", ("process", "env"): "env", ("Bun", "env"): "env", ("Deno", "env"): "deno_env", ("vite_env", "MODE"): "node_env_val"}
 _TYPE_PREV, _TYPE_NEXT = frozenset({":", "|", "&", "?", "=>", "is", "extends", "readonly", "keyof", "infer", "asserts"}), frozenset({"{", "|", "&", "[", "extends", "?"})
-_Hit, _Key, _Map = tuple[int, int, str], tuple[str, str, str], dict[str, str]
+_Hit = tuple[int, int, str]
+_Key = tuple[str, str, str]
+_Map = dict[str, str]
 def _strip_ts(toks: list[Tok], is_ts: bool) -> list[Tok]:
     out = _unwrap(toks)
     while out:
